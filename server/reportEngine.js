@@ -141,7 +141,7 @@ export function buildReportCatalog(data,collections=Object.keys(BASE)){
 
 const strict=(value,keys,name)=>{if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!keys.includes(k)))fail('Unsupported '+name+' fields.');};
 const unique=a=>new Set(a).size===a.length;
-export function validateReportDefinition(input,catalog){
+export function validateLegacyReportDefinition(input,catalog){
  strict(input,['name','entity','columns','filters','groupBy','aggregates','includeVoided'],'report definition');
  if(typeof input.name!=='string'||!input.name.trim()||input.name.trim().length>120)fail('Give the report a name of 1–120 characters.');
  const entity=catalog.entities.find(e=>e.id===input.entity);if(!entity)fail('Choose an available report entity.');
@@ -225,7 +225,7 @@ export function inspectReportSourceFields(data,entity){
 export function runCustomReport(data,input,catalog=buildReportCatalog(data),options={}){
  const completeExport=options.completeExport===true,offset=completeExport?0:options.offset??0,limit=completeExport?REPORT_LIMITS.sourceRows:options.limit??REPORT_LIMITS.resultRows;
  if(!Number.isSafeInteger(offset)||offset<0||offset>REPORT_LIMITS.sourceRows||!Number.isSafeInteger(limit)||limit<1||limit>(completeExport?REPORT_LIMITS.sourceRows:REPORT_LIMITS.resultRows))fail('Use a valid bounded report page.');
- const definition=validateReportDefinition(input,catalog),entity=catalog.entities.find(e=>e.id===definition.entity),fields=new Map(entity.fields.map(f=>[f.key,f]));
+ const definition=validateLegacyReportDefinition(input,catalog),entity=catalog.entities.find(e=>e.id===definition.entity),fields=new Map(entity.fields.map(f=>[f.key,f]));
  const source=project(data,definition.entity,definition.includeVoided);if(source.length>REPORT_LIMITS.sourceRows)fail('This report exceeds 100,000 source rows. No complete result was generated. Use a dedicated reporting service for this source.',413);
  options.onSource?.({definition});
  for(const row of source)options.onSource?.({record:clean(row.record),reference:row.reference});
