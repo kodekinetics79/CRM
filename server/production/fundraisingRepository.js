@@ -1,0 +1,583 @@
+import {randomUUID} from 'node:crypto';
+import {PERSISTENCE_CODES,persistenceFail,sha256} from '../persistence/contract.js';
+import * as rules from './fundraisingRules.js';
+
+// Fundraising core persistence. Every statement names tenant_id explicitly and binds it as $1: row-level security is
+// the second line of defence, never the only one. Dates are cast to text and bigint money to text in SQL so the driver
+// never turns them into Date objects or lossy numbers. Statement markers (/*fr-...*/) identify statements in tests.
+
+const fail=message=>persistenceFail(PERSISTENCE_CODES.INVALID,message);
+const conflict=message=>persistenceFail(PERSISTENCE_CODES.CONFLICT,message);
+const notFound=message=>persistenceFail(PERSISTENCE_CODES.NOT_FOUND,message);
+const {assertUuid,optionalUuid}=rules;
+
+const GIFT_COLUMNS=`gift_id,party_id,gift_date::text AS gift_date,amount_cents::text AS amount_cents,currency,gift_type,payment_method,gift_kind,status,status_reason,
+  refund_date::text AS refund_date,campaign_id,pledge_id,external_ref,notes,acknowledged_on::text AS acknowledged_on,acknowledgement_channel,acknowledgement_notes,
+  recorded_by_identity_id,version,created_at,updated_at`;
+const PLEDGE_COLUMNS=`pledge_id,party_id,name,amount_cents::text AS amount_cents,currency,start_date::text AS start_date,installments,frequency,designation_id,campaign_id,
+  status,notes,created_by_identity_id,version`;
+const CAMPAIGN_COLUMNS=`campaign_id,name,campaign_type,goal_cents::text AS goal_cents,currency,start_date::text AS start_date,end_date::text AS end_date,status,description,version`;
+const DESIGNATION_COLUMNS='designation_id,name,department,parent_designation_id,account_code,description,status,version';
+const SETTINGS_COLUMNS='base_currency,fiscal_year_start_month,acknowledgement_task_enabled,version,created_at,updated_at';
+
+const safe=(value,label)=>{const number=Number(value);if(!Number.isSafeInteger(number))fail(`${label} is not a safe integer.`);return number;};
+const count=(value,label,max)=>{if(!Number.isSafeInteger(value)||value<1||value>max)fail(`${label} must be between 1 and ${max}.`);return value;};
+const offsetOf=value=>{if(!Number.isSafeInteger(value)||value<0)fail('Offset must be zero or a positive integer.');return value;};
+const enumOrNull=(value,allowed,label)=>value===undefined||value===null?null:allowed.includes(value)?value:fail(`${label} is invalid.`);
+const dateOrNull=(value,label)=>value===undefined||value===null?null:rules.assertIsoDate(value,label);
+const pick=(input,keys)=>Object.fromEntries(keys.filter(key=>input[key]!==undefined).map(key=>[key,input[key]]));
+const refuseKeys=(input,keys)=>{for(const key of keys)if(input[key]!==undefined)fail(`${key} cannot be changed.`);};
+const idempotencyKey=value=>{
+  const key=typeof value==='string'?value.trim():'';
+  if(!key||key.length>200||/[\u0000-\u001f\u007f]/.test(key))fail('An idempotency key of 1 to 200 printable characters is required.');
+  return key;
+};
+
+const mapSettings=row=>row?{configured:true,baseCurrency:row.base_currency,fiscalYearStartMonth:Number(row.fiscal_year_start_month),
+  acknowledgementTaskEnabled:row.acknowledgement_task_enabled===true,version:Number(row.version),createdAt:row.created_at,updatedAt:row.updated_at}
+  :{configured:false,baseCurrency:null,fiscalYearStartMonth:7,acknowledgementTaskEnabled:false,version:0,createdAt:null,updatedAt:null};
+const mapCampaign=row=>({campaignId:row.campaign_id,name:row.name,campaignType:row.campaign_type,goalCents:safe(row.goal_cents,'Goal'),currency:row.currency,
+  startDate:row.start_date??null,endDate:row.end_date??null,status:row.status,description:row.description??null,version:Number(row.version)});
+const mapDesignation=row=>({designationId:row.designation_id,name:row.name,department:row.department??null,parentDesignationId:row.parent_designation_id??null,
+  accountCode:row.account_code??null,description:row.description??null,status:row.status,version:Number(row.version)});
+const mapPledgeStored=row=>({pledgeId:row.pledge_id,partyId:row.party_id,name:row.name,amountCents:safe(row.amount_cents,'Pledge amount'),currency:row.currency,
+  startDate:row.start_date,installments:Number(row.installments),frequency:row.frequency,designationId:row.designation_id??null,campaignId:row.campaign_id??null,
+  status:row.status,notes:row.notes??null,createdByIdentityId:row.created_by_identity_id??null,version:Number(row.version)});
+const mapGift=(row,allocations=[],activeReceipt=null)=>({
+  giftId:row.gift_id,partyId:row.party_id,giftDate:row.gift_date,amountCents:safe(row.amount_cents,'Gift amount'),currency:row.currency,giftType:row.gift_type,
+  paymentMethod:row.payment_method,giftKind:row.gift_kind,status:row.status,statusReason:row.status_reason??null,refundDate:row.refund_date??null,
+  campaignId:row.campaign_id??null,pledgeId:row.pledge_id??null,externalRef:row.external_ref??null,notes:row.notes??null,
+  acknowledgement:row.acknowledged_on?{acknowledgedOn:row.acknowledged_on,channel:row.acknowledgement_channel??null,notes:row.acknowledgement_notes??null}:null,
+  allocations:allocations.map(item=>({designationId:item.designation_id,amountCents:safe(item.amount_cents,'Allocation amount'),currency:item.currency})),
+  activeReceipt:activeReceipt?{receiptId:activeReceipt.receipt_id,receiptNumber:activeReceipt.receipt_number??null}:null,
+  recordedByIdentityId:row.recorded_by_identity_id,version:Number(row.version),createdAt:row.created_at,updatedAt:row.updated_at
+});
+const mapEvent=row=>({eventId:row.event_id,targetType:row.target_type,targetId:row.target_id,action:row.action,actorIdentityId:row.actor_identity_id??null,details:row.details??{},at:row.at});
+const mapReceipt=row=>({receiptId:row.receipt_id,giftId:row.gift_id,partyId:row.party_id,status:row.status,receiptNumber:row.receipt_number??null,profileVersion:Number(row.profile_version),
+  snapshot:row.snapshot??null,snapshotSha256:row.snapshot_sha256??null,monetaryCents:safe(row.monetary_cents??0,'Receipt amount'),currency:row.currency,issueDate:row.issue_date??null,
+  channel:row.issue_channel??null,priorReceiptId:row.prior_receipt_id??null,voidReason:row.void_reason??null,version:Number(row.version),createdAt:row.created_at});
+
+export function createFundraisingRepository({tenantPool,jobRepository=null,clock=()=>new Date()}={}){
+  if(!tenantPool||typeof tenantPool.withTenantSession!=='function'||typeof tenantPool.withTransaction!=='function')fail('A tenant PostgreSQL pool is required.');
+  if(typeof clock!=='function')fail('A clock function is required.');
+  const now=()=>{const value=new Date(clock());if(Number.isNaN(value.getTime()))fail('Clock value is invalid.');return value.toISOString();};
+  const today=()=>now().slice(0,10);
+  const asOfOf=value=>value===undefined||value===null?today():rules.assertIsoDate(value,'As-of date');
+
+  async function requireActiveMembership(session,tenant,identity){
+    const {rows:[row]}=await session.query('/*membership:active*/ SELECT wimblo_platform.active_membership(requested.tenant_id,$2::uuid) AS active FROM (SELECT $1::uuid AS tenant_id) AS requested',[tenant,identity]);
+    if(!row?.active)persistenceFail(PERSISTENCE_CODES.ISOLATION,'Active tenant membership is required.');
+  }
+  async function appendEvent(session,{tenant,targetType,targetId,action,actor,details={}}){
+    await session.query(
+      `/*fr-event:insert*/ INSERT INTO fundraising_events(tenant_id,event_id,target_type,target_id,action,actor_identity_id,details,at)
+       VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::timestamptz)`,[tenant,randomUUID(),targetType,targetId,action,actor,JSON.stringify(details),now()]);
+  }
+  const ids=input=>({tenant:assertUuid(input?.tenantId,'Tenant ID'),actor:assertUuid(input?.actorIdentityId,'Actor identity ID')});
+
+  async function readSettings(session,tenant,mode='read'){
+    const marker={read:'get',update:'lock',share:'share'}[mode],lock={read:'',update:' FOR UPDATE',share:' FOR SHARE'}[mode];
+    const {rows:[row]}=await session.query(`/*fr-settings:${marker}*/ SELECT ${SETTINGS_COLUMNS} FROM fundraising_settings WHERE tenant_id=$1${lock}`,[tenant]);
+    return row?mapSettings(row):null;
+  }
+  async function requireSettings(session,tenant,mode='read'){
+    const settings=await readSettings(session,tenant,mode);
+    if(!settings)conflict('Fundraising settings must be saved before records can be created.');
+    return settings;
+  }
+  async function requireParty(session,tenant,partyId){
+    const {rows}=await session.query('/*fr-party:exists*/ SELECT 1 AS ok FROM parties WHERE tenant_id=$1 AND party_id=$2',[tenant,partyId]);
+    if(!rows.length)fail('The donor was not found.');
+  }
+  async function requireCampaign(session,tenant,campaignId){
+    if(!campaignId)return;
+    const {rows}=await session.query('/*fr-campaign:exists*/ SELECT 1 AS ok FROM fundraising_campaigns WHERE tenant_id=$1 AND campaign_id=$2',[tenant,campaignId]);
+    if(!rows.length)fail('The campaign was not found.');
+  }
+  async function requireDesignation(session,tenant,designationId){
+    if(!designationId)return;
+    const {rows}=await session.query('/*fr-designation:exists*/ SELECT 1 AS ok FROM fundraising_designations WHERE tenant_id=$1 AND designation_id=$2',[tenant,designationId]);
+    if(!rows.length)fail('The designation was not found.');
+  }
+  async function requireUsableDesignations(session,tenant,designationIds){
+    if(!designationIds.length)return;
+    const {rows}=await session.query('/*fr-designation:usable*/ SELECT designation_id,status FROM fundraising_designations WHERE tenant_id=$1 AND designation_id=ANY($2::uuid[])',[tenant,designationIds]);
+    const byId=new Map(rows.map(row=>[row.designation_id,row.status]));
+    for(const id of designationIds){if(!byId.has(id))fail('A designation on this gift was not found.');if(byId.get(id)!=='active')fail('An inactive designation cannot receive gifts.');}
+  }
+
+  // ---- gifts: shared helpers ----------------------------------------------
+
+  async function loadAllocations(session,tenant,giftIds){
+    const {rows}=await session.query(
+      `/*fr-gift:allocations*/ SELECT gift_id,designation_id,amount_cents::text AS amount_cents,currency FROM fundraising_gift_allocations
+       WHERE tenant_id=$1 AND gift_id=ANY($2::uuid[]) ORDER BY gift_id,designation_id`,[tenant,giftIds]);
+    return rows;
+  }
+  async function hydrate(session,tenant,rows){
+    if(!rows.length)return [];
+    const giftIds=rows.map(row=>row.gift_id),allocations=await loadAllocations(session,tenant,giftIds);
+    const {rows:receipts}=await session.query(
+      `/*fr-gift:active-receipts*/ SELECT gift_id,receipt_id,receipt_number FROM fundraising_receipts WHERE tenant_id=$1 AND gift_id=ANY($2::uuid[]) AND status='issued'`,[tenant,giftIds]);
+    return rows.map(row=>mapGift(row,allocations.filter(item=>item.gift_id===row.gift_id),receipts.find(item=>item.gift_id===row.gift_id)??null));
+  }
+  async function lockGift(session,tenant,giftId,expected){
+    const {rows:[row]}=await session.query(`/*fr-gift:lock*/ SELECT ${GIFT_COLUMNS} FROM fundraising_gifts WHERE tenant_id=$1 AND gift_id=$2 FOR UPDATE`,[tenant,giftId]);
+    if(!row)notFound('Gift was not found.');
+    if(Number(row.version)!==expected)conflict('Gift version conflict. Reload before retrying.');
+    return row;
+  }
+  async function insertAllocations(session,tenant,giftId,currency,allocations){
+    await session.query(
+      `/*fr-allocation:insert*/ INSERT INTO fundraising_gift_allocations(tenant_id,gift_id,designation_id,amount_cents,currency)
+       SELECT $1::uuid,$2::uuid,t.designation_id,t.amount_cents,$5::char(3) FROM unnest($3::uuid[],$4::bigint[]) AS t(designation_id,amount_cents)`,
+      [tenant,giftId,allocations.map(item=>item.designationId),allocations.map(item=>item.amountCents),currency]);
+  }
+  // Locks the pledge row, then refuses a gift that would take posted receipts past the pledge amount. The lock is what makes the race safe.
+  async function checkPledgeCapacity(session,tenant,{pledgeId,partyId,currency,amountCents,excludeGiftId=null}){
+    const {rows:[pledge]}=await session.query(`/*fr-pledge:lock*/ SELECT ${PLEDGE_COLUMNS} FROM fundraising_pledges WHERE tenant_id=$1 AND pledge_id=$2 FOR UPDATE`,[tenant,pledgeId]);
+    if(!pledge)fail('The pledge was not found.');
+    if(pledge.party_id!==partyId)fail('A gift can only be applied to a pledge from the same donor.');
+    if(pledge.currency!==currency)fail('The gift currency must match the pledge currency.');
+    const {rows:[sum]}=await session.query(
+      `/*fr-pledge:received*/ SELECT COALESCE(SUM(amount_cents),0)::text AS received_cents FROM fundraising_gifts
+       WHERE tenant_id=$1 AND pledge_id=$2 AND status='posted' AND ($3::uuid IS NULL OR gift_id<>$3)`,[tenant,pledgeId,excludeGiftId]);
+    if(safe(sum.received_cents,'Received total')+amountCents>safe(pledge.amount_cents,'Pledge amount'))conflict('This gift would take the pledge past its pledged amount.');
+  }
+  async function findByKey(session,tenant,key,hash){
+    const {rows:[row]}=await session.query(
+      `/*fr-gift:idempotent*/ SELECT ${GIFT_COLUMNS},request_sha256 FROM fundraising_gifts WHERE tenant_id=$1 AND idempotency_key=$2`,[tenant,key]);
+    if(!row)return null;
+    if(row.request_sha256!==hash)conflict('This idempotency key was already used for a different gift request.');
+    return (await hydrate(session,tenant,[row]))[0];
+  }
+
+  // ---- gifts: create ------------------------------------------------------
+
+  // The allocation-sum constraint trigger is DEFERRABLE INITIALLY DEFERRED. A failure at COMMIT is reported by the pool as an ambiguous commit and drops the connection,
+  // so force the check inside the transaction where it surfaces as a normal INVALID error.
+  const settleDeferredChecks=session=>session.query('/*fr-constraints:immediate*/ SET CONSTRAINTS ALL IMMEDIATE');
+
+  async function createGift(input){
+    const {tenant,actor}=ids(input),key=idempotencyKey(input.idempotencyKey),gift=rules.normalizeGiftInput(input),hash=rules.giftRequestHash(gift),giftId=randomUUID();
+    return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
+      const settings=await requireSettings(session,tenant,'share');
+      if(gift.currency!==settings.baseCurrency)fail('Gift currency must match the tenant currency.');
+      const replay=await findByKey(session,tenant,key,hash);
+      if(replay)return {gift:replay,created:false};
+      await requireParty(session,tenant,gift.partyId);await requireCampaign(session,tenant,gift.campaignId);
+      await requireUsableDesignations(session,tenant,gift.allocations.map(item=>item.designationId));
+      if(gift.pledgeId)await checkPledgeCapacity(session,tenant,{pledgeId:gift.pledgeId,partyId:gift.partyId,currency:gift.currency,amountCents:gift.amountCents});
+      const stamp=now();
+      const {rows:[row]}=await session.query(
+        `/*fr-gift:insert*/ INSERT INTO fundraising_gifts(tenant_id,gift_id,party_id,gift_date,amount_cents,currency,gift_type,payment_method,gift_kind,status,campaign_id,pledge_id,
+           external_ref,notes,idempotency_key,request_sha256,recorded_by_identity_id,created_at,updated_at)
+         VALUES($1,$2,$3,$4::date,$5,$6,$7,$8,$9,'posted',$10,$11,$12,$13,$14,$15,$16,$17::timestamptz,$17::timestamptz)
+         ON CONFLICT (tenant_id,idempotency_key) DO NOTHING RETURNING ${GIFT_COLUMNS}`,
+        [tenant,giftId,gift.partyId,gift.giftDate,gift.amountCents,gift.currency,gift.giftType,gift.paymentMethod,gift.giftKind,gift.campaignId,gift.pledgeId,gift.externalRef,gift.notes,key,hash,actor,stamp]);
+      if(!row){
+        // Another request with this key committed between the lookup and the insert.
+        const winner=await findByKey(session,tenant,key,hash);
+        if(!winner)conflict('The gift could not be recorded. Retry the request.');
+        return {gift:winner,created:false};
+      }
+      const createdId=row.gift_id;
+      await insertAllocations(session,tenant,createdId,gift.currency,gift.allocations);
+      await settleDeferredChecks(session);
+      await appendEvent(session,{tenant,targetType:'gift',targetId:createdId,action:'gift.created',actor,
+        details:{partyId:gift.partyId,amountCents:gift.amountCents,currency:gift.currency,giftType:gift.giftType,campaignId:gift.campaignId,pledgeId:gift.pledgeId}});
+      if(settings.acknowledgementTaskEnabled){
+        if(!jobRepository||typeof jobRepository.enqueueInTransaction!=='function')fail('Acknowledgement tasks require the durable job repository.');
+        await jobRepository.enqueueInTransaction(session,{tenantId:tenant,kind:'fundraising.acknowledgement_task',idempotencyKey:`fundraising.ack-task:${createdId}`,
+          payload:{giftId:createdId,partyId:gift.partyId,giftVersion:Number(row.version)}});
+      }
+      return {gift:(await hydrate(session,tenant,[row]))[0],created:true};
+    });
+  }
+
+  // ---- gifts: correct, void, refund, acknowledge ----------------------------
+
+  const currentOf=(row,allocations)=>({
+    partyId:row.party_id,giftDate:row.gift_date,amountCents:safe(row.amount_cents,'Gift amount'),currency:row.currency,giftType:row.gift_type,paymentMethod:row.payment_method,
+    giftKind:row.gift_kind,campaignId:row.campaign_id??null,pledgeId:row.pledge_id??null,externalRef:row.external_ref??null,notes:row.notes??null,
+    allocations:allocations.map(item=>({designationId:item.designation_id,amountCents:safe(item.amount_cents,'Allocation amount')})),acknowledgedOn:row.acknowledged_on??null
+  });
+
+  async function correctGift(input){
+    const {tenant,actor}=ids(input),giftId=assertUuid(input.giftId,'Gift ID'),expected=rules.expectedVersion(input.expectedVersion);
+    refuseKeys(input,['currency','status']);
+    const patch=pick(input,[...rules.CORRECTABLE_GIFT_FIELDS,'reason']);
+    return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
+      const row=await lockGift(session,tenant,giftId,expected);
+      if(row.status!=='posted')conflict('Only posted gifts can be corrected.');
+      const {rows:issued}=await session.query(`/*fr-receipt:issued*/ SELECT 1 AS ok FROM fundraising_receipts WHERE tenant_id=$1 AND gift_id=$2 AND status='issued' LIMIT 1`,[tenant,giftId]);
+      if(issued.length)conflict('This gift has an issued receipt. Void the receipt before correcting the gift.');
+      const allocations=await loadAllocations(session,tenant,[giftId]),current=currentOf(row,allocations),plan=rules.planCorrection(current,patch);
+      const {after,changedFields}=plan,changed=name=>changedFields.includes(name);
+      if(changed('partyId'))await requireParty(session,tenant,after.partyId);
+      if(changed('campaignId'))await requireCampaign(session,tenant,after.campaignId);
+      const before=new Set(current.allocations.map(item=>item.designationId));
+      if(changed('allocations'))await requireUsableDesignations(session,tenant,after.allocations.map(item=>item.designationId).filter(id=>!before.has(id)));
+      if(after.pledgeId&&(changed('pledgeId')||changed('amountCents')||changed('partyId')))
+        await checkPledgeCapacity(session,tenant,{pledgeId:after.pledgeId,partyId:after.partyId,currency:after.currency,amountCents:after.amountCents,excludeGiftId:giftId});
+      const {rows:[updated]}=await session.query(
+        `/*fr-gift:update*/ UPDATE fundraising_gifts SET party_id=$3,gift_date=$4::date,amount_cents=$5,gift_type=$6,payment_method=$7,gift_kind=$8,campaign_id=$9,pledge_id=$10,
+           external_ref=$11,notes=$12,version=version+1,updated_at=$13::timestamptz
+         WHERE tenant_id=$1 AND gift_id=$2 AND version=$14 RETURNING ${GIFT_COLUMNS}`,
+        [tenant,giftId,after.partyId,after.giftDate,after.amountCents,after.giftType,after.paymentMethod,after.giftKind,after.campaignId,after.pledgeId,after.externalRef,after.notes,now(),expected]);
+      if(!updated)conflict('Gift version conflict. Reload before retrying.');
+      if(changed('allocations')){
+        await session.query('/*fr-allocation:delete*/ DELETE FROM fundraising_gift_allocations WHERE tenant_id=$1 AND gift_id=$2',[tenant,giftId]);
+        await insertAllocations(session,tenant,giftId,after.currency,after.allocations);
+      }
+      await settleDeferredChecks(session);
+      await appendEvent(session,{tenant,targetType:'gift',targetId:giftId,action:'gift.corrected',actor,
+        details:{reason:plan.reason,changedFields,financialFields:plan.financialFields,before:plan.before,after:plan.afterSnapshot,fromVersion:expected,toVersion:Number(updated.version)}});
+      return {gift:(await hydrate(session,tenant,[updated]))[0]};
+    });
+  }
+
+  // Void, refund and acknowledgement share one guarded UPDATE shape: lock, check, write with the version guard, then record the event.
+  async function changeStatus(input,{action,transition,extra=()=>({})}){
+    const {tenant,actor}=ids(input),giftId=assertUuid(input.giftId,'Gift ID'),expected=rules.expectedVersion(input.expectedVersion);
+    const reason=rules.requireReason(input.reason),details=extra();
+    return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
+      const row=await lockGift(session,tenant,giftId,expected);
+      rules.assertGiftTransition(row.status,transition);
+      if(transition==='refunded')rules.assertRefundDate(details.refundDate,row.gift_date,today());
+      const stamp=now(),{rows:[updated]}=await session.query(
+        `/*fr-gift:status*/ UPDATE fundraising_gifts SET status=$3,status_reason=$4,status_changed_at=$5::timestamptz,refund_date=$6::date,version=version+1,updated_at=$5::timestamptz
+         WHERE tenant_id=$1 AND gift_id=$2 AND version=$7 AND status='posted' RETURNING ${GIFT_COLUMNS}`,
+        [tenant,giftId,transition,reason,stamp,details.refundDate??null,expected]);
+      if(!updated)conflict('Gift version conflict. Reload before retrying.');
+      await appendEvent(session,{tenant,targetType:'gift',targetId:giftId,action,actor,details:{reason,fromStatus:row.status,toStatus:transition,fromVersion:expected,toVersion:Number(updated.version),...details}});
+      return {gift:(await hydrate(session,tenant,[updated]))[0]};
+    });
+  }
+  const voidGift=input=>changeStatus(input,{action:'gift.voided',transition:'voided'});
+  const refundGift=input=>changeStatus(input,{action:'gift.refunded',transition:'refunded',extra:()=>({refundDate:rules.assertIsoDate(input.refundDate,'Refund date')})});
+
+  async function acknowledgeGift(input){
+    const {tenant,actor}=ids(input),giftId=assertUuid(input.giftId,'Gift ID'),expected=rules.expectedVersion(input.expectedVersion);
+    const acknowledgedOn=rules.assertIsoDate(input.acknowledgedOn,'Acknowledgement date');
+    if(!rules.ACKNOWLEDGEMENT_CHANNELS.includes(input.channel))fail('Acknowledgement channel is invalid.');
+    const notes=rules.optionalText(input.notes,'Acknowledgement notes',2000);
+    return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
+      const row=await lockGift(session,tenant,giftId,expected);
+      rules.assertAcknowledgeable({status:row.status,giftType:row.gift_type,giftDate:row.gift_date,acknowledgedOn:row.acknowledged_on??null},acknowledgedOn,today());
+      const {rows:[updated]}=await session.query(
+        `/*fr-gift:status*/ UPDATE fundraising_gifts SET acknowledged_on=$3::date,acknowledgement_channel=$4,acknowledgement_notes=$5,version=version+1,updated_at=$6::timestamptz
+         WHERE tenant_id=$1 AND gift_id=$2 AND version=$7 AND acknowledged_on IS NULL RETURNING ${GIFT_COLUMNS}`,[tenant,giftId,acknowledgedOn,input.channel,notes,now(),expected]);
+      if(!updated)conflict('Gift version conflict. Reload before retrying.');
+      await appendEvent(session,{tenant,targetType:'gift',targetId:giftId,action:'gift.acknowledged',actor,details:{acknowledgedOn,channel:input.channel,notes,fromVersion:expected,toVersion:Number(updated.version)}});
+      return {gift:(await hydrate(session,tenant,[updated]))[0]};
+    });
+  }
+
+  // ---- gifts: reads -------------------------------------------------------
+
+  const filterKey=filter=>sha256(JSON.stringify([filter.partyId,filter.campaignId,filter.status,filter.from,filter.to]));
+  const validInstant=value=>typeof value==='string'&&!Number.isNaN(Date.parse(value))&&new Date(value).toISOString()===value;
+  function decodeCursor(value,tenant,filter){
+    if(value===undefined||value===null)return null;
+    try{
+      if(typeof value!=='string'||value.length>1000)throw new Error('cursor');
+      const decoded=Buffer.from(value,'base64url');if(decoded.toString('base64url')!==value)throw new Error('cursor');
+      const parsed=JSON.parse(decoded.toString('utf8'));
+      if(parsed.kind!=='gift'||parsed.tenantId!==tenant||parsed.filter!==filterKey(filter)||!validInstant(parsed.asOf)||typeof parsed.lastDate!=='string'||typeof parsed.lastId!=='string')throw new Error('cursor');
+      rules.assertIsoDate(parsed.lastDate,'Cursor date');assertUuid(parsed.lastId,'Cursor ID');
+      return parsed;
+    }catch{fail('Gift cursor is invalid.');}
+  }
+  async function listGifts(tenantId,options={}){
+    const tenant=assertUuid(tenantId,'Tenant ID'),take=count(options.limit??50,'Limit',100);
+    const filter={partyId:optionalUuid(options.partyId,'Donor'),campaignId:optionalUuid(options.campaignId,'Campaign ID'),status:enumOrNull(options.status,rules.GIFT_STATUSES,'Gift status'),
+      from:dateOrNull(options.from,'From date'),to:dateOrNull(options.to,'To date')};
+    const cursor=decodeCursor(options.cursor,tenant,filter),asOf=cursor?.asOf??now();
+    return tenantPool.withTenantSession(tenant,async session=>{
+      const {rows}=await session.query(
+        `/*fr-gift:list*/ SELECT ${GIFT_COLUMNS} FROM fundraising_gifts
+         WHERE tenant_id=$1 AND ($2::uuid IS NULL OR party_id=$2) AND ($3::uuid IS NULL OR campaign_id=$3) AND ($4::text IS NULL OR status=$4)
+           AND ($5::date IS NULL OR gift_date>=$5::date) AND ($6::date IS NULL OR gift_date<=$6::date) AND created_at<=$7::timestamptz
+           AND ($8::date IS NULL OR (gift_date,gift_id)<($8::date,$9::uuid))
+         ORDER BY gift_date DESC,gift_id DESC LIMIT $10`,
+        [tenant,filter.partyId,filter.campaignId,filter.status,filter.from,filter.to,asOf,cursor?.lastDate??null,cursor?.lastId??null,take+1]);
+      const page=rows.slice(0,take),gifts=await hydrate(session,tenant,page),last=gifts.at(-1);
+      const nextCursor=rows.length>take&&last?Buffer.from(JSON.stringify({kind:'gift',tenantId:tenant,asOf,lastDate:last.giftDate,lastId:last.giftId,filter:filterKey(filter)})).toString('base64url'):null;
+      return {gifts,nextCursor,asOf};
+    });
+  }
+
+  async function getGift(tenantId,giftId){
+    const tenant=assertUuid(tenantId,'Tenant ID'),id=assertUuid(giftId,'Gift ID');
+    return tenantPool.withTenantSession(tenant,async session=>{
+      const {rows:[row]}=await session.query(`/*fr-gift:get*/ SELECT ${GIFT_COLUMNS} FROM fundraising_gifts WHERE tenant_id=$1 AND gift_id=$2`,[tenant,id]);
+      if(!row)notFound('Gift was not found.');
+      const [gift]=await hydrate(session,tenant,[row]);
+      const {rows:events}=await session.query(
+        `/*fr-gift:events*/ SELECT event_id,target_type,target_id,action,actor_identity_id,details,at FROM fundraising_events
+         WHERE tenant_id=$1 AND ((target_type='gift' AND target_id=$2::uuid)
+           OR (target_type='receipt' AND target_id IN (SELECT receipt_id FROM fundraising_receipts WHERE tenant_id=$1 AND gift_id=$2::uuid)))
+         ORDER BY at,event_id`,[tenant,id]);
+      const {rows:receipts}=await session.query(
+        `/*fr-gift:receipts*/ SELECT receipt_id,gift_id,party_id,status,receipt_number,profile_version,snapshot,snapshot_sha256,monetary_cents::text AS monetary_cents,currency,
+           issue_date::text AS issue_date,issue_channel,prior_receipt_id,void_reason,version,created_at
+         FROM fundraising_receipts WHERE tenant_id=$1 AND gift_id=$2 ORDER BY created_at,receipt_id`,[tenant,id]);
+      return {gift,events:events.map(mapEvent),receipts:receipts.map(mapReceipt)};
+    });
+  }
+
+  // Exact shape the acknowledgement job handler relies on (plan section 4).
+  async function getGiftForJob(tenantId,giftId){
+    const tenant=assertUuid(tenantId,'Tenant ID'),id=assertUuid(giftId,'Gift ID');
+    const {rows:[row]}=await tenantPool.withTenantSession(tenant,session=>session.query(
+      `/*fr-gift:job*/ SELECT gift_id,party_id,status,(acknowledged_on IS NOT NULL) AS acknowledged,recorded_by_identity_id,amount_cents::text AS amount_cents,currency,
+         gift_date::text AS gift_date,version FROM fundraising_gifts WHERE tenant_id=$1 AND gift_id=$2`,[tenant,id]));
+    return row?{giftId:row.gift_id,partyId:row.party_id,status:row.status,acknowledged:row.acknowledged===true,recordedByIdentityId:row.recorded_by_identity_id,
+      amountCents:safe(row.amount_cents,'Gift amount'),currency:row.currency,giftDate:row.gift_date,version:Number(row.version)}:null;
+  }
+
+  // ---- settings -----------------------------------------------------------
+
+  async function getSettings(tenantId){
+    const tenant=assertUuid(tenantId,'Tenant ID'),settings=await tenantPool.withTenantSession(tenant,session=>readSettings(session,tenant));
+    return settings??mapSettings(null);
+  }
+  async function updateSettings(input){
+    const {tenant,actor}=ids(input),next=rules.normalizeSettingsInput(input);
+    return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
+      const existing=await readSettings(session,tenant,'update');
+      let saved;
+      if(!existing){
+        if(next.expectedVersion!==null&&next.expectedVersion!==0)conflict('Settings version conflict. Reload before retrying.');
+        const {rows:[row]}=await session.query(
+          `/*fr-settings:insert*/ INSERT INTO fundraising_settings(tenant_id,base_currency,fiscal_year_start_month,acknowledgement_task_enabled,created_at,updated_at)
+           VALUES($1,$2,$3,$4,$5::timestamptz,$5::timestamptz) ON CONFLICT (tenant_id) DO NOTHING RETURNING ${SETTINGS_COLUMNS}`,
+          [tenant,next.baseCurrency,next.fiscalYearStartMonth,next.acknowledgementTaskEnabled,now()]);
+        if(!row)conflict('Settings version conflict. Reload before retrying.');
+        saved=mapSettings(row);
+      }else{
+        if(next.expectedVersion!==existing.version)conflict('Settings version conflict. Reload before retrying.');
+        if(next.baseCurrency!==existing.baseCurrency){
+          const {rows:[usage]}=await session.query(
+            `/*fr-settings:usage*/ SELECT (EXISTS(SELECT 1 FROM fundraising_gifts WHERE tenant_id=$1) OR EXISTS(SELECT 1 FROM fundraising_campaigns WHERE tenant_id=$1)
+               OR EXISTS(SELECT 1 FROM fundraising_pledges WHERE tenant_id=$1)) AS used`,[tenant]);
+          if(usage?.used)conflict('The tenant currency cannot change once fundraising records exist.');
+        }
+        const {rows:[row]}=await session.query(
+          `/*fr-settings:update*/ UPDATE fundraising_settings SET base_currency=$2,fiscal_year_start_month=$3,acknowledgement_task_enabled=$4,version=version+1,updated_at=$5::timestamptz
+           WHERE tenant_id=$1 AND version=$6 RETURNING ${SETTINGS_COLUMNS}`,[tenant,next.baseCurrency,next.fiscalYearStartMonth,next.acknowledgementTaskEnabled,now(),existing.version]);
+        if(!row)conflict('Settings version conflict. Reload before retrying.');
+        saved=mapSettings(row);
+      }
+      await appendEvent(session,{tenant,targetType:'settings',targetId:tenant,action:existing?'settings.updated':'settings.created',actor,
+        details:{from:existing?{baseCurrency:existing.baseCurrency,fiscalYearStartMonth:existing.fiscalYearStartMonth,acknowledgementTaskEnabled:existing.acknowledgementTaskEnabled}:null,
+          to:{baseCurrency:saved.baseCurrency,fiscalYearStartMonth:saved.fiscalYearStartMonth,acknowledgementTaskEnabled:saved.acknowledgementTaskEnabled},version:saved.version}});
+      return saved;
+    });
+  }
+
+  // ---- campaigns ----------------------------------------------------------
+
+  async function listCampaigns(tenantId,{status=null,limit=50,offset=0}={}){
+    const tenant=assertUuid(tenantId,'Tenant ID'),take=count(limit,'Limit',100),skip=offsetOf(offset),state=enumOrNull(status,rules.CAMPAIGN_STATUSES,'Campaign status');
+    const {rows}=await tenantPool.withTenantSession(tenant,session=>session.query(
+      `/*fr-campaign:list*/ SELECT ${CAMPAIGN_COLUMNS} FROM fundraising_campaigns WHERE tenant_id=$1 AND ($2::text IS NULL OR status=$2)
+       ORDER BY start_date DESC NULLS LAST,campaign_id LIMIT $3 OFFSET $4`,[tenant,state,take,skip]));
+    return rows.map(mapCampaign);
+  }
+  async function createCampaign(input){
+    const {tenant,actor}=ids(input),campaignId=assertUuid(input.campaignId??randomUUID(),'Campaign ID'),campaign=rules.normalizeCampaignInput(input);
+    return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
+      const settings=await requireSettings(session,tenant);
+      if(campaign.currency!==null&&campaign.currency!==settings.baseCurrency)fail('Campaign currency must match the tenant currency.');
+      const {rows:[row]}=await session.query(
+        `/*fr-campaign:insert*/ INSERT INTO fundraising_campaigns(tenant_id,campaign_id,name,campaign_type,goal_cents,currency,start_date,end_date,status,description)
+         VALUES($1,$2,$3,$4,$5,$6,$7::date,$8::date,$9,$10) RETURNING ${CAMPAIGN_COLUMNS}`,
+        [tenant,campaignId,campaign.name,campaign.campaignType,campaign.goalCents,settings.baseCurrency,campaign.startDate,campaign.endDate,campaign.status,campaign.description]);
+      await appendEvent(session,{tenant,targetType:'campaign',targetId:campaignId,action:'campaign.created',actor,details:{name:campaign.name,campaignType:campaign.campaignType,goalCents:campaign.goalCents}});
+      return mapCampaign(row);
+    });
+  }
+  async function updateCampaign(input){
+    const {tenant,actor}=ids(input),campaignId=assertUuid(input.campaignId,'Campaign ID'),expected=rules.expectedVersion(input.expectedVersion);
+    refuseKeys(input,['currency']);
+    const patch=pick(input,['name','campaignType','goalCents','startDate','endDate','status','description']);
+    return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
+      const {rows:[existing]}=await session.query(`/*fr-campaign:lock*/ SELECT ${CAMPAIGN_COLUMNS} FROM fundraising_campaigns WHERE tenant_id=$1 AND campaign_id=$2 FOR UPDATE`,[tenant,campaignId]);
+      if(!existing)notFound('Campaign was not found.');
+      if(Number(existing.version)!==expected)conflict('Campaign version conflict. Reload before retrying.');
+      const before=mapCampaign(existing),next=rules.normalizeCampaignInput(rules.mergePatch(before,patch,Object.keys(patch)));
+      const {rows:[row]}=await session.query(
+        `/*fr-campaign:update*/ UPDATE fundraising_campaigns SET name=$3,campaign_type=$4,goal_cents=$5,start_date=$6::date,end_date=$7::date,status=$8,description=$9,version=version+1,updated_at=$11::timestamptz
+         WHERE tenant_id=$1 AND campaign_id=$2 AND version=$10 RETURNING ${CAMPAIGN_COLUMNS}`,
+        [tenant,campaignId,next.name,next.campaignType,next.goalCents,next.startDate,next.endDate,next.status,next.description,expected,now()]);
+      if(!row)conflict('Campaign version conflict. Reload before retrying.');
+      await appendEvent(session,{tenant,targetType:'campaign',targetId:campaignId,action:'campaign.updated',actor,details:{changedFields:Object.keys(patch),fromVersion:expected,toVersion:Number(row.version)}});
+      return mapCampaign(row);
+    });
+  }
+
+  // ---- designations -------------------------------------------------------
+
+  async function listDesignations(tenantId,{status=null,limit=50,offset=0}={}){
+    const tenant=assertUuid(tenantId,'Tenant ID'),take=count(limit,'Limit',100),skip=offsetOf(offset),state=enumOrNull(status,rules.DESIGNATION_STATUSES,'Designation status');
+    const {rows}=await tenantPool.withTenantSession(tenant,session=>session.query(
+      `/*fr-designation:list*/ SELECT ${DESIGNATION_COLUMNS} FROM fundraising_designations WHERE tenant_id=$1 AND ($2::text IS NULL OR status=$2)
+       ORDER BY name,designation_id LIMIT $3 OFFSET $4`,[tenant,state,take,skip]));
+    return rows.map(mapDesignation);
+  }
+  async function createDesignation(input){
+    const {tenant,actor}=ids(input),designationId=assertUuid(input.designationId??randomUUID(),'Designation ID'),designation=rules.normalizeDesignationInput(input);
+    return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
+      await requireDesignation(session,tenant,designation.parentDesignationId);
+      const {rows:[row]}=await session.query(
+        `/*fr-designation:insert*/ INSERT INTO fundraising_designations(tenant_id,designation_id,name,department,parent_designation_id,account_code,description,status)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING ${DESIGNATION_COLUMNS}`,
+        [tenant,designationId,designation.name,designation.department,designation.parentDesignationId,designation.accountCode,designation.description,designation.status]);
+      await appendEvent(session,{tenant,targetType:'designation',targetId:designationId,action:'designation.created',actor,details:{name:designation.name,parentDesignationId:designation.parentDesignationId}});
+      return mapDesignation(row);
+    });
+  }
+  async function updateDesignation(input){
+    const {tenant,actor}=ids(input),designationId=assertUuid(input.designationId,'Designation ID'),expected=rules.expectedVersion(input.expectedVersion);
+    const patch=pick(input,['name','department','parentDesignationId','accountCode','description','status']);
+    return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
+      // Re-parenting serialises on every designation row of the tenant, in id order, so two moves cannot each look safe and together form a cycle.
+      if(patch.parentDesignationId!==undefined)await session.query('/*fr-designation:tree-lock*/ SELECT designation_id FROM fundraising_designations WHERE tenant_id=$1 ORDER BY designation_id FOR UPDATE',[tenant]);
+      const {rows:[existing]}=await session.query(`/*fr-designation:lock*/ SELECT ${DESIGNATION_COLUMNS} FROM fundraising_designations WHERE tenant_id=$1 AND designation_id=$2 FOR UPDATE`,[tenant,designationId]);
+      if(!existing)notFound('Designation was not found.');
+      if(Number(existing.version)!==expected)conflict('Designation version conflict. Reload before retrying.');
+      const before=mapDesignation(existing),next=rules.normalizeDesignationInput(rules.mergePatch(before,patch,Object.keys(patch)));
+      if(next.parentDesignationId&&next.parentDesignationId!==before.parentDesignationId){
+        if(next.parentDesignationId===designationId)fail('A designation cannot be its own parent.');
+        const {rows:cycle}=await session.query(
+          `/*fr-designation:ancestors*/ WITH RECURSIVE chain AS (
+             SELECT designation_id,parent_designation_id,1 AS depth FROM fundraising_designations WHERE tenant_id=$1 AND designation_id=$2
+             UNION ALL
+             SELECT d.designation_id,d.parent_designation_id,c.depth+1 FROM fundraising_designations d
+               JOIN chain c ON d.tenant_id=$1 AND d.designation_id=c.parent_designation_id WHERE c.depth<200)
+           SELECT 1 AS cycle FROM chain WHERE designation_id=$3 LIMIT 1`,[tenant,next.parentDesignationId,designationId]);
+        if(cycle.length)fail('That parent would make the designation hierarchy circular.');
+      }
+      const {rows:[row]}=await session.query(
+        `/*fr-designation:update*/ UPDATE fundraising_designations SET name=$3,department=$4,parent_designation_id=$5,account_code=$6,description=$7,status=$8,version=version+1,updated_at=$10::timestamptz
+         WHERE tenant_id=$1 AND designation_id=$2 AND version=$9 RETURNING ${DESIGNATION_COLUMNS}`,
+        [tenant,designationId,next.name,next.department,next.parentDesignationId,next.accountCode,next.description,next.status,expected,now()]);
+      if(!row)conflict('Designation version conflict. Reload before retrying.');
+      await appendEvent(session,{tenant,targetType:'designation',targetId:designationId,action:'designation.updated',actor,details:{changedFields:Object.keys(patch),fromVersion:expected,toVersion:Number(row.version)}});
+      return mapDesignation(row);
+    });
+  }
+
+  // ---- pledges ------------------------------------------------------------
+
+  const giftForSchedule=row=>({giftId:row.gift_id,partyId:row.party_id,pledgeId:row.pledge_id,status:row.status,giftType:row.gift_type,giftDate:row.gift_date,amountCents:safe(row.amount_cents,'Gift amount')});
+  async function pledgeViews(session,tenant,rows,asOf){
+    if(!rows.length)return [];
+    const {rows:linked}=await session.query(
+      `/*fr-pledge:gifts*/ SELECT gift_id,party_id,pledge_id,status,gift_type,gift_date::text AS gift_date,amount_cents::text AS amount_cents FROM fundraising_gifts
+       WHERE tenant_id=$1 AND pledge_id=ANY($2::uuid[])`,[tenant,rows.map(row=>row.pledge_id)]);
+    return rows.map(row=>{
+      const stored=mapPledgeStored(row),result=rules.pledgeSchedule(stored,linked.filter(item=>item.pledge_id===row.pledge_id).map(giftForSchedule),asOf);
+      return {...stored,receivedCents:result.receivedCents,balanceCents:result.balanceCents,overdueCents:result.overdueCents,schedule:result.schedule};
+    });
+  }
+  async function getPledge(tenantId,pledgeId,{asOf=null}={}){
+    const tenant=assertUuid(tenantId,'Tenant ID'),id=assertUuid(pledgeId,'Pledge ID'),at=asOfOf(asOf);
+    return tenantPool.withTenantSession(tenant,async session=>{
+      const {rows:[row]}=await session.query(`/*fr-pledge:get*/ SELECT ${PLEDGE_COLUMNS} FROM fundraising_pledges WHERE tenant_id=$1 AND pledge_id=$2`,[tenant,id]);
+      if(!row)notFound('Pledge was not found.');
+      return (await pledgeViews(session,tenant,[row],at))[0];
+    });
+  }
+  async function listPledges(tenantId,{partyId=null,status=null,limit=50,offset=0,asOf=null}={}){
+    const tenant=assertUuid(tenantId,'Tenant ID'),take=count(limit,'Limit',100),skip=offsetOf(offset),party=optionalUuid(partyId,'Donor'),state=enumOrNull(status,rules.PLEDGE_STATUSES,'Pledge status'),at=asOfOf(asOf);
+    return tenantPool.withTenantSession(tenant,async session=>{
+      const {rows}=await session.query(
+        `/*fr-pledge:list*/ SELECT ${PLEDGE_COLUMNS} FROM fundraising_pledges WHERE tenant_id=$1 AND ($2::uuid IS NULL OR party_id=$2) AND ($3::text IS NULL OR status=$3)
+         ORDER BY start_date DESC,pledge_id LIMIT $4 OFFSET $5`,[tenant,party,state,take,skip]);
+      return pledgeViews(session,tenant,rows,at);
+    });
+  }
+  async function createPledge(input){
+    const {tenant,actor}=ids(input),pledgeId=assertUuid(input.pledgeId??randomUUID(),'Pledge ID'),pledge=rules.normalizePledgeInput(input),at=asOfOf(input.asOf);
+    return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
+      const settings=await requireSettings(session,tenant);
+      if(pledge.currency!==null&&pledge.currency!==settings.baseCurrency)fail('Pledge currency must match the tenant currency.');
+      await requireParty(session,tenant,pledge.partyId);await requireDesignation(session,tenant,pledge.designationId);await requireCampaign(session,tenant,pledge.campaignId);
+      const {rows:[row]}=await session.query(
+        `/*fr-pledge:insert*/ INSERT INTO fundraising_pledges(tenant_id,pledge_id,party_id,name,amount_cents,currency,start_date,installments,frequency,designation_id,campaign_id,status,notes,created_by_identity_id)
+         VALUES($1,$2,$3,$4,$5,$6,$7::date,$8,$9,$10,$11,$12,$13,$14) RETURNING ${PLEDGE_COLUMNS}`,
+        [tenant,pledgeId,pledge.partyId,pledge.name,pledge.amountCents,settings.baseCurrency,pledge.startDate,pledge.installments,pledge.frequency,pledge.designationId,pledge.campaignId,pledge.status,pledge.notes,actor]);
+      await appendEvent(session,{tenant,targetType:'pledge',targetId:pledgeId,action:'pledge.created',actor,details:{partyId:pledge.partyId,amountCents:pledge.amountCents,installments:pledge.installments,frequency:pledge.frequency}});
+      return (await pledgeViews(session,tenant,[row],at))[0];
+    });
+  }
+  async function updatePledge(input){
+    const {tenant,actor}=ids(input),pledgeId=assertUuid(input.pledgeId,'Pledge ID'),expected=rules.expectedVersion(input.expectedVersion),at=asOfOf(input.asOf);
+    refuseKeys(input,['partyId','currency']);
+    const patch=pick(input,['name','amountCents','startDate','installments','frequency','designationId','campaignId','status','notes']);
+    return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
+      const {rows:[existing]}=await session.query(`/*fr-pledge:lock*/ SELECT ${PLEDGE_COLUMNS} FROM fundraising_pledges WHERE tenant_id=$1 AND pledge_id=$2 FOR UPDATE`,[tenant,pledgeId]);
+      if(!existing)notFound('Pledge was not found.');
+      if(Number(existing.version)!==expected)conflict('Pledge version conflict. Reload before retrying.');
+      const before=mapPledgeStored(existing),next=rules.normalizePledgeInput(rules.mergePatch(before,patch,Object.keys(patch)));
+      if(patch.designationId!==undefined)await requireDesignation(session,tenant,next.designationId);
+      if(patch.campaignId!==undefined)await requireCampaign(session,tenant,next.campaignId);
+      const {rows:[sum]}=await session.query(
+        `/*fr-pledge:received*/ SELECT COALESCE(SUM(amount_cents),0)::text AS received_cents FROM fundraising_gifts WHERE tenant_id=$1 AND pledge_id=$2 AND status='posted'`,[tenant,pledgeId]);
+      if(next.amountCents<safe(sum.received_cents,'Received total'))conflict('The pledge amount cannot drop below what has already been received.');
+      const {rows:[row]}=await session.query(
+        `/*fr-pledge:update*/ UPDATE fundraising_pledges SET name=$3,amount_cents=$4,start_date=$5::date,installments=$6,frequency=$7,designation_id=$8,campaign_id=$9,status=$10,notes=$11,version=version+1,updated_at=$13::timestamptz
+         WHERE tenant_id=$1 AND pledge_id=$2 AND version=$12 RETURNING ${PLEDGE_COLUMNS}`,
+        [tenant,pledgeId,next.name,next.amountCents,next.startDate,next.installments,next.frequency,next.designationId,next.campaignId,next.status,next.notes,expected,now()]);
+      if(!row)conflict('Pledge version conflict. Reload before retrying.');
+      await appendEvent(session,{tenant,targetType:'pledge',targetId:pledgeId,action:'pledge.updated',actor,details:{changedFields:Object.keys(patch),fromVersion:expected,toVersion:Number(row.version)}});
+      return (await pledgeViews(session,tenant,[row],at))[0];
+    });
+  }
+
+  // ---- donor summary ------------------------------------------------------
+
+  async function getDonorSummary(tenantId,partyId,{asOf=null}={}){
+    const tenant=assertUuid(tenantId,'Tenant ID'),party=assertUuid(partyId,'Donor'),at=asOfOf(asOf);
+    return tenantPool.withTenantSession(tenant,async session=>{
+      await requireParty(session,tenant,party).catch(error=>{if(error.code===PERSISTENCE_CODES.INVALID)notFound('Donor was not found.');throw error;});
+      const settings=await readSettings(session,tenant),startMonth=settings?.fiscalYearStartMonth??7;
+      const current=rules.fiscalYearRange(at,startMonth),previous=rules.fiscalYearRange(rules.dayBefore(current.start),startMonth);
+      const {rows:[row]}=await session.query(
+        `/*fr-summary:donor*/ SELECT COALESCE(SUM(amount_cents),0)::text AS lifetime_cents,COUNT(*)::int AS gift_count,MIN(gift_date)::text AS first_gift_date,MAX(gift_date)::text AS last_gift_date,
+           COALESCE(MAX(amount_cents),0)::text AS largest_gift_cents,
+           COALESCE(SUM(amount_cents) FILTER (WHERE gift_date>=$4::date AND gift_date<=$5::date),0)::text AS current_cents,
+           COALESCE(SUM(amount_cents) FILTER (WHERE gift_date>=$6::date AND gift_date<=$7::date),0)::text AS previous_cents
+         FROM fundraising_gifts WHERE tenant_id=$1 AND party_id=$2 AND status='posted' AND gift_type NOT IN ('fee_payment','in_kind') AND gift_date<=$3::date`,
+        [tenant,party,at,current.start,current.end,previous.start,previous.end]);
+      const {rows:open}=await session.query(
+        `/*fr-pledge:open*/ SELECT ${PLEDGE_COLUMNS} FROM fundraising_pledges WHERE tenant_id=$1 AND party_id=$2 AND status IN ('active','paused')`,[tenant,party]);
+      const pledges=await pledgeViews(session,tenant,open,at);
+      return {
+        partyId:party,currency:settings?.baseCurrency??null,lifetimeCents:safe(row.lifetime_cents,'Lifetime total'),giftCount:Number(row.gift_count),
+        firstGiftDate:row.first_gift_date??null,lastGiftDate:row.last_gift_date??null,largestGiftCents:safe(row.largest_gift_cents,'Largest gift'),
+        currentFiscalYear:{label:current.label,totalCents:safe(row.current_cents,'Fiscal year total')},previousFiscalYear:{label:previous.label,totalCents:safe(row.previous_cents,'Fiscal year total')},
+        openPledgeBalanceCents:pledges.reduce((total,item)=>total+item.balanceCents,0),overduePledgeCents:pledges.reduce((total,item)=>total+item.overdueCents,0)
+      };
+    });
+  }
+
+  return Object.freeze({
+    getSettings,updateSettings,listCampaigns,createCampaign,updateCampaign,listDesignations,createDesignation,updateDesignation,
+    listGifts,getGift,createGift,correctGift,voidGift,refundGift,acknowledgeGift,listPledges,getPledge,createPledge,updatePledge,getDonorSummary,getGiftForJob
+  });
+}

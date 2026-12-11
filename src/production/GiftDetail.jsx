@@ -1,0 +1,80 @@
+import React,{useMemo,useState} from 'react';
+import FundraisingActionDialog from './FundraisingActionDialog.jsx';
+import FundraisingDialog from './FundraisingDialog.jsx';
+import {ReceiptPrepareDialog} from './FundraisingReceiptDialogs.jsx';
+import GiftEntryForm from './GiftEntryForm.jsx';
+import {resourceGate,statusBadge,useResource} from './FundraisingStates.jsx';
+import {createFundraisingApi} from './fundraisingApi.js';
+import {todayIso} from './fundraisingForms.js';
+import {useDonorNames} from './fundraisingDonors.js';
+import {ACK_CHANNELS,GIFT_KINDS,GIFT_STATUSES,GIFT_TYPES,PAYMENT_METHODS,designationPath,labelOf,RECEIPT_STATUSES} from './fundraisingLabels.js';
+import {formatMoney} from './fundraisingMoney.js';
+
+const EVENT_LABELS={'gift.created':'Gift recorded','gift.corrected':'Gift corrected','gift.voided':'Gift voided','gift.refunded':'Gift refunded','gift.acknowledged':'Gift acknowledged',
+  'receipt.prepared':'Receipt prepared','receipt.issued':'Receipt issued','receipt.voided':'Receipt voided','receipt.reissue_prepared':'Replacement receipt prepared'};
+const REASON={name:'reason',label:'Reason',type:'textarea',required:true,maxLength:2000,help:'Recorded in the gift history.'};
+
+// One gift: facts, allocations, history and the actions the signed-in role may take. Every change carries the saved version;
+// a 409 from the server becomes a Reload prompt rather than a silent overwrite.
+export default function GiftDetail({client,access,giftId,reference,donors,locale,seed=null,today=todayIso(),onClose,onChanged}){
+  const api=useMemo(()=>createFundraisingApi(client),[client]);
+  const resource=useResource(signal=>api.getGift(giftId,{signal}),[client,giftId],seed?.detail);
+  const [dialog,setDialog]=useState(null);
+  const gift=resource.data?.gift,names=useDonorNames(donors,gift?[gift.partyId]:[]);
+  const gate=resourceGate(resource,{loading:'Opening the gift…'});
+  if(gate)return <section aria-label="Gift">{onClose?<button type="button" className="prod-secondary" onClick={onClose}>Back to gifts</button>:null}{gate}</section>;
+  const {events,receipts}=resource.data,money=cents=>formatMoney(cents,gift.currency,locale),campaigns=reference?.campaigns||[],designations=reference?.designations||[];
+  const posted=gift.status==='posted',hasReceipt=Boolean(gift.activeReceipt),isFee=gift.giftType==='fee_payment';
+  const close=()=>setDialog(null),done=updated=>{setDialog(null);resource.reload();onChanged?.(updated);};
+  const reload=()=>{setDialog(null);resource.reload();};
+  const donorName=names(gift.partyId);
+  const pathOf=id=>{const found=designations.find(item=>item.designationId===id);return found?designationPath(found,designations):'Unknown designation';};
+  const dialogs={
+    void:<FundraisingActionDialog title="Void gift" idPrefix="fr-void" description="Voiding takes this gift out of every total. It cannot be undone." fields={[REASON]} submitLabel="Void gift" onClose={close} onReload={reload}
+      onSubmit={async values=>done(await api.voidGift(gift.giftId,{expectedVersion:gift.version,reason:values.reason}))}/>,
+    refund:<FundraisingActionDialog title="Refund gift" idPrefix="fr-refund" description="A refund takes this gift out of every total. It cannot be undone." submitLabel="Refund gift" onClose={close} onReload={reload}
+      fields={[REASON,{name:'refundDate',label:'Refund date',type:'date',required:true,min:gift.giftDate,max:today,help:'On or after the gift date and not in the future.'}]}
+      onSubmit={async values=>done(await api.refundGift(gift.giftId,{expectedVersion:gift.version,reason:values.reason,refundDate:values.refundDate}))}/>,
+    ack:<FundraisingActionDialog title="Acknowledge gift" idPrefix="fr-ack" description="Record that the donor was thanked. A gift is acknowledged once." submitLabel="Record acknowledgement" onClose={close} onReload={reload}
+      fields={[{name:'acknowledgedOn',label:'Acknowledged on',type:'date',required:true,defaultToday:true,min:gift.giftDate,max:today},
+        {name:'channel',label:'Channel',type:'select',required:true,options:ACK_CHANNELS,placeholder:'Choose a channel'},{name:'notes',label:'Notes',type:'textarea',maxLength:2000}]}
+      onSubmit={async values=>done(await api.acknowledgeGift(gift.giftId,{expectedVersion:gift.version,acknowledgedOn:values.acknowledgedOn,channel:values.channel,...(values.notes?{notes:values.notes}:{})}))}/>,
+    correct:<FundraisingDialog title="Correct gift" onClose={close} idPrefix="fr-correct">
+      <GiftEntryForm client={client} gift={gift} donor={{partyId:gift.partyId,displayName:donorName}} designations={designations} campaigns={campaigns} locale={locale} today={today} heading={false}
+        onSaved={updated=>{resource.reload();onChanged?.(updated);}} onCancel={close} onReload={reload}/></FundraisingDialog>,
+    receipt:<ReceiptPrepareDialog client={client} gift={gift} locale={locale} onClose={close} onReload={reload} onDone={done}/>
+  };
+  return <article className="fr-detail" aria-labelledby="fr-gift-title">
+    <header className="fr-panel-head"><div>{onClose?<button type="button" className="prod-secondary" onClick={onClose}>Back to gifts</button>:null}
+      <h2 id="fr-gift-title">Gift of {money(gift.amountCents)}</h2></div>{statusBadge(gift.status,GIFT_STATUSES)}</header>
+    {gift.status!=='posted'?<p className="fr-note">This gift is {gift.status}{gift.statusReason?`: ${gift.statusReason}`:''}{gift.refundDate?` (refunded ${gift.refundDate})`:''}. It no longer counts toward totals.</p>:null}
+    <dl className="fr-facts">
+      <div><dt>Donor</dt><dd>{donorName}</dd></div><div><dt>Gift date</dt><dd>{gift.giftDate}</dd></div>
+      <div><dt>Type</dt><dd>{labelOf(GIFT_TYPES,gift.giftType)}</dd></div><div><dt>Payment method</dt><dd>{labelOf(PAYMENT_METHODS,gift.paymentMethod)}</dd></div>
+      <div><dt>Kind</dt><dd>{labelOf(GIFT_KINDS,gift.giftKind)}</dd></div><div><dt>Campaign</dt><dd>{campaigns.find(item=>item.campaignId===gift.campaignId)?.name||'No campaign'}</dd></div>
+      <div><dt>External reference</dt><dd>{gift.externalRef||'None'}</dd></div><div><dt>Notes</dt><dd>{gift.notes||'None'}</dd></div>
+      <div><dt>Acknowledgement</dt><dd>{gift.acknowledgement?`${gift.acknowledgement.acknowledgedOn} by ${labelOf(ACK_CHANNELS,gift.acknowledgement.channel)}`:'Not acknowledged'}</dd></div>
+      <div><dt>Receipt</dt><dd>{gift.activeReceipt?.receiptNumber||(hasReceipt?'Issued':'None')}</dd></div>
+    </dl>
+    {posted&&(access.canWrite||access.canAdmin)?<div className="fr-actions" role="group" aria-label="Gift actions">
+      {access.canWrite&&posted?<button type="button" disabled={hasReceipt} onClick={()=>setDialog('correct')}>Correct gift</button>:null}
+      {access.canWrite&&posted&&!gift.acknowledgement&&!isFee?<button type="button" onClick={()=>setDialog('ack')}>Acknowledge gift</button>:null}
+      {access.canWrite&&posted&&!hasReceipt&&!isFee?<button type="button" onClick={()=>setDialog('receipt')}>Prepare receipt</button>:null}
+      {access.canWrite&&posted?<button type="button" className="prod-danger" onClick={()=>setDialog('void')}>Void gift</button>:null}
+      {access.canAdmin&&posted?<button type="button" className="prod-danger" onClick={()=>setDialog('refund')}>Refund gift</button>:null}
+    </div>:null}
+    {access.canWrite&&posted&&hasReceipt?<p className="fr-note">A receipt has been issued for this gift. Void the receipt before correcting it.</p>:null}
+    <h3>Allocations</h3>
+    <div className="fr-table-wrap"><table className="fr-table"><thead><tr><th scope="col">Designation</th><th scope="col">Amount</th></tr></thead>
+      <tbody>{gift.allocations.map(row=><tr key={row.designationId}><th scope="row">{pathOf(row.designationId)}</th><td className="fr-num">{money(row.amountCents)}</td></tr>)}</tbody>
+      <tfoot><tr><th scope="row">Total</th><td className="fr-num">{money(gift.amountCents)}</td></tr></tfoot></table></div>
+    <h3>History</h3>
+    {events.length?<ol className="fr-history">{events.map(event=><li key={event.eventId}><strong>{EVENT_LABELS[event.action]||event.action}</strong> <time dateTime={event.at}>{String(event.at).slice(0,16).replace('T',' ')}</time>
+      {event.details?.reason?<p>Reason: {event.details.reason}</p>:null}{event.details?.changedFields?.length?<p>Changed: {event.details.changedFields.join(', ')}</p>:null}</li>)}</ol>:<p>No history recorded.</p>}
+    <h3>Receipts</h3>
+    {receipts.length?<ul className="fr-receipt-list">{receipts.map(item=>
+      <li key={item.receiptId}>{item.receiptNumber||'Not issued'} · {labelOf(RECEIPT_STATUSES,item.status)} · {formatMoney(item.monetaryCents,item.currency,locale)}</li>)}</ul>
+      :<p>No receipts for this gift.</p>}
+    {dialog?dialogs[dialog]:null}
+  </article>;
+}
