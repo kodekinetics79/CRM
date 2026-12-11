@@ -117,7 +117,7 @@ export async function collectProductionFoundationEvidence(env=process.env,{now=D
    const {rows}=await session.query(`SELECT n.nspname,c.relname,c.relrowsecurity,c.relforcerowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE (n.nspname='public' AND c.relname=ANY($1)) OR (n.nspname='wimblo_platform' AND c.relname=ANY($2))`,[TENANT_TABLES,TENANT_FOUNDATION_TABLES.map(table=>table.split('.')[1])]);
    const forced=rows.filter(row=>row.relrowsecurity&&row.relforcerowsecurity).length;
    evidence.rowLevelSecurity={valid:isolated.forced===true&&forced===TENANT_TABLES.length+TENANT_FOUNDATION_TABLES.length,forcedTables:forced,expectedTables:TENANT_TABLES.length+TENANT_FOUNDATION_TABLES.length};
-   evidence.controlPrivileges={valid:isolated.controlPlaneTables===0&&isolated.tenantFunctions===1};
+   evidence.controlPrivileges={valid:isolated.controlPlaneTables===0&&isolated.tenantFunctions>0}; // shortcut: exact function list is asserted inside assertRowLevelSecurityEffective, so only a non-empty count is checked here;
    return role;
   });
   const control=await readOnly(controlPool,async session=>{

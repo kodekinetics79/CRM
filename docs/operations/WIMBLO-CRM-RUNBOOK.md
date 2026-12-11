@@ -81,7 +81,7 @@ Inspection and controlled provisioning on 2026-11-12 established these boundarie
 
 Do not add another paid service, enable autoscaling, or accept an unreviewed provider upgrade.
 
-Schema version note (2026-12-11): the code in the repository working tree defines schema version 22 (`SCHEMA_VERSION` in `server/persistence/migrations.js`). Migrations 19 to 22 are uncommitted: 19 `production-db-integrity-guards`, 20 `object-lifecycle-owner-path` (uncommitted work from another session), 21 `production-hot-path-indexes`, 22 `fundraising-pack-v1` (ten `fundraising_*` tables). The "schema version 18" statement in the unverified block above is therefore at best a historical provider observation. Nothing in this repository shows that any provider database has been migrated to 22; web and worker startup refuse a database whose recorded schema version is not the code's current one (`startupChecks.js`), so deploying this code before the migration has run makes startup fail rather than run on a stale schema.
+Schema version note (2026-12-11): the code in the repository working tree defines schema version 23 (`SCHEMA_VERSION` in `server/persistence/migrations.js`). Migrations 19 to 23 are on branch `fix/audit-wave-1` (not pushed): 19 `production-db-integrity-guards`, 20 `object-lifecycle-owner-path` (uncommitted work from another session), 21 `production-hot-path-indexes`, 22 `fundraising-pack-v1` (ten `fundraising_*` tables), 23 `grants-pack-v1` (five `grant_*` tables). The "schema version 18" statement in the unverified block above is therefore at best a historical provider observation. Nothing in this repository shows that any provider database has been migrated to 23; web and worker startup refuse a database whose recorded schema version is not the code's current one (`startupChecks.js`), so deploying this code before the migration has run makes startup fail rather than run on a stale schema.
 
 ## Required private configuration
 
@@ -172,3 +172,7 @@ An attachment link is an active same-tenant metadata reference. It never grants 
 ## Evidence boundaries
 
 Keep these states separate: implemented, locally verified, CI/PR, merged, deployed, production observed, customer UAT, and customer accepted. A green local run is evidence only for the first two states.
+
+## Grants pack
+
+The grants pack (`/api/grants`) is described in `docs/operations/GRANTS-PACK-V1.md`. It has never been run against a real PostgreSQL; do not enable it for a tenant holding real grant data until `npm run verify:postgres-boundaries` and the foundation verifier have passed on a disposable PostgreSQL 17 database.

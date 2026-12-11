@@ -1,0 +1,140 @@
+import React,{useMemo,useState} from 'react';
+import {DocumentArchiveDialog,DocumentRegisterDialog} from './GrantsDocumentDialog.jsx';
+import GrantsEditDialog from './GrantsEditDialog.jsx';
+import {GiftLinkDialog,GiftUnlinkDialog} from './GrantsGiftDialogs.jsx';
+import {MilestoneCompleteDialog,MilestoneFormDialog,MilestoneReopenDialog} from './GrantsMilestoneDialogs.jsx';
+import GrantsStageDialog from './GrantsStageDialog.jsx';
+import {inlineError,statusBadge,useResource} from './FundraisingStates.jsx';
+import {grantsGate} from './GrantsStates.jsx';
+import {createGrantsApi} from './grantsApi.js';
+import {DOCUMENT_CATEGORIES,DOCUMENT_STATUSES,DRIFT_REASONS,GRANT_STAGES,INTEGRITY_BASES,MILESTONE_KINDS,MILESTONE_STATUSES,VISIBILITIES,allowedNextStages,eventLabel,isOverdue} from './grantsLabels.js';
+import {labelOf} from './fundraisingLabels.js';
+import {formatMoney,sumCents} from './fundraisingMoney.js';
+
+const flag=text=><span className="fr-flag"><span aria-hidden="true">!</span> {text}</span>;
+const day=value=>typeof value==='string'?value.slice(0,10):'';
+const stamp=value=>typeof value==='string'?`${value.slice(0,10)} ${value.slice(11,16)} UTC`:'';
+const ENDED=['declined','closed'];
+
+// One grant: summary, stage and award actions, milestones, evidence documents, linked gifts with live reconciliation, and history. Every change carries the
+// version the page loaded; a conflict becomes a reload prompt. Write controls are absent (not disabled) when the workspace is read-only or the role cannot use them.
+export default function GrantsDetail({client,access,grantId,members=[],locale,today,seed=null,onClose,onChanged}){
+  const api=useMemo(()=>createGrantsApi(client),[client]);
+  const resource=useResource(signal=>api.getGrant(grantId,{signal}),[client,grantId],seed?.detail);
+  const [dialog,setDialog]=useState(null),[notice,setNotice]=useState('');
+  const data=resource.data,grant=data?.grant,links=data?.giftLinks||[],active=links.filter(item=>!item.unlinked);
+  const applicable=Boolean(grant)&&(['awarded','closed'].includes(grant.stage)||links.length>0);
+  const reconciliation=useResource(async signal=>applicable?api.getReconciliation(grantId,{asOf:today},{signal}):null,[client,grantId,applicable,grant?.version,active.map(item=>item.linkId).join(',')],seed?.reconciliation);
+  const back=onClose?<button type="button" className="prod-secondary" onClick={onClose}>Back to grants</button>:null;
+  const gate=grantsGate(resource,{loading:'Opening the grant…'});
+  if(gate)return <section aria-label="Grant" className="fr-detail">{back}{gate}</section>;
+
+  const {milestones,documents,events}=data,money=cents=>formatMoney(cents,grant.currency,locale),who=id=>members.find(item=>item.identityId===id)?.displayName||'A team member';
+  const writable=Boolean(access.writable),admin=Boolean(access.admin),live=!ENDED.includes(grant.stage),rec=reconciliation.data;
+  const close=()=>setDialog(null),reload=()=>{setDialog(null);resource.reload();};
+  const done=(message,updated)=>{setDialog(null);setNotice(message);resource.reload();onChanged?.(updated);};
+  const linkedCents=sumCents(active.map(item=>item.amountCentsAtLink)),common={client,grant,access,members,today,locale,onClose:close,onDone:done,onReload:reload};
+  const target=dialog?.target,open=(name,item=null)=>()=>setDialog({name,target:item}),moves=allowedNextStages(grant,access);
+  const dialogs={
+    stage:()=><GrantsStageDialog {...common} mode="stage" linkedCents={linkedCents}/>,award:()=><GrantsStageDialog {...common} mode="award" linkedCents={linkedCents}/>,
+    edit:()=><GrantsEditDialog {...common}/>,
+    milestone:()=><MilestoneFormDialog {...common} milestone={target}/>,complete:()=><MilestoneCompleteDialog {...common} milestone={target} documents={documents}/>,
+    reopenMilestone:()=><MilestoneReopenDialog {...common} milestone={target}/>,
+    document:()=><DocumentRegisterDialog {...common} documents={documents}/>,archive:()=><DocumentArchiveDialog {...common} document={target}/>,
+    link:()=><GiftLinkDialog {...common} giftLinks={links}/>,unlink:()=><GiftUnlinkDialog {...common} link={target}/>
+  };
+  const driftFor=linkId=>(rec?.drift||[]).filter(item=>item.linkId===linkId).map(item=>labelOf(DRIFT_REASONS,item.reason));
+  const fact=(label,value)=><div key={label}><dt>{label}</dt><dd>{value??'—'}</dd></div>;
+  const period=grant.awardPeriodStart&&grant.awardPeriodEnd?`${grant.awardPeriodStart} to ${grant.awardPeriodEnd}`:null;
+
+  return <article className="fr-detail gr-detail" aria-labelledby="gr-detail-title">
+    <header className="fr-panel-head"><div>{back}<h2 id="gr-detail-title" tabIndex={-1}>{grant.name}</h2><p>{grant.funderName}</p></div>{statusBadge(grant.stage,GRANT_STAGES)}</header>
+    <p role="status" aria-live="polite" className="gr-live">{notice}</p>
+    {resource.status==='error'?inlineError(resource.error,{onReload:resource.reload}):null}
+    {writable?<div className="fr-actions">
+      <button type="button" className="prod-secondary" onClick={open('edit')}>Edit grant</button>
+      {moves.length?<button type="button" onClick={open('stage')}>Change stage</button>:null}
+      {grant.stage==='awarded'?<button type="button" className="prod-secondary" onClick={open('award')}>Amend award</button>:null}</div>:null}
+    {dialog&&dialogs[dialog.name]?dialogs[dialog.name]():null}
+    <dl className="fr-facts">
+      {fact('Funder',grant.funderName)}{fact('Requested',money(grant.requestedCents))}{fact('Awarded',Number.isSafeInteger(grant.awardedCents)?money(grant.awardedCents):'Not awarded')}
+      {fact('Application deadline',grant.applicationDeadline)}{fact('Submitted on',grant.submittedOn)}{fact('Decision date',grant.decisionDate)}{fact('Award period',period)}
+      {fact("Funder's reference",grant.externalRef)}{fact('Open milestones',grant.openMilestoneCount)}
+    </dl>
+    {grant.notes?<p className="fr-pre"><span className="fr-label-text">Notes</span> {grant.notes}</p>:null}
+
+    <section aria-labelledby="gr-milestones-title">
+      <header className="fr-panel-head"><h3 id="gr-milestones-title">Milestones</h3>{writable&&live?<button type="button" onClick={open('milestone')}>Add milestone</button>:null}</header>
+      {milestones.length?<div className="fr-table-wrap"><table className="fr-table">
+        <caption>Milestones for {grant.name}</caption>
+        <thead><tr><th scope="col">Milestone</th><th scope="col">Kind</th><th scope="col">Due</th><th scope="col">Owner</th><th scope="col">Status</th><th scope="col">Evidence</th>
+          <th scope="col"><span className="sr-only">Actions</span></th></tr></thead>
+        <tbody>{milestones.map(item=>{
+          const evidence=item.completion?documents.find(entry=>entry.documentId===item.completion.documentId):null;
+          return <tr key={item.milestoneId}>
+            <th scope="row">{item.name}{item.adminOnly?<> <span className="fr-flag">Owner and admin only</span></>:null}</th><td>{labelOf(MILESTONE_KINDS,item.kind)}</td>
+            <td>{item.dueDate}{isOverdue(item,today)?<> {flag('Overdue')}</>:null}</td><td>{who(item.ownerIdentityId)}</td>
+            <td>{item.status==='completed'?<span className="fr-status is-completed"><span aria-hidden="true">✓</span> Completed {item.completion?.completedOn}</span>:statusBadge('open',MILESTONE_STATUSES)}</td>
+            <td>{item.completion?<>{evidence?.title||'Evidence on file'}<br/><small>{item.completion.reference}</small></>:'—'}</td>
+            <td>{writable&&live&&item.status==='open'?<div className="fr-row-actions">
+              <button type="button" aria-label={`Complete milestone ${item.name}`} onClick={open('complete',item)}>Complete</button>
+              <button type="button" className="prod-secondary" aria-label={`Edit milestone ${item.name}`} onClick={open('milestone',item)}>Edit</button></div>:null}
+              {writable&&item.status==='completed'&&grant.stage!=='closed'?<button type="button" className="prod-secondary" aria-label={`Reopen milestone ${item.name}`}
+                onClick={open('reopenMilestone',item)}>Reopen</button>:null}</td></tr>;})}</tbody>
+      </table></div>:<p>No milestones yet.</p>}
+    </section>
+
+    <section aria-labelledby="gr-documents-title">
+      <header className="fr-panel-head"><h3 id="gr-documents-title">Evidence documents</h3>{writable?<button type="button" onClick={open('document')}>Register document</button>:null}</header>
+      {documents.length?<div className="fr-table-wrap"><table className="fr-table">
+        <caption>Documents for {grant.name}</caption>
+        <thead><tr><th scope="col">Document</th><th scope="col">Category</th><th scope="col">Status</th><th scope="col">Evidence date</th><th scope="col">Source</th><th scope="col">Integrity</th>
+          <th scope="col">Checksum</th><th scope="col">Visible to</th><th scope="col"><span className="sr-only">Actions</span></th></tr></thead>
+        <tbody>{documents.map(item=><tr key={item.documentId}>
+          <th scope="row">{item.title}{item.supersedesDocumentId?<><br/><small>Replaces an earlier document</small></>:null}</th><td>{labelOf(DOCUMENT_CATEGORIES,item.category)}</td>
+          <td>{item.archived?`Archived ${day(item.archived.at)}: ${item.archived.reason}`:labelOf(DOCUMENT_STATUSES,item.docStatus)}</td><td>{item.evidenceDate}</td>
+          <td>{item.source==='object'?`Stored object ${item.objectId}, revision ${item.objectRevision}`:`External: ${item.externalLocation}`}</td><td>{labelOf(INTEGRITY_BASES,item.integrityBasis)}</td>
+          <td><code title={item.sha256}>{item.sha256.slice(0,12)}…</code></td>
+          <td>{item.visibility==='admin'?<span className="fr-flag">{labelOf(VISIBILITIES,'admin')}</span>:labelOf(VISIBILITIES,item.visibility)}</td>
+          <td>{admin&&!item.archived?<button type="button" className="prod-secondary" aria-label={`Archive document ${item.title}`} onClick={open('archive',item)}>Archive</button>:null}</td></tr>)}</tbody>
+      </table></div>:<p>No documents registered yet.</p>}
+    </section>
+
+    <section aria-labelledby="gr-gifts-title">
+      <header className="fr-panel-head"><h3 id="gr-gifts-title">Gifts and reconciliation</h3>{writable&&['awarded','closed'].includes(grant.stage)?<button type="button" onClick={open('link')}>Link gift</button>:null}</header>
+      {!applicable?<p>Gifts can be linked once the grant is awarded.</p>:null}
+      {applicable&&reconciliation.status==='loading'&&rec===null?<p role="status">Checking reconciliation…</p>:null}
+      {applicable&&reconciliation.status==='error'?inlineError(reconciliation.error,{onReload:reconciliation.reload}):null}
+      {rec?<>
+        {rec.available===false?<p className="fr-note">Fundraising is not available to your role, so received amounts and drift cannot be checked.</p>:null}
+        <dl className="fr-facts">
+          {fact('Requested',money(rec.requestedCents))}{fact('Awarded',rec.awardUnknown||!Number.isSafeInteger(rec.awardedCents)?'Award amount not recorded':money(rec.awardedCents))}{fact('Linked to gifts',money(rec.linkedCents))}
+          {rec.available===false?null:<>{fact('Received',money(rec.receivedCents))}{fact('Balance remaining',money(rec.balanceCents))}</>}
+        </dl>
+        {rec.available===false?null:(rec.drift?.length
+          ?<ul className="gr-drift" aria-label="Drift found">{rec.drift.map(item=><li key={`${item.linkId}-${item.reason}`}>{flag(labelOf(DRIFT_REASONS,item.reason))} Gift {item.giftId.slice(0,8)}</li>)}</ul>
+          :<p>No drift found: every linked gift still matches what was linked.</p>)}
+        <p className="fr-help">As of {rec.asOf}. Received counts posted grant gifts dated on or before that day.</p></>:null}
+      {links.length?<div className="fr-table-wrap"><table className="fr-table">
+        <caption>Linked gifts for {grant.name}</caption>
+        <thead><tr><th scope="col">Gift</th><th scope="col">Amount when linked</th><th scope="col">Gift date</th><th scope="col">Linked on</th><th scope="col">Status</th><th scope="col">Drift</th>
+          <th scope="col"><span className="sr-only">Actions</span></th></tr></thead>
+        <tbody>{links.map(item=><tr key={item.linkId}>
+          <th scope="row">Gift {item.giftId.slice(0,8)}</th><td className="fr-num">{money(item.amountCentsAtLink)}</td><td>{item.giftDateAtLink}</td><td>{day(item.linkedAt)}</td>
+          <td>{item.unlinked?`Unlinked ${day(item.unlinked.at)}: ${item.unlinked.reason}`:'Active'}</td>
+          <td>{item.unlinked?'—':rec&&rec.available!==false?(driftFor(item.linkId).join('; ')||'None'):'Not checked'}</td>
+          <td>{writable&&!item.unlinked?<button type="button" className="prod-secondary" aria-label={`Unlink gift of ${money(item.amountCentsAtLink)} dated ${item.giftDateAtLink}`}
+            onClick={open('unlink',item)}>Unlink</button>:null}</td></tr>)}</tbody>
+      </table></div>:null}
+    </section>
+
+    <section aria-labelledby="gr-history-title">
+      <h3 id="gr-history-title">History</h3>
+      {events.length?<ol className="fr-history">{events.map(item=><li key={item.eventId}>
+        <strong>{eventLabel(item.action)}</strong> <small>{stamp(item.at)} by {who(item.actorIdentityId)}</small>
+        {item.details?.from&&item.details?.to?<p>{labelOf(GRANT_STAGES,item.details.from)} to {labelOf(GRANT_STAGES,item.details.to)}</p>:null}
+        {item.details?.reason?<p>Reason: {item.details.reason}</p>:null}</li>)}</ol>:<p>No history yet.</p>}
+      {data.eventsTruncated?<p className="fr-help">Showing the latest events only (up to 100).</p>:null}
+    </section>
+  </article>;
+}

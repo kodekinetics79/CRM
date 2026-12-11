@@ -8,6 +8,7 @@ import {CAPABILITY_CATALOG} from '../server/production/moduleService.js';
 
 const NAME='fundraising-pack-v1';
 const VERSION=22;
+const LATEST=23;
 const squash=sql=>sql.replace(/\s+/g,' ').trim();
 const migration=()=>MIGRATIONS.find(entry=>entry.name===NAME);
 const statements=()=>migration().statements.map(squash);
@@ -70,18 +71,19 @@ function indexesOf(list){
 }
 const isPrefix=(shorter,longer)=>shorter.length<=longer.length&&shorter.every((column,position)=>column===longer[position]);
 
-test('the fundraising migration is appended as version 22, history is checksum-pinned except migration 20, and SCHEMA_VERSION follows',()=>{
- assert.equal(SCHEMA_VERSION,VERSION);
- assert.deepEqual(MIGRATIONS.map(entry=>entry.version),Array.from({length:VERSION},(_,index)=>index+1));
- assert.equal(MIGRATIONS.at(-1).name,NAME);
+test('the fundraising migration is version 22, history is checksum-pinned except migration 20, and later migrations append after it',()=>{
+ assert.equal(SCHEMA_VERSION,LATEST);
+ assert.deepEqual(MIGRATIONS.map(entry=>entry.version),Array.from({length:LATEST},(_,index)=>index+1));
+ assert.equal(MIGRATIONS[VERSION-1].name,NAME);
+ assert.equal(MIGRATIONS.at(-1).name,'grants-pack-v1');
  assert.equal(MIGRATIONS.filter(entry=>entry.name===NAME).length,1);
  assert.equal(migration().version,VERSION);
  // Migration 20 comes from another change set that may still be edited, so it is deliberately left out of the pin.
  const history=MIGRATIONS.filter(entry=>entry.version<=21&&entry.version!==20).map(entry=>entry.checksum);
  assert.equal(history.length,20);
  assert.equal(createHash('sha256').update(history.join('\n')).digest('hex'),'fdcc83485339042c7e7ea015f6bcd726fee4246e31fb047ca29f05539153b952');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,21))).pending.map(entry=>entry.version),[VERSION],'a v21 database upgrades by applying exactly this migration');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,19))).pending.map(entry=>entry.version),[20,21,VERSION]);
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,21))).pending.map(entry=>entry.version),[VERSION,LATEST],'a v21 database upgrades by applying this migration and then the grants migration');
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,19))).pending.map(entry=>entry.version),[20,21,VERSION,LATEST]);
 });
 
 test('exactly ten fundraising tables are created, in dependency order, with the contracted column names',()=>{
@@ -255,7 +257,7 @@ const constraintIndexesOf=()=>NAMES.flatMap(name=>describe(name).keys.filter(key
 test('no new index duplicates, prefix-shadows or is shadowed by another index or a key, and names are unique and short',()=>{
  const created=indexesOf(migration().statements);
  assert.deepEqual(overlaps(created,constraintIndexesOf()),[]);
- const earlier=new Set(MIGRATIONS.slice(0,-1).flatMap(entry=>entry.statements).map(squash).map(sql=>sql.match(/^CREATE (?:UNIQUE )?INDEX (\w+) /)?.[1]).filter(Boolean));
+ const earlier=new Set(MIGRATIONS.slice(0,VERSION-1).flatMap(entry=>entry.statements).map(squash).map(sql=>sql.match(/^CREATE (?:UNIQUE )?INDEX (\w+) /)?.[1]).filter(Boolean));
  const names=created.map(index=>index.name);
  assert.equal(new Set(names).size,names.length,'duplicate index name');
  for(const name of names){assert.equal(earlier.has(name),false,`${name} reuses an earlier index name`);assert.ok(name.length<=63,`${name} exceeds the identifier limit`);}
@@ -394,7 +396,7 @@ test('applying it runs after a bounded lock wait in one transaction, requires a 
   if(sql.startsWith('SELECT version'))return {rows:recorded(MIGRATIONS.slice(0,21))};
   return {rows:[],rowCount:0};
  }};
- const result=await applyMigrations(session);
+ const result=await applyMigrations(session,{list:MIGRATIONS.slice(0,VERSION)});
  assert.deepEqual(result.applied.map(entry=>entry.version),[VERSION]);
  const begin=log.indexOf('BEGIN');
  assert.equal(log[begin+1],"SET LOCAL lock_timeout = '3s'");
@@ -413,7 +415,7 @@ test('a failure part-way rolls the whole migration back and records nothing',asy
   if(sql.startsWith('CREATE TABLE fundraising_gifts('))throw Object.assign(new Error('canceling statement due to lock timeout'),{code:'55P03'});
   return {rows:[],rowCount:0};
  }};
- await assert.rejects(()=>applyMigrations(session),/Migration 22 \(fundraising-pack-v1\) failed and was rolled back/);
+ await assert.rejects(()=>applyMigrations(session,{list:MIGRATIONS.slice(0,VERSION)}),/Migration 22 \(fundraising-pack-v1\) failed and was rolled back/);
  assert.ok(log.includes('ROLLBACK'));
  assert.equal(log.some(sql=>sql.startsWith(`INSERT INTO ${MIGRATION_LEDGER_TABLE}`)),false);
 });

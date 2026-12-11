@@ -49,8 +49,8 @@ test('listReports hides sales and fundraising dataset definitions when their cap
  const tenantId=randomUUID(),calls=[],asked=[];
  const service=createCrmReportingService({tenantPool:poolFor(()=>({rows:[]}),calls),moduleService:{authorize:async({code,action})=>{asked.push([code,action]);return {allowed:code==='core'};}}});
  await service.listReports({tenantId,actorRole:'viewer'});
- assert.deepEqual(asked,[['core','read'],['sales','read'],['fundraising','read']]);
- assert.match(calls[0].sql,/dataset<>ALL\(\$3::text\[\]\)/);assert.deepEqual(calls[0].values[2],['leads','opportunities','gifts','pledges']);
+ assert.deepEqual(asked,[['core','read'],['sales','read'],['fundraising','read'],['grants','read']]);
+ assert.match(calls[0].sql,/dataset<>ALL\(\$3::text\[\]\)/);assert.deepEqual(calls[0].values[2],['leads','opportunities','gifts','pledges','grants','grant_milestones']);
  const withSales=createCrmReportingService({tenantPool:poolFor(()=>({rows:[]}),calls),moduleService:allow()});
  await withSales.listReports({tenantId,actorRole:'viewer'});assert.deepEqual(calls.at(-1).values[2],[]);
 });

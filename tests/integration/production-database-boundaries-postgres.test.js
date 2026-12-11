@@ -109,7 +109,7 @@ test('bypassing migration owner upgrades populated schemas while runtime roles r
     });
 
     await fixture.owner.withAdminSession(session=>applyMigrations(session));
-    assert.equal(SCHEMA_VERSION,22);
+    assert.equal(SCHEMA_VERSION,23);
     const lifecycle=await fixture.owner.withAdminSession(session=>session.query('SELECT status,lifecycle_version FROM tenants WHERE tenant_id=$1',[closedTenant]));
     assert.deepEqual(lifecycle.rows[0],{status:'closed',lifecycle_version:2});
     const backfill=await fixture.owner.withAdminSession(session=>session.query('SELECT subject_type,party_id::text FROM crm_subjects WHERE tenant_id=$1 AND subject_id=$2',[activeTenant,partyId]));
@@ -119,7 +119,7 @@ test('bypassing migration owner upgrades populated schemas while runtime roles r
     for(const sql of controlPlaneRoleGrants(fixture.controlRole))await fixture.owner.withAdminSession(session=>session.query(sql));
     const tenantPool=fixture.makeTenantPool(),controlPool=fixture.makeControlPool();
     const certified=await certifyProductionPools({tenantPool,controlPool});
-    assert.equal(certified.schemaVersion,22);
+    assert.equal(certified.schemaVersion,23);
 
     const state=await controlPool.withAdminSession(session=>session.query('SELECT status,lifecycle_version FROM wimblo_platform.tenant_state($1)',[closedTenant]));
     assert.deepEqual(state.rows[0],{status:'closed',lifecycle_version:2});
@@ -132,6 +132,10 @@ test('bypassing migration owner upgrades populated schemas while runtime roles r
     assert.equal((await membership(activeTenant,actor)).rows[0].active,true);
     assert.equal((await membership(activeTenant,inactive)).rows[0].active,false);
     assert.equal((await membership(closedTenant,crossTenantIdentity)).rows[0].active,false);
+    const role=async(tenant,identity)=>tenantPool.withTenantSession(activeTenant,session=>session.query('SELECT wimblo_platform.membership_role(requested.tenant_id,$2::uuid) AS role FROM (SELECT $1::uuid AS tenant_id) AS requested',[tenant,identity]));
+    assert.equal((await role(activeTenant,actor)).rows[0].role,'owner');
+    assert.equal((await role(activeTenant,inactive)).rows[0].role,null,'a suspended member has no role');
+    assert.equal((await role(closedTenant,crossTenantIdentity)).rows[0].role,null,'another tenant never resolves');
     await assert.rejects(()=>tenantPool.withTenantSession(activeTenant,session=>session.query('SELECT identity_id FROM wimblo_platform.memberships')),/permission denied/);
 
     await tenantPool.withTransaction(activeTenant,session=>session.query("INSERT INTO object_metadata(tenant_id,object_id,revision,object_key,provider,bucket,namespace,region,residency_profile,custody,content_type,size_bytes,sha256,ciphertext_sha256,encryption_algorithm,encryption_key_id,state) VALUES($1,$2,1,$3,'memory','private','crm','us-east-1','north-america','provider-managed-key','application/pdf',10,$4,$4,'AES-256-GCM','boundary','active')",[activeTenant,objectId,`tenants/${activeTenant}/crm/${objectId}`,'a'.repeat(64)]));

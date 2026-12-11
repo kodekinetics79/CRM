@@ -8,6 +8,7 @@ import {createCrmRepository} from './crmRepository.js';
 import {createModuleService} from './moduleService.js';
 import {certifyProductionPools} from './startupChecks.js';
 import {createFundraisingJobHandlers} from './fundraisingJobs.js';
+import {createGrantsJobHandlers} from './grantsJobs.js';
 
 const sleep=(ms,signal)=>signal?.aborted?Promise.resolve():new Promise(resolveSleep=>{const timer=setTimeout(done,ms);signal?.addEventListener('abort',done,{once:true});function done(){clearTimeout(timer);signal?.removeEventListener('abort',done);resolveSleep();}});
 const tenants=async source=>{const value=typeof source==='function'?await source():source;if(!value||typeof value[Symbol.iterator]!=='function')throw new TypeError('Worker tenantIds must be an iterable or a function returning one.');return [...new Set(value)];};
@@ -25,11 +26,13 @@ export function createTenantIdCache(source,{ttlMs=DEFAULT_TENANT_CACHE_TTL_MS,no
 const handlerFor=(handlers,kind)=>handlers instanceof Map?handlers.get(kind):handlers?.[kind];
 const failure=error=>({errorCode:String(error?.code||'HANDLER_FAILED').slice(0,120),errorDetail:String(error?.message||'Job handler failed.').slice(0,2_000)});
 
-export function createProductionJobHandlers({crmRepository,moduleService,fundraisingRepository}={}){
+export function createProductionJobHandlers({crmRepository,moduleService,fundraisingRepository,grantsRepository}={}){
  if(!crmRepository||typeof crmRepository.processTaskReminder!=='function')throw new TypeError('CRM reminder processing repository is required.');
  if(!moduleService||typeof moduleService.authorize!=='function')throw new TypeError('A module service is required so suspended modules can deny background jobs.');
  // Fundraising handlers are registered only when a fundraising repository exists, so a worker never claims a kind it cannot run.
  const fundraising=fundraisingRepository?createFundraisingJobHandlers({fundraisingRepository,crmRepository,moduleService}):{};
+ // The same rule holds for grants: its reminder kind is claimed only when its repository loaded.
+ const grants=grantsRepository?createGrantsJobHandlers({grantsRepository,crmRepository,moduleService}):{};
  return Object.freeze({
   'platform.noop':async()=>{},
   'crm.task_reminder':async job=>{
@@ -37,7 +40,8 @@ export function createProductionJobHandlers({crmRepository,moduleService,fundrai
    if(!access.allowed)return {outcome:'suppressed',reason:'module_suspended',taskId:job.payload?.taskId};
    return crmRepository.processTaskReminder({tenantId:job.tenantId,taskId:job.payload?.taskId,expectedTaskVersion:job.payload?.expectedTaskVersion,jobId:job.jobId});
   },
-  ...fundraising
+  ...fundraising,
+  ...grants
  });
 }
 
@@ -52,6 +56,18 @@ export async function loadFundraisingRepository({tenantPool,jobRepository,import
  }
  if(typeof loaded?.createFundraisingRepository!=='function')throw new TypeError('fundraisingRepository.js must export createFundraisingRepository.');
  return loaded.createFundraisingRepository({tenantPool,jobRepository});
+}
+
+// The grants repository module is loaded on demand with the same rule: only its own absence is tolerated (logged, handler not registered).
+export async function loadGrantsRepository({tenantPool,jobRepository,importModule=()=>import('./grantsRepository.js'),log=stderrLog}={}){
+ let loaded;
+ try{loaded=await importModule();}
+ catch(error){
+  if(error?.code==='ERR_MODULE_NOT_FOUND'&&/Cannot find module '[^']*grantsRepository\.js'/.test(String(error.message))){log({level:'error',event:'worker_grants_unavailable',message:'grantsRepository.js is not present; grants jobs are not registered.'});return null;}
+  throw error;
+ }
+ if(typeof loaded?.createGrantsRepository!=='function')throw new TypeError('grantsRepository.js must export createGrantsRepository.');
+ return loaded.createGrantsRepository({tenantPool,jobRepository});
 }
 
 export async function runWorker({repository,handlers,signal,concurrency=4,tenantIds,pollIntervalMs=DEFAULT_IDLE_POLL_MS,busyPollIntervalMs=DEFAULT_BUSY_POLL_MS,tenantCacheTtlMs=DEFAULT_TENANT_CACHE_TTL_MS,heartbeatIntervalMs=10_000,workerId=`worker-${randomUUID()}`,sleepFn=sleep,now=()=>Date.now(),log=stderrLog,tenantBackoffMs=TENANT_BACKOFF_MS}={}){
@@ -138,7 +154,8 @@ export async function main(env=process.env){
  const tenantPool=poolFromEnv(env,overrides),controlPool=controlPoolFromEnv(env,overrides),repository=createJobRepository({tenantPool,leaseMs:config.limits.jobLeaseMs}),crmRepository=createCrmRepository({tenantPool,jobRepository:repository});
  const tenantIds=async()=>controlPool.withAdminSession(async session=>(await session.query('SELECT tenant_id::text AS tenant_id FROM wimblo_platform.runnable_tenant_ids() ORDER BY tenant_id')).rows.map(row=>row.tenant_id));
  const fundraisingRepository=await loadFundraisingRepository({tenantPool,jobRepository:repository});
- const runtime=await startWorkerRuntime({config,repository,handlers:createProductionJobHandlers({crmRepository,fundraisingRepository,moduleService:createModuleService({tenantPool})}),tenantIds,pools:[controlPool,tenantPool],verify:()=>certifyProductionPools({tenantPool,controlPool})});
+ const grantsRepository=await loadGrantsRepository({tenantPool,jobRepository:repository});
+ const runtime=await startWorkerRuntime({config,repository,handlers:createProductionJobHandlers({crmRepository,fundraisingRepository,grantsRepository,moduleService:createModuleService({tenantPool})}),tenantIds,pools:[controlPool,tenantPool],verify:()=>certifyProductionPools({tenantPool,controlPool})});
  const shutdown=()=>runtime.close().catch(error=>{process.stderr.write(`Wimblo worker shutdown failed: ${error.message}\n`);process.exitCode=1;});process.once('SIGTERM',shutdown);process.once('SIGINT',shutdown);
  return runtime;
 }

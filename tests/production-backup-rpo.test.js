@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {evaluateProductionFoundation} from '../scripts/production-foundation-check.mjs';
+import {TENANT_TABLES,TENANT_FOUNDATION_TABLES} from '../server/persistence/index.js';
+
+const tableCount=TENANT_TABLES.length+TENANT_FOUNDATION_TABLES.length;
 
 const evidence=ageSeconds=>({
  runtimeProfile:{valid:true,probed:true},runtimeRoles:{valid:true,distinct:true},schema:{valid:true,currentVersion:17,targetVersion:17,ledgerValid:true},
- rowLevelSecurity:{valid:true,forcedTables:45,expectedTables:45},controlPrivileges:{valid:true},objectStorage:{valid:true,probed:true,privateConfirmed:true},
+ rowLevelSecurity:{valid:true,forcedTables:tableCount,expectedTables:tableCount},controlPrivileges:{valid:true},objectStorage:{valid:true,probed:true,privateConfirmed:true},
  mfaKey:{valid:true,probed:true,distinctFromBackup:true},processes:{valid:true,probed:true,webHealthy:true,workerHealthy:true,ageSeconds:30},
  deadLetters:{valid:true,count:0},backup:{valid:true,probed:true,configured:true,privateConfirmed:true,ageSeconds}
 });

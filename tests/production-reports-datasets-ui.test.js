@@ -48,6 +48,7 @@ const ID=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 const core=(caps={read:true,write:true,export:true})=>({code:'core',name:'Core CRM',state:'enabled',capabilities:caps});
 const sales=(caps={read:true,write:true,export:true},state='enabled')=>({code:'sales',name:'Sales',state,capabilities:caps});
 const fund=(caps={read:true,write:true,export:true},state='enabled')=>({code:'fundraising',name:'Fundraising',state,capabilities:caps});
+const grants=(caps={read:true,write:true,export:true},state='enabled')=>({code:'grants',name:'Grants',state,capabilities:caps});
 const off={read:false,write:false,export:false};
 const reports=bundle('src/production/ReportsWorkspace.jsx');
 const {availableReportDatasets,reportAccessForDataset,reportAccessForModules,REPORT_DATASETS,operatorsForType,buildReportDefinition,formatReportCell,reportColumnLabel}=reports;
@@ -59,7 +60,7 @@ const {availableReportDatasets,reportAccessForDataset,reportAccessForModules,REP
 test('the dataset catalogue mirrors the server field names, types and owning pack exactly',()=>{
   const server=source('server/production/crmReportingService.js'),moduleMap=server.match(/DATASET_MODULE=Object\.freeze\(\{([^}]*)\}\)/)[1];
   const packOf=Object.fromEntries([...moduleMap.matchAll(/(\w+):'(\w+)'/g)].map(match=>[match[1],match[2]]));
-  for(const dataset of ['parties','opportunities','gifts','pledges']){
+  for(const dataset of ['parties','opportunities','gifts','pledges','grants','grant_milestones']){
     const line=server.split('\n').find(text=>new RegExp(`^ ${dataset}:\\{table:`).test(text)),fields=[...line.matchAll(/(\w+):field\('\w+','(\w+)'(?:,true)?\)/g)].map(match=>[match[1],match[2]]);
     assert.ok(fields.length>2,dataset);
     assert.deepEqual(Object.entries(REPORT_DATASETS[dataset].fields).map(([name,field])=>[name,field.type]),fields,`${dataset} fields`);
@@ -67,7 +68,7 @@ test('the dataset catalogue mirrors the server field names, types and owning pac
     for(const column of REPORT_DATASETS[dataset].defaultColumns)assert.ok(column in REPORT_DATASETS[dataset].fields,`${dataset}.${column}`);
     for(const field of Object.values(REPORT_DATASETS[dataset].fields))assert.ok(field.label.length>1);
   }
-  assert.deepEqual(Object.keys(REPORT_DATASETS),['parties','opportunities','gifts','pledges']);
+  assert.deepEqual(Object.keys(REPORT_DATASETS),['parties','opportunities','gifts','pledges','grants','grant_milestones']);
   assert.deepEqual(REPORT_DATASETS.opportunities.defaultColumns,['name','status','amountCents','currency']);
 });
 
@@ -95,6 +96,25 @@ test('datasets follow module capabilities: parties with core read, sales and fun
   assert.deepEqual(names([core({read:false,write:false,export:false}),sales(),fund()]),[],'nothing is offered without core read');
   assert.deepEqual(names([]),[]);
   assert.deepEqual(names([core(),fund({read:true,write:false,export:true},'suspended')],'viewer'),['parties','gifts','pledges'],'suspended packs still read');
+});
+
+test('the grants datasets match the section 5 field contract and are offered only while the grants pack reads',()=>{
+  assert.deepEqual(Object.entries(REPORT_DATASETS.grants.fields).map(([name,field])=>[name,field.type]),[['name','text'],['stage','text'],['currency','text'],['externalRef','text'],['requestedCents','integer'],
+    ['awardedCents','integer'],['applicationDeadline','date'],['submittedOn','date'],['decisionDate','date'],['awardPeriodStart','date'],['awardPeriodEnd','date'],['funderPartyId','id'],['createdAt','date']]);
+  assert.deepEqual(Object.entries(REPORT_DATASETS.grant_milestones.fields).map(([name,field])=>[name,field.type]),[['name','text'],['kind','text'],['status','text'],['dueDate','date'],['completedOn','date'],
+    ['grantId','id'],['ownerIdentityId','id'],['createdAt','date']]);
+  assert.equal(REPORT_DATASETS.grant_milestones.fields.completion_reference,undefined,'completion_reference and notes are deliberately not exposed');
+  assert.deepEqual([REPORT_DATASETS.grants.pack,REPORT_DATASETS.grant_milestones.pack],['grants','grants']);
+  const names=(modules,role='admin')=>availableReportDatasets(modules,role).map(item=>item.dataset);
+  assert.deepEqual(names([core(),grants()]),['parties','grants','grant_milestones']);
+  assert.deepEqual(names([core(),sales(),fund(),grants()]),['parties','opportunities','gifts','pledges','grants','grant_milestones']);
+  assert.deepEqual(names([core(),grants(off,'disabled')]),['parties']);assert.deepEqual(names([core(),grants({read:true,write:true,export:true},'disabled')]),['parties'],'state disabled wins over stale capabilities');
+  assert.deepEqual(names([core(),grants({read:true,write:false,export:true},'suspended')],'viewer'),['parties','grants','grant_milestones'],'a suspended pack still reads');
+  assert.deepEqual(names([core({read:false,write:false,export:false}),grants()]),[]);
+  const suspended=[core(),grants({read:true,write:false,export:true},'suspended')];
+  assert.deepEqual(reportAccessForDataset(suspended,'owner','grants'),{dataset:'grants',canImport:true,canSave:false,canExport:true});
+  assert.equal(reportAccessForDataset([core(),grants()],'staff','grant_milestones').canExport,false,'staff never exports');
+  assert.equal(reportAccessForDataset([core(),grants({read:true,write:true,export:false})],'owner','grants').canExport,false,'grants export needs grants export');
 });
 
 test('each dataset reports its own save and export permission; export is owner/admin and needs the dataset pack export',()=>{

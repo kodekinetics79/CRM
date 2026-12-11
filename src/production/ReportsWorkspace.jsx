@@ -22,7 +22,14 @@ export const REPORT_DATASETS=Object.freeze({
   pledges:Object.freeze({label:'Pledges',pack:'fundraising',pulse:'Pledge pulse',defaultColumns:['name','startDate','amountCents','currency','status','frequency'],
     fields:fields([['name','Name','text'],['status','Status','text'],['frequency','Frequency','text'],['amountCents','Amount','integer'],['installments','Installments','integer'],
       ['currency','Currency','text'],['startDate','Start date','date'],['partyId','Donor ID','id'],['campaignId','Campaign ID','id'],
-      ['designationId','Designation ID','id'],['createdAt','Created','date']])})
+      ['designationId','Designation ID','id'],['createdAt','Created','date']])}),
+  grants:Object.freeze({label:'Grants',pack:'grants',pulse:'Grants pulse',defaultColumns:['name','stage','currency','requestedCents','awardedCents','applicationDeadline'],
+    fields:fields([['name','Name','text'],['stage','Stage','text'],['currency','Currency','text'],['externalRef','Funder reference','text'],['requestedCents','Requested amount','integer'],
+      ['awardedCents','Awarded amount','integer'],['applicationDeadline','Application deadline','date'],['submittedOn','Submitted on','date'],['decisionDate','Decision date','date'],
+      ['awardPeriodStart','Award period start','date'],['awardPeriodEnd','Award period end','date'],['funderPartyId','Funder ID','id'],['createdAt','Created','date']])}),
+  grant_milestones:Object.freeze({label:'Grant milestones',pack:'grants',pulse:'Milestone pulse',defaultColumns:['name','kind','status','dueDate','completedOn'],
+    fields:fields([['name','Name','text'],['kind','Kind','text'],['status','Status','text'],['dueDate','Due date','date'],['completedOn','Completed on','date'],
+      ['grantId','Grant ID','id'],['ownerIdentityId','Owner ID','id'],['createdAt','Created','date']])})
 });
 const MAX_FILTERS=10,MAX_TEXT=500,MAX_COLUMNS=20;
 const OPERATORS=Object.freeze({text:['eq','neq','contains'],integer:['eq','neq','gte','lte'],id:['eq','neq'],date:['eq','neq','gte','lte']});

@@ -150,7 +150,7 @@ after(async()=>{
 });
 
 test('the schema is at version 22 and every fundraising table exists with forced row-level security and a tenant policy',async()=>{
-  assert.equal(SCHEMA_VERSION,22);
+  assert.ok(SCHEMA_VERSION>=22);
   const {rows}=await ownerQuery(
     `SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,
             (SELECT count(*) FROM pg_policy p WHERE p.polrelid=c.oid AND pg_get_expr(p.polqual,p.polrelid) LIKE '%wimblo_current_tenant()%' AND pg_get_expr(p.polwithcheck,p.polrelid) LIKE '%wimblo_current_tenant()%')::int AS policies
@@ -161,7 +161,7 @@ test('the schema is at version 22 and every fundraising table exists with forced
     assert.equal(row.relforcerowsecurity,true,`${row.relname} RLS forced`);
     assert.equal(row.policies,1,`${row.relname} has one tenant isolation policy`);
   }
-  const ledger=await ownerQuery('SELECT version,name FROM wimblo_schema_migrations ORDER BY version DESC LIMIT 1');
+  const ledger=await ownerQuery('SELECT version,name FROM wimblo_schema_migrations WHERE version=22');
   assert.deepEqual(ledger.rows[0],{version:22,name:'fundraising-pack-v1'});
 });
 
@@ -477,7 +477,7 @@ test('migration 22 applies forward on a populated version 21 database without ch
   assert.equal(before.dependencies,'["core", "membership"]');
 
   const result=await db.owner.withAdminSession(session=>applyMigrations(session));
-  assert.deepEqual(result.applied.map(entry=>entry.version),[22]);
+  assert.deepEqual(result.applied.map(entry=>entry.version),MIGRATIONS.slice(21).map(entry=>entry.version));
   const after=await snapshot();
   assert.deepEqual({parties:after.parties,reports:after.reports,modules:after.modules},{parties:before.parties,reports:before.reports,modules:before.modules},'existing rows are untouched');
   assert.equal(after.dependencies,'["core"]');

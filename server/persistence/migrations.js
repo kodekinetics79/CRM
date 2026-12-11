@@ -1386,6 +1386,282 @@ export const MIGRATIONS=Object.freeze([
   `ALTER TABLE crm_saved_reports RENAME CONSTRAINT crm_saved_reports_dataset_expand_check TO crm_saved_reports_dataset_check`,
   // No membership pack exists, so a nonprofit could never enable fundraising. Packs already enabled are unaffected.
   `UPDATE wimblo_platform.module_catalog SET dependencies = '["core"]'::jsonb, updated_at = now() WHERE module_key = 'fundraising'`
+ ]),
+ // Migration 23: grants pack v1 (docs/superpowers/plans/2026-12-11-grants-pack-v1.md). Expand-only: five new tenant tables, one
+ // definer lookup function, one widened CHECK on crm_saved_reports. Nothing existing is dropped or rewritten, and no row is written.
+ //  * Funders are existing Organization parties (composite FK to organizations); no funder or party table exists here.
+ //  * Fundraising is a soft reference: grant_gift_links.gift_id is a bare uuid with no foreign key, so grants never lock, alter or
+ //    depend on a fundraising row and a gift can still be voided or refunded.
+ //  * Currency is per grant. grant_gift_links carries (grant_id, currency) as a composite FK so a grant's currency cannot drift
+ //    away from its links; funder and currency freeze once the grant leaves prospect/preparing (guard trigger).
+ //  * Every key and index leads with tenant_id; every table has forced RLS with the _tenant_isolation policy. RLS gives tenant
+ //    isolation only: per-role and admin-only visibility is enforced by the service and the repository.
+ //  * Nothing is deleted: no table receives DELETE (roles.js) and every FK is RESTRICT. Evidence is archived, links are unlinked,
+ //    grants are closed. grant_events is append-only by trigger (update, delete, truncate).
+ //  * Trigger functions are SECURITY INVOKER with a fixed search_path, so RLS applies to every read they make. They raise 23514
+ //    with a CONSTRAINT name (INVALID in the API), or 55000 for the append-only history (a bug; unmapped).
+ //  * wimblo_platform.membership_role is the only SECURITY DEFINER object: the tenant role cannot read memberships and
+ //    active_membership returns a boolean, but milestone owners must be owner/admin/staff. It is bound to the current tenant.
+ //  * No constraint trigger is deferred, so no writer needs SET CONSTRAINTS ALL IMMEDIATE.
+ //  * Deliberately unindexed foreign keys: memberships (actor columns) and object_metadata; no code path deletes a referenced row,
+ //    so a RESTRICT check never runs. New tables are empty, so plain CREATE INDEX takes no meaningful lock.
+ migration(23,'grants-pack-v1',[
+  `CREATE TABLE grant_applications(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    grant_id uuid NOT NULL,
+    funder_party_id uuid NOT NULL,
+    name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 250),
+    currency char(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    requested_cents bigint NOT NULL CHECK (requested_cents BETWEEN 0 AND 1000000000000),
+    stage text NOT NULL DEFAULT 'prospect' CHECK (stage IN ('prospect','preparing','submitted','awarded','declined','closed')),
+    application_deadline date NOT NULL,
+    submitted_on date,
+    decision_date date,
+    awarded_cents bigint CHECK (awarded_cents BETWEEN 1 AND 1000000000000),
+    award_period_start date,
+    award_period_end date,
+    external_ref text CHECK (char_length(external_ref) BETWEEN 1 AND 200),
+    notes text CHECK (char_length(notes) <= 8000),
+    created_by_identity_id uuid NOT NULL,
+    version integer NOT NULL DEFAULT 1 CHECK (version >= 1),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, grant_id),
+    UNIQUE (tenant_id, grant_id, currency),
+    FOREIGN KEY (tenant_id, funder_party_id) REFERENCES organizations(tenant_id, party_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, created_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    CONSTRAINT grant_applications_award_stage_check CHECK (awarded_cents IS NULL OR stage IN ('awarded','closed')),
+    CONSTRAINT grant_applications_awarded_requires_award_check CHECK (stage <> 'awarded' OR (awarded_cents IS NOT NULL AND decision_date IS NOT NULL)),
+    CONSTRAINT grant_applications_submitted_check CHECK ((stage IN ('prospect','preparing') AND submitted_on IS NULL) OR (stage IN ('submitted','awarded','declined') AND submitted_on IS NOT NULL) OR stage = 'closed'),
+    CONSTRAINT grant_applications_decision_check CHECK ((stage IN ('prospect','preparing','submitted') AND decision_date IS NULL) OR (stage IN ('awarded','declined') AND decision_date IS NOT NULL) OR stage = 'closed'),
+    CONSTRAINT grant_applications_decision_order_check CHECK (decision_date IS NULL OR submitted_on IS NULL OR decision_date >= submitted_on),
+    CONSTRAINT grant_applications_award_period_check CHECK ((award_period_start IS NULL AND award_period_end IS NULL) OR (awarded_cents IS NOT NULL AND award_period_start IS NOT NULL AND award_period_end IS NOT NULL AND award_period_end >= award_period_start))
+   )`,
+  `CREATE TABLE grant_documents(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    document_id uuid NOT NULL,
+    grant_id uuid NOT NULL,
+    title text NOT NULL CHECK (char_length(title) BETWEEN 1 AND 250),
+    category text NOT NULL CHECK (category IN ('proposal','report','agreement','other')),
+    doc_status text NOT NULL CHECK (doc_status IN ('draft','final','submitted')),
+    evidence_date date NOT NULL,
+    visibility text NOT NULL DEFAULT 'staff' CHECK (visibility IN ('staff','admin')),
+    source text NOT NULL CHECK (source IN ('object','external')),
+    object_id text,
+    object_revision integer,
+    external_location text CHECK (char_length(external_location) BETWEEN 1 AND 2000),
+    file_name text CHECK (char_length(file_name) BETWEEN 1 AND 255),
+    content_type text CHECK (char_length(content_type) BETWEEN 1 AND 200),
+    size_bytes bigint CHECK (size_bytes >= 0),
+    sha256 char(64) NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+    integrity_basis text NOT NULL CHECK (integrity_basis IN ('object_catalog','staff_supplied')),
+    supersedes_document_id uuid,
+    added_by_identity_id uuid NOT NULL,
+    archived_at timestamptz,
+    archived_by_identity_id uuid,
+    archive_reason text CHECK (char_length(archive_reason) BETWEEN 1 AND 2000),
+    version integer NOT NULL DEFAULT 1 CHECK (version >= 1),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, document_id),
+    UNIQUE (tenant_id, grant_id, document_id),
+    FOREIGN KEY (tenant_id, grant_id) REFERENCES grant_applications(tenant_id, grant_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, object_id, object_revision) REFERENCES object_metadata(tenant_id, object_id, revision) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, grant_id, supersedes_document_id) REFERENCES grant_documents(tenant_id, grant_id, document_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, added_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, archived_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    CONSTRAINT grant_documents_source_shape_check CHECK ((source = 'object' AND object_id IS NOT NULL AND object_revision IS NOT NULL AND external_location IS NULL AND integrity_basis = 'object_catalog') OR (source = 'external' AND object_id IS NULL AND object_revision IS NULL AND external_location IS NOT NULL AND integrity_basis = 'staff_supplied')),
+    CONSTRAINT grant_documents_archive_check CHECK ((archived_at IS NULL AND archived_by_identity_id IS NULL AND archive_reason IS NULL) OR (archived_at IS NOT NULL AND archived_by_identity_id IS NOT NULL AND archive_reason IS NOT NULL)),
+    CONSTRAINT grant_documents_supersedes_self_check CHECK (supersedes_document_id IS NULL OR supersedes_document_id <> document_id)
+   )`,
+  `CREATE TABLE grant_milestones(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    milestone_id uuid NOT NULL,
+    grant_id uuid NOT NULL,
+    name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 250),
+    kind text NOT NULL CHECK (kind IN ('application','report','agreement')),
+    due_date date NOT NULL,
+    owner_identity_id uuid NOT NULL,
+    status text NOT NULL DEFAULT 'open' CHECK (status IN ('open','completed')),
+    reminder_days_before smallint CHECK (reminder_days_before BETWEEN 1 AND 90),
+    completed_on date,
+    completion_document_id uuid,
+    completion_reference text CHECK (char_length(completion_reference) BETWEEN 1 AND 2000),
+    completion_sha256 char(64) CHECK (completion_sha256 ~ '^[0-9a-f]{64}$'),
+    completed_by_identity_id uuid,
+    completed_at timestamptz,
+    admin_only boolean NOT NULL DEFAULT false,
+    created_by_identity_id uuid NOT NULL,
+    version integer NOT NULL DEFAULT 1 CHECK (version >= 1),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, milestone_id),
+    FOREIGN KEY (tenant_id, grant_id) REFERENCES grant_applications(tenant_id, grant_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, grant_id, completion_document_id) REFERENCES grant_documents(tenant_id, grant_id, document_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, owner_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, completed_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, created_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    CONSTRAINT grant_milestones_completion_check CHECK ((status = 'open' AND completed_on IS NULL AND completion_document_id IS NULL AND completion_reference IS NULL AND completion_sha256 IS NULL AND completed_by_identity_id IS NULL AND completed_at IS NULL) OR (status = 'completed' AND completed_on IS NOT NULL AND completion_document_id IS NOT NULL AND completion_reference IS NOT NULL AND completion_sha256 IS NOT NULL AND completed_by_identity_id IS NOT NULL AND completed_at IS NOT NULL))
+   )`,
+  `CREATE TABLE grant_gift_links(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    link_id uuid NOT NULL,
+    grant_id uuid NOT NULL,
+    currency char(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    gift_id uuid NOT NULL,
+    amount_cents_at_link bigint NOT NULL CHECK (amount_cents_at_link BETWEEN 1 AND 1000000000000),
+    gift_date_at_link date NOT NULL,
+    linked_by_identity_id uuid NOT NULL,
+    linked_at timestamptz NOT NULL DEFAULT now(),
+    unlinked_at timestamptz,
+    unlinked_by_identity_id uuid,
+    unlink_reason text CHECK (char_length(unlink_reason) BETWEEN 1 AND 2000),
+    version integer NOT NULL DEFAULT 1 CHECK (version >= 1),
+    PRIMARY KEY (tenant_id, link_id),
+    FOREIGN KEY (tenant_id, grant_id, currency) REFERENCES grant_applications(tenant_id, grant_id, currency) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    FOREIGN KEY (tenant_id, linked_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, unlinked_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    CONSTRAINT grant_gift_links_unlink_check CHECK ((unlinked_at IS NULL AND unlinked_by_identity_id IS NULL AND unlink_reason IS NULL) OR (unlinked_at IS NOT NULL AND unlinked_by_identity_id IS NOT NULL AND unlink_reason IS NOT NULL))
+   )`,
+  `CREATE TABLE grant_events(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    event_id uuid NOT NULL,
+    grant_id uuid NOT NULL,
+    target_type text NOT NULL CHECK (target_type IN ('application','milestone','document','gift_link')),
+    target_id uuid NOT NULL,
+    action text NOT NULL CHECK (char_length(action) BETWEEN 1 AND 120),
+    actor_identity_id uuid NOT NULL,
+    details jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(details) = 'object' AND pg_column_size(details) <= 262144),
+    at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, event_id),
+    FOREIGN KEY (tenant_id, grant_id) REFERENCES grant_applications(tenant_id, grant_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, actor_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT
+   )`,
+  // Indexes: each names the query it serves (grants plan sections 2 and 4). All lead with tenant_id.
+  // GET /api/grants pipeline keyset list ordered by (application_deadline, grant_id).
+  `CREATE INDEX grant_applications_deadline ON grant_applications(tenant_id, application_deadline, grant_id)`,
+  // GET /api/grants?stage and the summary stage counts.
+  `CREATE INDEX grant_applications_stage_deadline ON grant_applications(tenant_id, stage, application_deadline)`,
+  // Grants of one funder (party page, funder filter); also the funder FK child check.
+  `CREATE INDEX grant_applications_funder_deadline ON grant_applications(tenant_id, funder_party_id, application_deadline)`,
+  // Document list on the grant detail page, newest first; also the grant FK child check.
+  `CREATE INDEX grant_documents_grant_created ON grant_documents(tenant_id, grant_id, created_at DESC)`,
+  // The same object revision cannot be registered twice on one grant.
+  `CREATE UNIQUE INDEX grant_documents_object_revision ON grant_documents(tenant_id, grant_id, object_id, object_revision) WHERE source = 'object'`,
+  // GET /api/grants/milestones calendar keyset list ordered by (due_date, milestone_id).
+  `CREATE INDEX grant_milestones_due ON grant_milestones(tenant_id, due_date, milestone_id)`,
+  // Milestones on the grant detail page and the close-out open-milestone check; also the grant FK child check.
+  `CREATE INDEX grant_milestones_grant_due ON grant_milestones(tenant_id, grant_id, due_date)`,
+  // "My open milestones" filter (ownerIdentityId with status open).
+  `CREATE INDEX grant_milestones_owner_open ON grant_milestones(tenant_id, owner_identity_id, due_date) WHERE status = 'open'`,
+  // One active grant per gift (a gift may be re-linked after an unlink).
+  `CREATE UNIQUE INDEX grant_gift_links_active_gift ON grant_gift_links(tenant_id, gift_id) WHERE unlinked_at IS NULL`,
+  // Active links of a grant: reconciliation, the award cap and the rescind check; also the grant FK child check.
+  `CREATE INDEX grant_gift_links_active_grant ON grant_gift_links(tenant_id, grant_id) WHERE unlinked_at IS NULL`,
+  // History panel of one grant, newest first; also the grant FK child check.
+  `CREATE INDEX grant_events_grant_at ON grant_events(tenant_id, grant_id, at DESC)`,
+  // History of one milestone, document or link, newest first.
+  `CREATE INDEX grant_events_target ON grant_events(tenant_id, target_type, target_id, at DESC)`,
+  `CREATE FUNCTION wimblo_grants_append_only() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    BEGIN
+     RAISE EXCEPTION 'Grant history is append-only' USING ERRCODE = '55000';
+    END
+   $fn$`,
+  `CREATE TRIGGER grant_events_append_only BEFORE UPDATE OR DELETE ON grant_events FOR EACH ROW EXECUTE FUNCTION wimblo_grants_append_only()`,
+  `CREATE TRIGGER grant_events_no_truncate BEFORE TRUNCATE ON grant_events FOR EACH STATEMENT EXECUTE FUNCTION wimblo_grants_append_only()`,
+  `CREATE FUNCTION wimblo_grants_application_guard() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    BEGIN
+     IF NEW.stage IS DISTINCT FROM OLD.stage AND NOT (
+        (OLD.stage = 'prospect' AND NEW.stage IN ('preparing','submitted','closed'))
+        OR (OLD.stage = 'preparing' AND NEW.stage IN ('prospect','submitted','closed'))
+        OR (OLD.stage = 'submitted' AND NEW.stage IN ('preparing','awarded','declined','closed'))
+        OR (OLD.stage = 'awarded' AND NEW.stage IN ('closed','submitted'))
+        OR (OLD.stage = 'declined' AND NEW.stage IN ('submitted'))
+        OR (OLD.stage = 'closed' AND NEW.stage IN ('preparing','awarded'))) THEN
+      RAISE EXCEPTION 'Illegal grant stage transition % to %', OLD.stage, NEW.stage USING ERRCODE = '23514', CONSTRAINT = 'grant_applications_transition_check';
+     END IF;
+     IF OLD.stage NOT IN ('prospect','preparing') AND (NEW.funder_party_id IS DISTINCT FROM OLD.funder_party_id OR NEW.currency IS DISTINCT FROM OLD.currency) THEN
+      RAISE EXCEPTION 'The funder and currency are frozen once a grant leaves prospect and preparing' USING ERRCODE = '23514', CONSTRAINT = 'grant_applications_frozen_check';
+     END IF;
+     IF NEW.created_by_identity_id IS DISTINCT FROM OLD.created_by_identity_id OR NEW.grant_id IS DISTINCT FROM OLD.grant_id THEN
+      RAISE EXCEPTION 'A grant identity and creator are frozen' USING ERRCODE = '23514', CONSTRAINT = 'grant_applications_frozen_check';
+     END IF;
+     RETURN NEW;
+    END
+   $fn$`,
+  `CREATE TRIGGER grant_applications_guard BEFORE UPDATE ON grant_applications FOR EACH ROW EXECUTE FUNCTION wimblo_grants_application_guard()`,
+  `CREATE FUNCTION wimblo_grants_document_guard() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    BEGIN
+     IF OLD.archived_at IS NOT NULL THEN
+      RAISE EXCEPTION 'An archived document cannot change' USING ERRCODE = '23514', CONSTRAINT = 'grant_documents_frozen_check';
+     END IF;
+     IF ROW(NEW.tenant_id, NEW.document_id, NEW.grant_id, NEW.title, NEW.category, NEW.doc_status, NEW.evidence_date, NEW.visibility, NEW.source, NEW.object_id, NEW.object_revision,
+            NEW.external_location, NEW.file_name, NEW.content_type, NEW.size_bytes, NEW.sha256, NEW.integrity_basis, NEW.supersedes_document_id, NEW.added_by_identity_id, NEW.created_at)
+        IS DISTINCT FROM
+        ROW(OLD.tenant_id, OLD.document_id, OLD.grant_id, OLD.title, OLD.category, OLD.doc_status, OLD.evidence_date, OLD.visibility, OLD.source, OLD.object_id, OLD.object_revision,
+            OLD.external_location, OLD.file_name, OLD.content_type, OLD.size_bytes, OLD.sha256, OLD.integrity_basis, OLD.supersedes_document_id, OLD.added_by_identity_id, OLD.created_at) THEN
+      RAISE EXCEPTION 'A registered document is frozen; only archiving is allowed' USING ERRCODE = '23514', CONSTRAINT = 'grant_documents_frozen_check';
+     END IF;
+     RETURN NEW;
+    END
+   $fn$`,
+  `CREATE TRIGGER grant_documents_guard BEFORE UPDATE ON grant_documents FOR EACH ROW EXECUTE FUNCTION wimblo_grants_document_guard()`,
+  `CREATE FUNCTION wimblo_grants_milestone_guard() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    BEGIN
+     IF TG_OP = 'INSERT' THEN
+      IF NEW.status <> 'open' THEN
+       RAISE EXCEPTION 'A milestone is created open' USING ERRCODE = '23514', CONSTRAINT = 'grant_milestones_open_on_insert_check';
+      END IF;
+      RETURN NEW;
+     END IF;
+     IF NEW.grant_id IS DISTINCT FROM OLD.grant_id OR NEW.created_by_identity_id IS DISTINCT FROM OLD.created_by_identity_id THEN
+      RAISE EXCEPTION 'A milestone grant and creator are frozen' USING ERRCODE = '23514', CONSTRAINT = 'grant_milestones_frozen_check';
+     END IF;
+     IF OLD.admin_only AND NOT NEW.admin_only THEN
+      RAISE EXCEPTION 'An admin-only milestone stays admin-only' USING ERRCODE = '23514', CONSTRAINT = 'grant_milestones_admin_only_sticky_check';
+     END IF;
+     IF OLD.status = 'completed' AND NEW.status = 'completed' THEN
+      RAISE EXCEPTION 'A completed milestone is frozen; reopen it first' USING ERRCODE = '23514', CONSTRAINT = 'grant_milestones_completed_frozen_check';
+     END IF;
+     IF NEW.status = 'completed' AND NOT NEW.admin_only AND EXISTS (SELECT 1 FROM public.grant_documents d WHERE d.tenant_id = NEW.tenant_id AND d.grant_id = NEW.grant_id AND d.document_id = NEW.completion_document_id AND d.visibility = 'admin') THEN
+      RAISE EXCEPTION 'A milestone completed with admin evidence must be admin-only' USING ERRCODE = '23514', CONSTRAINT = 'grant_milestones_admin_evidence_check';
+     END IF;
+     RETURN NEW;
+    END
+   $fn$`,
+  `CREATE TRIGGER grant_milestones_guard BEFORE INSERT OR UPDATE ON grant_milestones FOR EACH ROW EXECUTE FUNCTION wimblo_grants_milestone_guard()`,
+  `CREATE FUNCTION wimblo_grants_gift_link_guard() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    BEGIN
+     IF OLD.unlinked_at IS NOT NULL THEN
+      RAISE EXCEPTION 'An unlinked gift link cannot change' USING ERRCODE = '23514', CONSTRAINT = 'grant_gift_links_frozen_check';
+     END IF;
+     IF ROW(NEW.tenant_id, NEW.link_id, NEW.grant_id, NEW.currency, NEW.gift_id, NEW.amount_cents_at_link, NEW.gift_date_at_link, NEW.linked_by_identity_id, NEW.linked_at)
+        IS DISTINCT FROM
+        ROW(OLD.tenant_id, OLD.link_id, OLD.grant_id, OLD.currency, OLD.gift_id, OLD.amount_cents_at_link, OLD.gift_date_at_link, OLD.linked_by_identity_id, OLD.linked_at) THEN
+      RAISE EXCEPTION 'A gift link is frozen; only unlinking is allowed' USING ERRCODE = '23514', CONSTRAINT = 'grant_gift_links_frozen_check';
+     END IF;
+     RETURN NEW;
+    END
+   $fn$`,
+  `CREATE TRIGGER grant_gift_links_guard BEFORE UPDATE ON grant_gift_links FOR EACH ROW EXECUTE FUNCTION wimblo_grants_gift_link_guard()`,
+  ...['grant_applications','grant_documents','grant_milestones','grant_gift_links','grant_events'].flatMap(table=>[
+   `ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`,
+   `ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`,
+   `CREATE POLICY ${table}_tenant_isolation ON ${table} USING (tenant_id = wimblo_current_tenant()) WITH CHECK (tenant_id = wimblo_current_tenant())`
+  ]),
+  // Owner eligibility for milestones: the role of an active membership of the current tenant, else NULL. Same call shape as
+  // migration 17: SELECT wimblo_platform.membership_role(requested.tenant_id,$2::uuid) FROM (SELECT $1::uuid AS tenant_id) AS requested.
+  `CREATE FUNCTION wimblo_platform.membership_role(requested_tenant uuid, requested_identity uuid) RETURNS text
+   LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, wimblo_platform AS $fn$
+    SELECT m.role FROM wimblo_platform.memberships m
+    WHERE requested_tenant = public.wimblo_current_tenant()
+      AND m.tenant_id = requested_tenant AND m.identity_id = requested_identity AND m.status = 'active'
+   $fn$`,
+  `REVOKE ALL ON FUNCTION wimblo_platform.membership_role(uuid,uuid) FROM PUBLIC`,
+  // Report datasets 'grants' and 'grant_milestones'. Same expand pattern as migration 22; the list there is a strict subset.
+  `ALTER TABLE crm_saved_reports ADD CONSTRAINT crm_saved_reports_dataset_expand_check CHECK (dataset IN ('parties','leads','opportunities','tasks','activities','gifts','pledges','grants','grant_milestones')) NOT VALID`,
+  `ALTER TABLE crm_saved_reports VALIDATE CONSTRAINT crm_saved_reports_dataset_expand_check`,
+  `ALTER TABLE crm_saved_reports DROP CONSTRAINT crm_saved_reports_dataset_check`,
+  `ALTER TABLE crm_saved_reports RENAME CONSTRAINT crm_saved_reports_dataset_expand_check TO crm_saved_reports_dataset_check`
  ])
 ]);
 
