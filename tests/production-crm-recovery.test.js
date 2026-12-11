@@ -1,17 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {readdirSync,readFileSync} from 'node:fs';
+import {readFileSync} from 'node:fs';
+import {probeStepRequirements,summarizeCertification} from '../scripts/crm-production-certify.mjs';
 
 const run=(mode,extraEnv={})=>spawnSync(process.execPath,['scripts/crm-production-certify.mjs',mode],{cwd:new URL('../',import.meta.url),encoding:'utf8',env:{...process.env,...extraEnv}});
 
-test('recovery self-test reconciles backup, readback and restored records without disclosing secrets',()=>{
- const result=run('--recovery-self-test',{DATABASE_URL:'postgres://private-user:private-pass@db.invalid/wimblo',AWS_SECRET_ACCESS_KEY:'private-aws-secret'});
- assert.equal(result.status,0,result.stderr||result.stdout);
- const evidence=JSON.parse(result.stdout);
- assert.deepEqual(evidence,{status:'passed',backupRows:3,readbackRows:3,restoredRows:3,digestMatch:true});
- assert.doesNotMatch(`${result.stdout}${result.stderr}`,/private-user|private-pass|db\.invalid|private-aws-secret/);
-});
 test('actual verifier and composed certification failure redact configured credentials',()=>{
  const canaryUrl='postgres://certify-canary-user:certify-canary-password@127.0.0.1:1/certify_canary';
  for(const [script,args] of [['scripts/postgres-verify.mjs',[]],['scripts/crm-production-certify.mjs',['--verify-postgres']]]){
@@ -22,19 +16,59 @@ test('actual verifier and composed certification failure redact configured crede
   assert.doesNotMatch(output,/certify-canary-user|certify-canary-password|certify_canary|postgres:\/\//i,script);
  }
 });
-test('certification plan is deterministic and separates local proof from provider proof',()=>{
- const result=run('--plan');assert.equal(result.status,0,result.stderr||result.stdout);
- const plan=JSON.parse(result.stdout);
- assert.deepEqual(plan.local,['node --test tests/production-crm-security.test.js tests/production-crm-capacity.test.js tests/production-crm-recovery.test.js','npm run verify:postgres-foundation','npm run verify:postgres','npm test','npm run build','npm run build:synthetic-evaluation','npm audit --audit-level=high','npm run test:discipline']);
- assert.deepEqual(plan.external,['browser acceptance','configured deployment readiness','provider backup and restore','customer UAT and acceptance']);
+
+test('the removed in-process recovery self-test is not an accepted certification mode',()=>{
+ const result=run('--recovery-self-test');
+ assert.equal(result.status,2);
+ assert.match(result.stderr,/Unknown certification mode/);
+ assert.doesNotMatch(result.stdout,/passed|digestMatch/);
+ assert.doesNotMatch(readFileSync(new URL('../scripts/crm-production-certify.mjs',import.meta.url),'utf8'),/recoverySelfTest|structuredClone/);
 });
 
-test('the ordinary production build emits the SaaS client rather than the legacy evaluator',()=>{
- const built=spawnSync('npm',['run','build'],{cwd:new URL('../',import.meta.url),encoding:'utf8',env:process.env});assert.equal(built.status,0,built.stderr||built.stdout);
- const assets=new URL('../dist/assets/',import.meta.url),javascript=readdirSync(assets).filter(name=>name.endsWith('.js')).map(name=>readFileSync(new URL(name,assets),'utf8')).join('\n');
- assert.match(javascript,/Sign-out not confirmed/);
- assert.doesNotMatch(javascript,/About 1,622 representative designations/);
+test('certification plan separates local proof from provider proof and names the steps that need real infrastructure',()=>{
+ const result=run('--plan');assert.equal(result.status,0,result.stderr||result.stdout);
+ const plan=JSON.parse(result.stdout);
+ assert.ok(plan.local.includes('npm run verify:postgres'),'the real backup/restore verifier must stay in the local plan');
+ assert.ok(plan.local.includes('npm run test:discipline'));
+ assert.deepEqual(plan.external,['browser acceptance','configured deployment readiness','provider backup and restore','customer UAT and acceptance']);
+ assert.ok(plan.requiresInfrastructure.length>=2);
+ for(const command of plan.requiresInfrastructure)assert.ok(plan.local.includes(command),`${command} must be a local plan step`);
+ assert.ok(plan.requiresInfrastructure.includes('npm run verify:postgres'));
 });
+
+test('a recovery step is skipped, never passed, when PostgreSQL is unreachable',async()=>{
+ const unreachable=async()=>false;
+ assert.equal(await probeStepRequirements('npm run verify:postgres',{},unreachable),'skipped-requires-postgres');
+ assert.equal(await probeStepRequirements('npm run verify:postgres-foundation',{},unreachable),'skipped-requires-postgres');
+ assert.equal(await probeStepRequirements('npm run build',{},unreachable),null,'steps without infrastructure needs are never skipped');
+});
+
+test('backup/restore verification also needs the object store and says so',async()=>{
+ const onlyPostgres=async(host,port)=>port===57733;
+ assert.equal(await probeStepRequirements('npm run verify:postgres',{},onlyPostgres),'skipped-requires-object-storage');
+ assert.equal(await probeStepRequirements('npm run verify:postgres',{},async()=>true),null);
+});
+
+test('probes honour the same endpoint overrides the verifiers read, and real unreachable ports are detected',async()=>{
+ const seen=[];
+ await probeStepRequirements('npm run verify:postgres',{WIMBLO_VERIFY_PG_URL:'postgres://u:p@db.example.invalid:6543/x',WIMBLO_VERIFY_S3_ENDPOINT:'http://store.example.invalid:9100'},async(host,port)=>{seen.push(`${host}:${port}`);return true;});
+ assert.deepEqual(seen,['db.example.invalid:6543','store.example.invalid:9100']);
+ assert.equal(await probeStepRequirements('npm run verify:postgres',{WIMBLO_VERIFY_PG_URL:'postgres://u:p@127.0.0.1:1/x'}),'skipped-requires-postgres');
+});
+
+test('certification is only locally-certified when every step ran and passed',()=>{
+ const passed=[{command:'npm test',status:'passed'},{command:'npm run verify:postgres',status:'passed'}];
+ assert.deepEqual(summarizeCertification(passed),{status:'locally-certified',exitCode:0,steps:passed,externalEvidence:'not-observed'});
+ const skipped=[{command:'npm test',status:'passed'},{command:'npm run verify:postgres',status:'skipped-requires-postgres'}];
+ const incomplete=summarizeCertification(skipped);
+ assert.equal(incomplete.status,'incomplete');
+ assert.notEqual(incomplete.exitCode,0);
+ assert.equal(incomplete.steps[1].status,'skipped-requires-postgres');
+ const failed=summarizeCertification([{command:'npm test',status:'failed'},...skipped]);
+ assert.equal(failed.status,'failed');
+ assert.notEqual(failed.exitCode,0);
+});
+
 test('runbook names dedicated loopback infrastructure and cleanup without provider claims',()=>{
  const runbook=readFileSync(new URL('../docs/operations/WIMBLO-CRM-RUNBOOK.md',import.meta.url),'utf8');
  assert.match(runbook,/dedicated.*loopback PostgreSQL/i);

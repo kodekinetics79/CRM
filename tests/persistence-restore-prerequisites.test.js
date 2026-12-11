@@ -10,8 +10,8 @@ async function referencedArchive(){
  const repository={
   tenantId,kind:'fixture',
   async exportTenant(){return {format:'wimblo-persistence-tenant-dump',version:1,tenantId,tenantData:{crm_tasks:[{tenant_id:tenantId,owner_identity_id:identityId}]}};},
-  async snapshotDigest(){return {tenantId,schemaVersion:18,collections:{},financial:{},totals:{},users:{},audit:{},settings:{},tenantData:{}};},
-  async schemaVersion(){return 18;}
+  async snapshotDigest(){return {tenantId,schemaVersion:22,collections:{},financial:{},totals:{},users:{},audit:{},settings:{},tenantData:{}};},
+  async schemaVersion(){return 22;}
  };
  const backup=await createTenantBackup({repository,encryptionKey:KEY});
  return {...backup,tenantId,identityId};

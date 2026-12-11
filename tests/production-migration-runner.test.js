@@ -19,7 +19,7 @@ test('production migration runner applies the reviewed ledger and least-privileg
  const result=await module.runProductionMigration({
   env:validEnv(),
   poolFactory:options=>{assert.equal(options.applicationName,'wimblo-production-migration');assert.equal(options.max,1);return pool;},
-  apply:async()=>{calls.push('migrate');return {currentVersion:18,targetVersion:18,applied:[{version:18}]};},
+  apply:async()=>{calls.push('migrate');return {currentVersion:22,targetVersion:22,applied:[{version:22}]};},
   hardenRoles:roles=>{assert.deepEqual(roles,{migration:'wimblo_migration_owner',tenant:'wimblo_tenant_runtime',control:'wimblo_control_runtime'});return ['REVOKE broad','ALTER defaults'];},
   applicationGrants:role=>{assert.equal(role,'wimblo_tenant_runtime');return ['GRANT tenant'];},
   controlGrants:role=>{assert.equal(role,'wimblo_control_runtime');return ['GRANT control'];},
@@ -27,7 +27,7 @@ test('production migration runner applies the reviewed ledger and least-privileg
   verifyPrivileges:async(_session,roles)=>{calls.push('verify-privileges');assert.equal(roles.tenant,'wimblo_tenant_runtime');return {roles:2,leastPrivilege:true};}
  });
  assert.deepEqual(calls,['session','migrate','REVOKE broad','ALTER defaults','GRANT tenant','GRANT control','verify-owners','verify-privileges','close']);
- assert.deepEqual(result,{schemaVersion:18,appliedVersions:[18],tenantRole:'wimblo_tenant_runtime',controlRole:'wimblo_control_runtime',securityDefinerFunctions:4,runtimeRolesVerified:2});
+ assert.deepEqual(result,{schemaVersion:22,appliedVersions:[22],tenantRole:'wimblo_tenant_runtime',controlRole:'wimblo_control_runtime',securityDefinerFunctions:4,runtimeRolesVerified:2});
  assert.doesNotMatch(JSON.stringify(result),/secret|postgresql:/);
 });
 
@@ -65,6 +65,7 @@ test('runtime hardening requires only the exact tenant and control function capa
   [
    {role_name:roles.tenant,signature:'public.wimblo_current_tenant()'},
    {role_name:roles.tenant,signature:'wimblo_platform.active_membership(uuid,uuid)'},
+   {role_name:roles.tenant,signature:'wimblo_platform.object_lifecycle_update(uuid,text,integer,text,text,boolean,date,timestamptz)'},
    {role_name:roles.control,signature:'wimblo_platform.tenant_state(uuid)'},
    {role_name:roles.control,signature:'wimblo_platform.runnable_tenant_ids()'},
    {role_name:roles.control,signature:'wimblo_platform.dead_letter_count()'}

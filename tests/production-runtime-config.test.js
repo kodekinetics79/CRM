@@ -48,7 +48,7 @@ test('resolved metadata never exposes database URLs keys or secret values',()=>{
   mode:'saas',processRole:'web',appOrigin:'https://app.wimblo.example',cookieName:'wimblo_session',
   objectStorage:{provider:'s3',region:'us-east-1',privateConfirmed:true},
   http:{host:'0.0.0.0',port:3000},
-  limits:{dbPoolMax:10,jobConcurrency:4,jobLeaseMs:30000}
+  limits:{dbPoolMax:10,jobConcurrency:4,jobLeaseMs:30000,jobIdlePollMs:1000}
  });
  for(const secret of [env.DATABASE_URL,env.CONTROL_DATABASE_URL,env.MFA_ENCRYPTION_KEY,env.SESSION_SECRET,env.BACKUP_ENCRYPTION_KEY,env.AWS_ACCESS_KEY_ID,env.AWS_SECRET_ACCESS_KEY,env.DOCUMENT_STORAGE_BUCKET,env.BACKUP_STORAGE_BUCKET])assert.doesNotMatch(serialized,new RegExp(secret.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')));
 });
@@ -88,4 +88,10 @@ test('SaaS production accepts verified private Neon storage only with its creden
   {AWS_ENDPOINT_URL_S3:'http://unsafe.example.test'},
   {AWS_ENDPOINT_URL_S3:'https://key:secret@example.test'}
  ])assert.throws(()=>resolveSaasRuntimeConfig({...env,...changes},'/srv/wimblo'),/Neon storage requires a credential-free HTTPS branch endpoint/);
+});
+
+test('idle job polling interval defaults to one second, is configurable, and refuses values outside 250 to 60000 ms',()=>{
+ assert.equal(resolveSaasRuntimeConfig(validEnv(),'/srv/wimblo').limits.jobIdlePollMs,1000);
+ assert.equal(resolveSaasRuntimeConfig({...validEnv(),JOB_IDLE_POLL_MS:'30000'},'/srv/wimblo').limits.jobIdlePollMs,30000);
+ for(const bad of ['249','60001','1.5','abc'])assert.throws(()=>resolveSaasRuntimeConfig({...validEnv(),JOB_IDLE_POLL_MS:bad},'/srv/wimblo'),/JOB_IDLE_POLL_MS/);
 });

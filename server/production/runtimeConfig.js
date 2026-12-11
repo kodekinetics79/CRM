@@ -106,7 +106,9 @@ export function resolveSaasRuntimeConfig(env=process.env,root=process.cwd()){
  const limits=Object.freeze({
   dbPoolMax:integer(env,'DB_POOL_MAX',{min:1,max:50,defaultValue:10}),
   jobConcurrency:integer(env,'JOB_CONCURRENCY',{min:1,max:32,defaultValue:4}),
-  jobLeaseMs:integer(env,'JOB_LEASE_MS',{min:5000,max:300000,defaultValue:30000})
+  jobLeaseMs:integer(env,'JOB_LEASE_MS',{min:5000,max:300000,defaultValue:30000}),
+  // Idle worker poll: a longer interval lets a scale-to-zero database sleep between jobs (cost), at the price of slower pickup.
+  jobIdlePollMs:integer(env,'JOB_IDLE_POLL_MS',{min:250,max:60000,defaultValue:1000})
  });
  const http=Object.freeze({host:'0.0.0.0',port:integer(env,'PORT',{min:1,max:65535,defaultValue:3000})});
  const objectStorage=Object.freeze({

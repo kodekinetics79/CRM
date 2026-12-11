@@ -24,9 +24,29 @@ export const TENANT_TABLES=Object.freeze([
  ,'pipelines','pipeline_stages','leads','opportunities','opportunity_stage_events'
  ,'crm_subjects','crm_activities','crm_tasks','crm_task_events','crm_notes','crm_note_revisions','crm_attachment_links','crm_ownership_events'
  ,'crm_saved_reports','crm_import_batches','crm_import_source_mappings'
+ ,'fundraising_settings','fundraising_receipt_profiles','fundraising_receipt_counters','fundraising_campaigns','fundraising_designations'
+ ,'fundraising_pledges','fundraising_gifts','fundraising_gift_allocations','fundraising_receipts','fundraising_events'
 ]);
-const APPEND_ONLY_TENANT_TABLES=Object.freeze(['party_events','opportunity_stage_events','crm_activities','crm_task_events','crm_note_revisions','crm_attachment_links','crm_ownership_events']);
-const MUTABLE_NO_DELETE_TENANT_TABLES=Object.freeze(['crm_subjects','crm_tasks','crm_notes','crm_saved_reports','crm_import_batches','crm_import_source_mappings']);
+// The tenant role may read these but never write them. `tenants` carries the lifecycle (status, retention,
+// scheduled deletion) and residency of the tenant itself; a role that serves tenant traffic must not be able to
+// reopen a closed tenant or cancel its own scheduled deletion. The owner (bootstrap, migrations) and the
+// SECURITY DEFINER lifecycle functions are the only writers.
+export const TENANT_READ_ONLY_TABLES=Object.freeze(['tenants']);
+// object_metadata rows are written by the tenant role (new revisions, provider bookkeeping) but the columns that
+// decide whether bytes may be deleted are not: legal hold, retention date and lifecycle state change only through
+// the owner-controlled wimblo_platform.object_lifecycle_update function (migration 20). The tenant role also holds no DELETE on the table: removing a held row defeats the hold
+// as completely as updating it. Every column of object_metadata is classified exactly once (a test enforces it).
+export const OBJECT_METADATA_PROTECTED_COLUMNS=Object.freeze(['legal_hold','retain_until','state']);
+export const OBJECT_METADATA_TENANT_UPDATABLE_COLUMNS=Object.freeze([
+ 'object_key','provider','bucket','namespace','region','residency_profile','custody','content_type','size_bytes','sha256',
+ 'ciphertext_sha256','encryption_algorithm','encryption_key_id','provider_version','created_at','state_changed_at','deleted_at'
+]);
+const PROTECTED_TABLE_GRANTS=Object.freeze(['tenants','object_metadata']);
+const APPEND_ONLY_TENANT_TABLES=Object.freeze(['party_events','opportunity_stage_events','crm_activities','crm_task_events','crm_note_revisions','crm_attachment_links','crm_ownership_events','fundraising_events','fundraising_receipt_profiles']);
+const MUTABLE_NO_DELETE_TENANT_TABLES=Object.freeze(['crm_subjects','crm_tasks','crm_notes','crm_saved_reports','crm_import_batches','crm_import_source_mappings',
+ 'fundraising_settings','fundraising_receipt_counters','fundraising_campaigns','fundraising_designations','fundraising_pledges','fundraising_gifts','fundraising_receipts']);
+// fundraising_gift_allocations keeps full CRUD on purpose: a gift correction replaces its allocation lines.
+// fundraising_events and fundraising_receipt_profiles are append-only (SELECT, INSERT) and also guarded by triggers.
 export const TENANT_FOUNDATION_TABLES=Object.freeze([
  'wimblo_platform.tenant_modules',
  'wimblo_platform.module_events',
@@ -46,7 +66,7 @@ export const CONTROL_PLANE_TABLES=Object.freeze([
 ]);
 const CONTROL_PLANE_SEQUENCE='wimblo_platform.control_audit_audit_id_seq';
 const CONTROL_PLANE_FUNCTIONS=Object.freeze(['wimblo_platform.tenant_state(uuid)','wimblo_platform.runnable_tenant_ids()','wimblo_platform.dead_letter_count()']);
-const TENANT_SECURITY_DEFINER_FUNCTIONS=Object.freeze(['wimblo_platform.active_membership(uuid,uuid)']);
+const TENANT_SECURITY_DEFINER_FUNCTIONS=Object.freeze(['wimblo_platform.active_membership(uuid,uuid)','wimblo_platform.object_lifecycle_update(uuid,text,integer,text,text,boolean,date,timestamptz)']);
 const TENANT_RUNTIME_FUNCTIONS=Object.freeze(['public.wimblo_current_tenant()',...TENANT_SECURITY_DEFINER_FUNCTIONS]);
 const SECURITY_DEFINER_FUNCTIONS=Object.freeze([...CONTROL_PLANE_FUNCTIONS,...TENANT_SECURITY_DEFINER_FUNCTIONS]);
 const TENANT_FORBIDDEN_CONTROL_TABLES=Object.freeze([...CONTROL_PLANE_TABLES,'wimblo_platform.control_audit']);
@@ -62,7 +82,13 @@ export function applicationRoleGrants(role){
  return [
   `GRANT USAGE ON SCHEMA public TO ${name}`,
   `GRANT USAGE ON SCHEMA wimblo_platform TO ${name}`,
-  ...TENANT_TABLES.filter(table=>!APPEND_ONLY_TENANT_TABLES.includes(table)&&!MUTABLE_NO_DELETE_TENANT_TABLES.includes(table)).map(table=>`GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO ${name}`),
+  ...TENANT_TABLES.filter(table=>!APPEND_ONLY_TENANT_TABLES.includes(table)&&!MUTABLE_NO_DELETE_TENANT_TABLES.includes(table)&&!PROTECTED_TABLE_GRANTS.includes(table)).map(table=>`GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO ${name}`),
+  // REVOKE first so re-running grants against a role provisioned by an earlier release removes the broader grant.
+  `REVOKE ALL PRIVILEGES ON tenants FROM ${name}`,
+  `GRANT SELECT ON tenants TO ${name}`,
+  `REVOKE ALL PRIVILEGES ON object_metadata FROM ${name}`,
+  `GRANT SELECT, INSERT ON object_metadata TO ${name}`,
+  `GRANT UPDATE (${OBJECT_METADATA_TENANT_UPDATABLE_COLUMNS.join(', ')}) ON object_metadata TO ${name}`,
   ...APPEND_ONLY_TENANT_TABLES.map(table=>`GRANT SELECT, INSERT ON ${table} TO ${name}`),
   ...MUTABLE_NO_DELETE_TENANT_TABLES.map(table=>`GRANT SELECT, INSERT, UPDATE ON ${table} TO ${name}`),
   ...TENANT_FOUNDATION_TABLES.map(table=>`GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO ${name}`),
@@ -164,19 +190,40 @@ export async function assertRowLevelSecurityEffective(session){
  if(!role)persistenceFail(PERSISTENCE_CODES.ISOLATION,'The connected role could not be inspected; tenant isolation cannot be confirmed.');
  if(role.rolsuper)persistenceFail(PERSISTENCE_CODES.ISOLATION,`The application is connected as superuser "${role.name}". Superusers bypass row-level security, so tenant isolation policies would be present but ineffective. Connect as a NOSUPERUSER application role.`);
  if(role.rolbypassrls)persistenceFail(PERSISTENCE_CODES.ISOLATION,`The application role "${role.name}" holds BYPASSRLS, which defeats tenant isolation. Remove BYPASSRLS from the application role.`);
+ // Tables are matched by (schema, name): the business tables live in the connection's schema, the foundation
+ // tables the tenant role also has CRUD on live in wimblo_platform. A policy must exist AND constrain by the
+ // tenant scope function, otherwise "enabled and forced" would still pass for a USING (true) policy.
+ const platformNames=TENANT_FOUNDATION_TABLES.map(table=>table.split('.')[1]);
  const {rows}=await session.query(
-  `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+  `/*role:rls-tables*/ SELECT n.nspname, c.relname, c.relrowsecurity, c.relforcerowsecurity,
+          (SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid AND pg_get_expr(p.polqual, p.polrelid) LIKE '%wimblo_current_tenant()%')::int AS isolating_policies
    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-   WHERE n.nspname = current_schema() AND c.relname = ANY($1)`,[[...TENANT_TABLES]]);
- const byName=new Map(rows.map(r=>[r.relname,r]));
- const problems=TENANT_TABLES.map(table=>{
-  const row=byName.get(table);
+   WHERE (n.nspname = current_schema() AND c.relname = ANY($1))
+      OR (n.nspname = 'wimblo_platform' AND c.relname = ANY($2))`,[[...TENANT_TABLES],platformNames]);
+ const found=new Map(rows.map(r=>[r.nspname==='wimblo_platform'?`wimblo_platform.${r.relname}`:r.relname,r]));
+ const problems=[...TENANT_TABLES,...TENANT_FOUNDATION_TABLES].map(table=>{
+  const row=found.get(table);
   if(!row)return `${table} (missing)`;
   if(!row.relrowsecurity)return `${table} (row-level security disabled)`;
   if(!row.relforcerowsecurity)return `${table} (row-level security not forced for the owner)`;
+  if(!(Number(row.isolating_policies)>=1))return `${table} (no tenant-isolating policy)`;
   return null;
  }).filter(Boolean);
  if(problems.length)persistenceFail(PERSISTENCE_CODES.ISOLATION,`Tenant isolation is not in force: ${problems.join(', ')}.`);
+ // Least privilege on the two tables whose columns decide tenant lifecycle and evidence retention.
+ const probes=[
+  ...TENANT_READ_ONLY_TABLES.flatMap(target=>['INSERT','UPDATE','DELETE','TRUNCATE'].map(privilege=>({target,privilege}))),
+  ...['DELETE','TRUNCATE'].map(privilege=>({target:'object_metadata',privilege})),
+  ...OBJECT_METADATA_PROTECTED_COLUMNS.map(column_name=>({target:'object_metadata',column_name,privilege:'UPDATE'}))
+ ];
+ const {rows:privileges}=await session.query(
+  `/*role:protected-privileges*/ SELECT p.target, p.column_name, p.privilege,
+          CASE WHEN p.column_name IS NOT NULL THEN has_column_privilege(current_user, to_regclass(p.target), p.column_name, p.privilege)
+               WHEN p.privilege IN ('INSERT','UPDATE') THEN has_any_column_privilege(current_user, to_regclass(p.target), p.privilege)
+               ELSE has_table_privilege(current_user, to_regclass(p.target), p.privilege) END AS granted
+   FROM jsonb_to_recordset($1::jsonb) AS p(target text, column_name text, privilege text)`,[JSON.stringify(probes)]);
+ const writable=privileges.filter(item=>item.granted===true).map(item=>item.column_name?`${item.target}.${item.column_name} ${item.privilege}`:`${item.target} ${item.privilege}`);
+ if(writable.length)persistenceFail(PERSISTENCE_CODES.ISOLATION,`The application role "${role.name}" can change tenant lifecycle or retention evidence it must only read: ${writable.join(', ')}.`);
  const {rows:controlTables}=await session.query(
   `SELECT object_name,
           (has_table_privilege(current_user,object_name,'SELECT')
@@ -200,5 +247,5 @@ export async function assertRowLevelSecurityEffective(session){
   const details=[...exposedTables,...exposedFunctions,...missingFunctions.map(signature=>`${signature} (required execute missing)`)];
   persistenceFail(PERSISTENCE_CODES.ISOLATION,`The application role "${role.name}" has unsafe or incomplete control-plane privileges: ${details.join(', ')}.`);
  }
- return {role:role.name,superuser:false,bypassRls:false,tables:TENANT_TABLES.length,forced:true,controlPlaneTables:0,tenantFunctions:TENANT_RUNTIME_FUNCTIONS.length};
+ return {role:role.name,superuser:false,bypassRls:false,tables:TENANT_TABLES.length+TENANT_FOUNDATION_TABLES.length,forced:true,controlPlaneTables:0,tenantFunctions:TENANT_RUNTIME_FUNCTIONS.length};
 }

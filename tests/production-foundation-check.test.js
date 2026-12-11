@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {evaluateProductionFoundation,redactedReadinessJson} from '../scripts/production-foundation-check.mjs';
+import {readFileSync} from 'node:fs';
+import {evaluateProductionFoundation,redactedReadinessJson,describeUnprobedGates,objectStorageEvidence,ACCEPTED_STORAGE_PROVIDERS,ATTESTED_GATE_IDS} from '../scripts/production-foundation-check.mjs';
 
-const passEvidence=()=>({
- runtimeProfile:{valid:true},runtimeRoles:{valid:true,distinct:true},schema:{valid:true,currentVersion:16,targetVersion:16,ledgerValid:true},
- rowLevelSecurity:{valid:true,forcedTables:35,expectedTables:35},controlPrivileges:{valid:true},objectStorage:{valid:true,privateConfirmed:true},
- mfaKey:{valid:true,distinctFromBackup:true},processes:{valid:true,webHealthy:true,workerHealthy:true,ageSeconds:30},
- deadLetters:{valid:true,count:0},backup:{valid:true,configured:true,privateConfirmed:true,ageSeconds:3600}
+// `probed:true` is what an independent probe (not an env string or an operator-written file) would set.
+// Nothing in collectProductionFoundationEvidence sets it today, so real runs can only reach Attested.
+const passEvidence=({probed=true}={})=>({
+ runtimeProfile:{valid:true,probed},runtimeRoles:{valid:true,distinct:true},schema:{valid:true,currentVersion:16,targetVersion:16,ledgerValid:true},
+ rowLevelSecurity:{valid:true,forcedTables:45,expectedTables:45},controlPrivileges:{valid:true},objectStorage:{valid:true,privateConfirmed:true,probed},
+ mfaKey:{valid:true,distinctFromBackup:true,probed},processes:{valid:true,webHealthy:true,workerHealthy:true,ageSeconds:30,probed},
+ deadLetters:{valid:true,count:0},backup:{valid:true,configured:true,privateConfirmed:true,ageSeconds:3600,probed}
 });
 
 test('readiness evaluation has fixed gates and passes only complete current evidence',()=>{
@@ -50,4 +53,59 @@ test('serialized readiness output cannot disclose credentials, URLs or operator 
  const json=redactedReadinessJson(evaluateProductionFoundation(evidence,{expectedSchemaVersion:16,scope:'local-foundation'}));
  assert.doesNotMatch(json,/secret|example\.test|customer-private|wimblo_control|hunter2|postgres:/i);
  assert.deepEqual(Object.keys(JSON.parse(json)),['scope','status','gates']);
+});
+
+test('self-attested gates never print Pass/VERIFIED and the overall status is not Ready',()=>{
+ const report=evaluateProductionFoundation(passEvidence({probed:false}),{expectedSchemaVersion:16});
+ const byId=Object.fromEntries(report.gates.map(gate=>[gate.id,gate]));
+ const attested=['runtime-profile','private-object-storage','mfa-key','web-worker-processes','backup-configuration'];
+ assert.deepEqual([...ATTESTED_GATE_IDS].sort(),[...attested].sort());
+ for(const id of attested){assert.equal(byId[id].status,'Attested',id);assert.notEqual(byId[id].reason,'VERIFIED',id);}
+ for(const id of ['runtime-roles','schema-version','forced-rls','control-privileges','dead-letters'])assert.deepEqual([byId[id].status,byId[id].reason],['Pass','VERIFIED'],id);
+ assert.equal(report.status,'Attested');
+ assert.notEqual(report.status,'Ready');
+});
+
+test('a hand-written operator evidence file shape (no probe marker) cannot reach Ready',()=>{
+ // Mirrors what readOperatorEvidence() returns for a 260-byte file with every field true.
+ const evidence=passEvidence({probed:false});
+ evidence.processes={valid:true,webHealthy:true,workerHealthy:true,ageSeconds:0};
+ evidence.backup={valid:true,configured:true,privateConfirmed:true,ageSeconds:0};
+ const report=evaluateProductionFoundation(evidence,{expectedSchemaVersion:16});
+ assert.equal(report.gates.find(gate=>gate.id==='web-worker-processes').status,'Attested');
+ assert.equal(report.gates.find(gate=>gate.id==='backup-configuration').status,'Attested');
+ assert.notEqual(report.status,'Ready');
+});
+
+test('a failed attested gate is Blocked, and Blocked outranks Attested overall',()=>{
+ const evidence=passEvidence({probed:false});evidence.mfaKey.distinctFromBackup=false;
+ const report=evaluateProductionFoundation(evidence,{expectedSchemaVersion:16});
+ assert.equal(report.gates.find(gate=>gate.id==='mfa-key').status,'Blocked');
+ assert.equal(report.status,'Blocked');
+});
+
+test('the explanation line names every gate that was not independently probed',()=>{
+ const line=describeUnprobedGates(evaluateProductionFoundation(passEvidence({probed:false}),{expectedSchemaVersion:16}));
+ for(const id of ATTESTED_GATE_IDS)assert.match(line,new RegExp(id));
+ assert.match(line,/not independently probed/i);
+ assert.equal(describeUnprobedGates(evaluateProductionFoundation(passEvidence(),{expectedSchemaVersion:16})),'');
+});
+
+test('the Render blueprint storage providers are accepted by the readiness gate',()=>{
+ const blueprint=readFileSync(new URL('../render.yaml',import.meta.url),'utf8');
+ const providers=[...blueprint.matchAll(/key:\s*(DOCUMENT|BACKUP)_STORAGE_PROVIDER\s*\n\s*value:\s*(\S+)/g)].map(match=>match[2]);
+ assert.equal(providers.length,2);
+ for(const provider of providers){
+  assert.ok(ACCEPTED_STORAGE_PROVIDERS.includes(provider),provider);
+  const evidence=objectStorageEvidence({objectStorage:{provider,privateConfirmed:true},backupStorage:{provider,privateConfirmed:true}});
+  assert.equal(evidence.valid,true,provider);
+ }
+});
+
+test('object storage evidence rejects unknown providers and unconfirmed privacy',()=>{
+ const ok={provider:'s3',privateConfirmed:true};
+ assert.equal(objectStorageEvidence({objectStorage:ok,backupStorage:ok}).valid,true);
+ assert.equal(objectStorageEvidence({objectStorage:{provider:'local',privateConfirmed:true},backupStorage:ok}).valid,false);
+ assert.equal(objectStorageEvidence({objectStorage:ok,backupStorage:{provider:'gcs',privateConfirmed:true}}).valid,false);
+ assert.equal(objectStorageEvidence({objectStorage:ok,backupStorage:{provider:'s3',privateConfirmed:false}}).valid,false);
 });

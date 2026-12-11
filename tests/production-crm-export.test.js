@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {csvFromRows,formulaSafeText} from '../server/production/crmReportingService.js';
+import {csvFromRows,formulaSafeText,createCrmReportingService} from '../server/production/crmReportingService.js';
+
+test('executeReport gives non-export roles a 100-row preview and export roles up to 1000',async()=>{
+ const rows=Array.from({length:1001},(_,i)=>({_id:String(i),display_name:`n${i}`}));
+ const service=createCrmReportingService({moduleService:{authorize:async()=>({allowed:true})},tenantPool:{withTenantSession:async(_tenant,fn)=>fn({query:async()=>({rows})})}});
+ const input=actorRole=>({tenantId:'11111111-1111-4111-8111-111111111111',actorRole,definition:{dataset:'parties',columns:['displayName']}});
+ for(const role of ['viewer','staff']){const result=await service.executeReport(input(role));assert.equal(result.rows.length,100,role);assert.equal(result.truncated,true);}
+ const admin=await service.executeReport(input('admin'));assert.equal(admin.rows.length,1000);assert.equal(admin.truncated,true);
+});
 
 test('formula-safe text neutralizes dangerous first non-whitespace characters',()=>{
  for(const value of ['=1+1',' +SUM(A1:A2)','-2','@cmd','\t=1','\r=1','\n=1'])assert.ok(formulaSafeText(value).includes("'"),value);

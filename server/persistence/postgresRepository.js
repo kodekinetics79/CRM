@@ -32,6 +32,8 @@ const likeTerm=term=>'%'+term.replace(/([\\%_])/g,'\\$1')+'%';
 const userOf=row=>({id:row.user_id,name:row.name,email:row.email,role:row.role,passwordHash:row.password_hash,active:Boolean(row.active),version:Number(row.version)});
 const auditOf=row=>({id:toInt(row.audit_id,'Audit identity'),actor:row.actor,action:row.action,collection:row.collection??null,recordId:row.record_id??null,at:isoAt(row.at),details:parseJson(row.details,'Audit detail')});
 const auditChecksum=entry=>sha256(canonicalJson({actor:entry.actor,action:entry.action,collection:entry.collection,recordId:entry.recordId,at:entry.at,details:entry.details}));
+// The legacy gift record is single-currency cents; naming it here keeps the USD assumption in one visible place.
+const LEGACY_GIFT_CURRENCY='USD';
 const LEGACY_DUMP_TABLES=new Set(['tenants','records','users','settings','audit_entries','gift_ledger','gift_allocations']);
 const TENANT_DATA_TABLES=Object.freeze([...TENANT_TABLES.filter(table=>!LEGACY_DUMP_TABLES.has(table)),...TENANT_FOUNDATION_TABLES]);
 const TENANT_JSONB_COLUMNS=Object.freeze({
@@ -119,14 +121,14 @@ export async function createPostgresRepository({pool,tenantId,tenant={},ensureTe
  async function projectGift(session,gift){
   const allocations=gift.allocations||[];
   await session.query(
-   `INSERT INTO gift_ledger(tenant_id,gift_id,gift_date,amount_cents,status,campaign_id,constituent_id,school_year)
-    VALUES($1,$2,$3::date,$4::bigint,$5,$6,$7,$8)
-    ON CONFLICT (tenant_id,gift_id) DO UPDATE SET gift_date=excluded.gift_date,amount_cents=excluded.amount_cents,status=excluded.status,campaign_id=excluded.campaign_id,constituent_id=excluded.constituent_id,school_year=excluded.school_year`,
-   [tenant_id,gift.id,gift.date,String(gift.amount),gift.status,gift.campaignId??null,gift.constituentId??null,gift.schoolYear??null]
+   `INSERT INTO gift_ledger(tenant_id,gift_id,gift_date,amount_cents,status,campaign_id,constituent_id,school_year,currency)
+    VALUES($1,$2,$3::date,$4::bigint,$5,$6,$7,$8,$9)
+    ON CONFLICT (tenant_id,gift_id) DO UPDATE SET gift_date=excluded.gift_date,amount_cents=excluded.amount_cents,status=excluded.status,campaign_id=excluded.campaign_id,constituent_id=excluded.constituent_id,school_year=excluded.school_year,currency=excluded.currency`,
+   [tenant_id,gift.id,gift.date,String(gift.amount),gift.status,gift.campaignId??null,gift.constituentId??null,gift.schoolYear??null,LEGACY_GIFT_CURRENCY]
   );
   await session.query('DELETE FROM gift_allocations WHERE tenant_id=$1 AND gift_id=$2',[tenant_id,gift.id]);
   for(const allocation of allocations)
-   await session.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents) VALUES($1,$2,$3,$4::bigint)',[tenant_id,gift.id,allocation.designationId,String(allocation.amount)]);
+   await session.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents,currency) VALUES($1,$2,$3,$4::bigint,$5)',[tenant_id,gift.id,allocation.designationId,String(allocation.amount),LEGACY_GIFT_CURRENCY]);
   return allocations.length;
  }
 
