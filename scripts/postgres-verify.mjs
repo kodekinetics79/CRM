@@ -241,11 +241,11 @@ async function main(){
    const data='{"id":"gift-constraint"}',checksum=sha256(data);
    const error=await throws(()=>pool.withTransaction(tenantA,async s=>{
     await s.query('INSERT INTO records(tenant_id,collection,record_id,data,search_text,checksum) VALUES($1,$2,$3,$4,$5,$6)',[tenantA,'gifts','gift-constraint',data,'gift constraint',checksum]);
-    await s.query('INSERT INTO gift_ledger(tenant_id,gift_id,gift_date,amount_cents,status) VALUES($1,$2,$3::date,$4::bigint,$5)',[tenantA,'gift-constraint','2026-02-05','900','Posted']);
-    await s.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents) VALUES($1,$2,$3,$4::bigint)',[tenantA,'gift-constraint','d-1','400']);
+    await s.query('INSERT INTO gift_ledger(tenant_id,gift_id,gift_date,amount_cents,status,currency) VALUES($1,$2,$3::date,$4::bigint,$5,$6)',[tenantA,'gift-constraint','2026-02-05','900','Posted','USD']);
+    await s.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents,currency) VALUES($1,$2,$3,$4::bigint,$5)',[tenantA,'gift-constraint','d-1','400','USD']);
     // The final allocation violates the positive-cents CHECK. Everything above
     // it must disappear with it.
-    await s.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents) VALUES($1,$2,$3,$4::bigint)',[tenantA,'gift-constraint','d-2','0']);
+    await s.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents,currency) VALUES($1,$2,$3,$4::bigint,$5)',[tenantA,'gift-constraint','d-2','0','USD']);
    }),PERSISTENCE_CODES.INVALID,'constraint rollback');
    const survivors=await pool.withTenantSession(tenantA,s=>s.query(`SELECT (SELECT COUNT(*) FROM records WHERE record_id='gift-constraint')+(SELECT COUNT(*) FROM gift_ledger WHERE gift_id='gift-constraint')+(SELECT COUNT(*) FROM gift_allocations WHERE gift_id='gift-constraint') AS n`));
    equal(Number(survivors.rows[0].n),0,'rows surviving a refused multi-row financial write');
