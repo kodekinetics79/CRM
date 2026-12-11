@@ -40,6 +40,7 @@ const DEFAULTS=Object.freeze({
 const RETRYABLE_CODES=new Set(['08000','08003','08006','08001','08004','08007','08P01','53300','57P01','57P02','57P03']);
 const RETRYABLE_SYSCALL=new Set(['ECONNREFUSED','ECONNRESET','ENOTFOUND','EHOSTUNREACH','ENETUNREACH','EPIPE','ETIMEDOUT']);
 const TIMEOUT_CODES=new Set(['57014','55P03']);
+const SERIALIZATION_CODES=new Set(['40P01','40001']);
 
 export function classifyError(error){
  if(error instanceof PersistenceError)return error;
@@ -50,7 +51,11 @@ export function classifyError(error){
  if(TIMEOUT_CODES.has(code)||/query read timeout/i.test(error?.message||''))return new PersistenceError(PERSISTENCE_CODES.TIMEOUT,`Database statement exceeded its timeout and was cancelled: ${error.message}`,{pgCode:code});
  if(code==='42501'||/wimblo\.tenant_id/.test(error?.message||''))return new PersistenceError(PERSISTENCE_CODES.ISOLATION,`Tenant scope was missing or refused: ${error.message}`,{pgCode:code});
  if(code==='23505')return new PersistenceError(PERSISTENCE_CODES.CONFLICT,error.message,{pgCode:code});
- if(code==='23514'||code==='23503'||code==='22P02'||code==='22007')return new PersistenceError(PERSISTENCE_CODES.INVALID,error.message,{pgCode:code});
+ // 40P01 deadlock_detected and 40001 serialization_failure: PostgreSQL has already rolled the whole
+ // transaction back, so the caller may replay it. This is a conflict, not an outage; the pool itself
+ // never replays a transaction, hence transactionRetryable rather than the connection-level retryable flag.
+ if(SERIALIZATION_CODES.has(code))return new PersistenceError(PERSISTENCE_CODES.CONFLICT,`Transaction conflicted and was rolled back by the database; it may be replayed: ${error.message}`,{pgCode:code,transactionRetryable:true});
+ if(code==='23514'||code==='23503'||code==='23502'||code==='22P02'||code==='22007')return new PersistenceError(PERSISTENCE_CODES.INVALID,error.message,{pgCode:code});
  if(RETRYABLE_CODES.has(code)||RETRYABLE_SYSCALL.has(code)||/timeout exceeded when trying to connect/i.test(error?.message||''))return new PersistenceError(PERSISTENCE_CODES.UNAVAILABLE,`Database is unavailable: ${error.message}`,{pgCode:code,retryable:true});
  // A connection that dropped while a statement was in flight is unavailable and
  // is deliberately NOT marked retryable: the statement may have reached the server.

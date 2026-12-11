@@ -8,7 +8,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:17-alpine
@@ -23,6 +23,22 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      # Endpoint, credentials, and database below are the defaults hard-coded in
+      # scripts/test-postgres.mjs, tests/postgres/harness/preload.mjs, and the
+      # tests/postgres/*.test.js files (tests/ci-workflow.test.js checks they agree).
+      postgres-harness:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: wimblo
+          POSTGRES_PASSWORD: wimblo-dev
+          POSTGRES_DB: wimblo_dev
+        ports:
+          - 127.0.0.1:57900:5432
+        options: >-
+          --health-cmd "pg_isready -U wimblo -d wimblo_dev"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -31,7 +47,33 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high
+      - run: npm run test:discipline
       - run: npm run build
+      # Replaces the in-test `npm run build` that used to live in tests/production-crm-recovery.test.js.
+      - run: npm run check:bundle-provenance
       - run: npm test
       - run: npm run verify:postgres-boundaries
       - run: npm run verify:postgres-foundation
+      # The 60+ tests under tests/postgres/ are outside every tests/*.test.js glob, so this is the only place they run.
+      - run: npm run test:postgres
+      # A service container cannot pass `server /data` to MinIO, so it is started here with the exact
+      # credentials and loopback port scripts/postgres-verify.mjs defaults to.
+      # TODO: pin minio/minio to an image digest like the actions above; `latest` is only the verifier header's value.
+      - name: Start MinIO for the backup/restore verifier
+        run: |
+          docker run -d --name wimblo-verify-minio \
+            -e MINIO_ROOT_USER=wimbloverify \
+            -e MINIO_ROOT_PASSWORD=wimblo-verify-secret \
+            -p 127.0.0.1:57734:9000 \
+            minio/minio:latest server /data
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:57734/minio/health/ready >/dev/null; then exit 0; fi
+            sleep 2
+          done
+          docker logs wimblo-verify-minio
+          echo "MinIO did not become ready" >&2
+          exit 1
+      # Real tenant backup, restore into a second database, and reconciliation. It never skips: absent servers fail the job.
+      - run: npm run verify:postgres
+        env:
+          WIMBLO_VERIFY_PG_URL: postgres://wimblo_admin:wimblo-foundation@127.0.0.1:57733/wimblo_foundation

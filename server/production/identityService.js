@@ -54,14 +54,18 @@ export function createIdentityService({repository,passwordHash,verifyPassword,in
   return authorized;
  }
 
+ // Only an owner may grant the owner role or change an existing owner; otherwise an admin could promote themselves.
+ const requireOwnerFor=(actor,...roles)=>{if(actor.role!=='owner'&&roles.includes('owner'))persistenceFail(PERSISTENCE_CODES.ISOLATION,'Only an owner can grant or change the owner role.');};
+
  const invitationError=error=>{
   if(error?.code===PERSISTENCE_CODES.NOT_FOUND||error?.code===PERSISTENCE_CODES.CONFLICT)return unavailableInvitation();
   throw error;
  };
 
  async function issueInvitation({actorIdentityId,tenantId,email,role,expiresAt}){
-  await authorizedMembership(actorIdentityId,tenantId);
+  const actor=await authorizedMembership(actorIdentityId,tenantId);
   if(!ROLES.has(role))persistenceFail(PERSISTENCE_CODES.INVALID,'Invitation role is invalid.');
+  requireOwnerFor(actor,role);
   const expiry=timestamp(expiresAt,'Invitation expiry'),invitationId=randomUUID();
   const claims={invitationId,tenantId,email:normalizedEmail(email),role,expiresAt:expiry,nonce:randomBytes(32).toString('base64url')};
   const token=issueToken(claims);
@@ -128,7 +132,8 @@ export function createIdentityService({repository,passwordHash,verifyPassword,in
 
  async function changeMembership({actorIdentityId,membershipId,role,status,expectedVersion}){
   const target=await repository.getMembership(membershipId);
-  await authorizedMembership(actorIdentityId,target.tenantId);
+  const actor=await authorizedMembership(actorIdentityId,target.tenantId);
+  requireOwnerFor(actor,role,target.role);
   const removesOwner=target.status==='active'&&target.role==='owner'&&((role!==undefined&&role!=='owner')||(status!==undefined&&status!=='active'));
   if(removesOwner){
    const owners=await repository.listTenantMemberships(target.tenantId,{status:'active',role:'owner'});

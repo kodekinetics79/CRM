@@ -19,7 +19,8 @@ const mapJob=row=>row?{
  priority:Number(row.priority),availableAt:new Date(row.available_at),leaseOwner:row.lease_owner,
  leaseExpiresAt:row.lease_expires_at?new Date(row.lease_expires_at):null,
  attempts:Number(row.attempts),maxAttempts:Number(row.max_attempts),version:Number(row.version),
- createdAt:new Date(row.created_at),updatedAt:new Date(row.updated_at),completedAt:row.completed_at?new Date(row.completed_at):null
+ createdAt:new Date(row.created_at),updatedAt:new Date(row.updated_at),completedAt:row.completed_at?new Date(row.completed_at):null,
+ ...(row.created===undefined?{}:{created:Boolean(row.created)})
 }:null;
 
 export function createJobRepository({tenantPool,clock=()=>new Date(),leaseMs=30_000,retryBaseMs=1_000,retryMaxMs=300_000}={}){
@@ -45,7 +46,7 @@ export function createJobRepository({tenantPool,clock=()=>new Date(),leaseMs=30_
     INSERT INTO wimblo_platform.durable_jobs(tenant_id,job_id,queue,kind,idempotency_key,payload,available_at,priority,max_attempts,created_at,updated_at)
     VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$10)
     ON CONFLICT (tenant_id,idempotency_key) DO UPDATE SET idempotency_key=EXCLUDED.idempotency_key
-    RETURNING *`,[tenant,identity,queueValue,kindValue,key,body,due,priority,maxAttempts,created]);
+    RETURNING *,(xmax = 0) AS created`,[tenant,identity,queueValue,kindValue,key,body,due,priority,maxAttempts,created]);
   return mapJob(rows[0]);
  }
 

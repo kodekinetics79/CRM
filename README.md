@@ -1,30 +1,69 @@
-> Current release verification: **1,474/1,474 tests pass**, the Vite production build passes, and `npm audit` reports zero known vulnerabilities. Commit `cb56128` is live at [wimblo.vercel.app](https://wimblo.vercel.app) as a synthetic, resettable client evaluator. It is not production: use no real data, expect changes to reset when the backend restarts, and do not treat the deployment as buyer acceptance or external-provider evidence. Earlier checkpoints below are historical.
+# Wimblo
 
-> Latest marketing-response pass: **755/755tests pass** (35.60s), build passes (1.25s). TEST_ONLY read-only Mailchimp member identity, sticky marketing-only response suppressions, current statistics snapshots, signed tenant callbacks, private reports and eight-ledger recovery are locally verified. Built synthetic member/unsubscribe/stale-read/statistics and mobile journeys passed. See [MARKETING-RESPONSES-RELEASE.md](MARKETING-RESPONSES-RELEASE.md). A7.8/A7.9 are Partial; actual account/source/volume acceptance and sending remain open. Current inventory:46local basic/33partial/2missing/3external evidence. Earlier checkpoints below are historical.
+Wimblo is built by Kode Kinetics. This repository contains **two separate runtimes**. Pick the one you need.
 
-> Latest hosted-giving pass: **717/717 tests pass** (31.06s), build passes (1.27s). TEST_ONLY checkout/request replay custody, signed tenant callbacks, fresh payment checks, explicit one-gift recording, refund/dispute review, private evidence reports and recovery are verified with mocked provider data. Built synthetic desktop/mobile journeys passed. See [HOSTED-GIVING-RELEASE.md](HOSTED-GIVING-RELEASE.md). A2.8/A3.1/A3.2/A8.9 are Partial; executed provider acceptance and production operations remain open. Current inventory:46 local basic /31 partial /4 missing /3 external evidence. Earlier checkpoints below are historical.
+| | Legacy nonprofit evaluator | Multi-tenant SaaS CRM |
+|---|---|---|
+| What it is | Single-tenant nonprofit CRM (gifts, grants, volunteers, events, messaging, receipts, RFP material). **Kept on purpose: it is the product being pitched to nonprofits.** | Industry-neutral, multi-customer CRM with isolated organizations and capability modules. |
+| Stack | Node 24, Express, SQLite, React/Vite | Node 24, Express 5, PostgreSQL (forced RLS, separate tenant/control roles), React/Vite |
+| Code | `server/*.js`, `src/` | `server/production/`, `src/production/`, `server/persistence/` |
+| State | Synthetic, resettable evaluator. Not production. | Implemented and merged, **not deployed, not customer accepted** (see status below). |
 
-> Latest peer-fundraising pass: **678/678 tests pass** (35.60s), build passes (1.26s). Reviewed ownership/goals, exact existing-gift attribution, reasoned unlink/retirement, private reports, transactional source/merge guards and recovery are verified. The corrected uninterrupted built journey and ranked mobile register passed. See [PEER-FUNDRAISING-RELEASE.md](PEER-FUNDRAISING-RELEASE.md). A2.6 is Partial; public pages, payments, production operations and buyer acceptance remain open. Current inventory: 46 local basic / 27 partial / 8 missing / 3 external evidence. Earlier checkpoints below are historical.
+### How to run each
 
-> Latest communications-workflow pass: **644/644 tests pass** (29.93s), build passes (1.24s). Prospective reviewed audience-entry draft production, full saved-record verification, durable retry/duplicate protection, retained source-aware UI/reporting and restore-boundary suppression are verified. Synthetic activation→new entry→one draft→retirement and mobile journeys passed. See [COMMUNICATION-WORKFLOWS-RELEASE.md](COMMUNICATION-WORKFLOWS-RELEASE.md). A7.3 is Partial; no provider sending or buyer acceptance is claimed. Current inventory:46 local basic /26 partial /9 missing /3 external evidence. Earlier checkpoints below are historical.
+Requires Node.js 24 (`engines`: `>=24.0.0 <25.0.0`) and `npm ci`.
 
-> Latest contract-conversion pass: **612/612 tests pass** (28.30s), build passes (1.26s). Signed exact original revision import/replay, immutable custody/lineage, administrator-only reports and encrypted recovery are verified. Synthetic browser save/replay and mobile journeys passed. See [CONTRACT-REVISION-CONVERSION.md](CONTRACT-REVISION-CONVERSION.md). C2 is Partial; actual exports and buyer acceptance remain open. Current inventory:46 local basic /25 partial /10 missing /3 external evidence. Earlier checkpoints below are historical.
+```sh
+# Legacy nonprofit evaluator (SQLite, synthetic data)
+npm run build        # production frontend into dist/
+npm run evaluate     # local evaluator at http://127.0.0.1:4321
+npm run server       # API only for source development (use `npm run dev` in a second terminal)
 
-> Latest private-reminder pass: **584/584 tests pass** (26.61s), build passes (2.34s). Owned UTC schedules, unique current-source inbox delivery, reasoned retained cancellation, safe suspension/retry ordering and native recovery are verified. Synthetic source completion and mobile journeys passed. See [TASK-REMINDERS-RELEASE.md](TASK-REMINDERS-RELEASE.md). A8.5 remains Partial; no external delivery or buyer acceptance is claimed. Earlier checkpoints below are historical.
+# Multi-tenant SaaS (PostgreSQL; needs the environment described in the runbook, no defaults)
+npm run migrate:saas:production     # explicit migrations
+npm run bootstrap:saas:production   # first organization/administrator
+npm run start:saas:web              # PROCESS_ROLE=web
+npm run start:saas:worker           # PROCESS_ROLE=worker (durable jobs)
 
-> Latest saved-audience pass: **554/554 tests pass** (20.79s), build passes (1.22s). Exact saved segmentation, explicit digest-bound correspondence selection, fresh authority/consent checks and safe role-aware reports are verified. See [SAVED-AUDIENCES-RELEASE.md](SAVED-AUDIENCES-RELEASE.md). Provider synchronization/sending and buyer acceptance remain separate. Earlier checkpoints below are historical.
+# Verification
+npm test                            # full suite; its output is the source of truth for results
+npm run test:production-foundation  # production-* tests, PostgreSQL foundation verifier, discipline gate
+npm run certify:crm:local           # full local certification gate for the SaaS CRM
+```
 
-> Latest restricted helper pass: **531/531 tests pass** (26.62s), build passes (2.07s). Assigned-ticket check-in, default-deny access, reasoned/session-revoking assignments and desktop/mobile synthetic journeys are verified. See [EVENT-HELPER-ACCESS-RELEASE.md](EVENT-HELPER-ACCESS-RELEASE.md). A8.3 remains Partial; no production or buyer acceptance is claimed. Earlier checkpoints below remain historical.
+Do not rely on test counts quoted in documents; run `npm test`.
 
-> Latest persisted-history pass: **508/508 tests pass** (18.81s), build passes (2.67s). Saved fields and resolved links are verified transactionally, including reused dependencies; synthetic follow-on import and fixed-cutoff saved reporting passed. See [PERSISTED-HISTORY-INTEGRITY.md](PERSISTED-HISTORY-INTEGRITY.md). Earlier checkpoints below remain historical.
+### Where things live
 
-> Latest connected-history pass: **504/504 tests pass** (17.91s), build passes (2.13s). Campaign links, explicitly shared dated Logged interactions, strict constituent contacts and current campaign revenue cutoffs are implemented and browser-verified with synthetic commit/replay. See [CONNECTED-HISTORY-CONVERSION.md](CONNECTED-HISTORY-CONVERSION.md). Earlier checkpoints below remain historical.
+| Need | Document |
+|---|---|
+| SaaS design (tenancy, modules, security) | [docs/superpowers/specs/2026-11-11-wimblo-modular-saas-design.md](docs/superpowers/specs/2026-11-11-wimblo-modular-saas-design.md) |
+| Implementation plans | [foundation](docs/superpowers/plans/2026-11-11-wimblo-production-foundation.md), [CRM suite](docs/superpowers/plans/2026-11-11-wimblo-production-crm-suite.md) |
+| Current SaaS handover, delivery state and blockers | [PRODUCTION-FOUNDATION-HANDOVER.md](PRODUCTION-FOUNDATION-HANDOVER.md) |
+| Operator runbook | [docs/operations/WIMBLO-CRM-RUNBOOK.md](docs/operations/WIMBLO-CRM-RUNBOOK.md) |
+| Staged (non-activating) deployment blueprint | [render.yaml](render.yaml), [RENDER-SETUP.md](RENDER-SETUP.md) |
+| Historical 0.5.0 evaluator release evidence | [docs/archive/2026-09-nonprofit-evaluator/](docs/archive/2026-09-nonprofit-evaluator/README.md) |
 
-> Latest conversion reliability pass: **484/484 tests pass** (17.73s), final build passes (1.16s). Unified mapping contract, indexed duplicate previews, preserved opt-out guidance, bounded request checks and mobile saved reconciliation are verified. Browser synthetic commit/replay passed with no duplicate revenue. See [MIGRATION-RELIABILITY-DEPTH.md](MIGRATION-RELIABILITY-DEPTH.md) for scope and remaining conversion/custody work. Earlier checkpoints below remain historical.
+### SaaS status (from PRODUCTION-FOUNDATION-HANDOVER.md; check it for the latest)
 
-> Requirements-depth checkpoint: all 84 scored criteria reviewed; 46 local basic / 24 partial / 11 missing / 3 external evidence. Latest integrated verification: 477/477 tests and build pass. See [REQUIREMENTS-DEPTH-AUDIT.md](REQUIREMENTS-DEPTH-AUDIT.md) for accurate scope, limits and closure order. Local basic coverage is not production or buyer acceptance.
+| State | Status |
+|---|---|
+| Implemented | Complete for the reviewed CRM release scope on `main` |
+| Locally verified | Recorded in the handover for release head `ff29dab` only; re-run `npm run certify:crm:local` for current results. It reports `incomplete` (exit 3) when PostgreSQL or MinIO is unreachable, which is not a pass |
+| Working tree beyond `main` | Uncommitted on `fix/audit-wave-1`: schema 22 (migrations 19 to 22), narrower tenant-role privileges, three-state readiness gate (`Pass`/`Blocked`/`Attested`; five gates stay `Attested` until real probes exist), tenant provisioning command, Fundraising pack v1 (`docs/operations/FUNDRAISING-PACK-V1.md`, never run against a real PostgreSQL). Not verified as a whole, not run in CI |
+| CI / pull request | PR #1 merged; CI runs recorded in the handover |
+| Merged | Yes, `ac2fcb9e0f1919dfb3cea0d734e107827d7f2590` on 2026-11-12 |
+| Deployed | **No** SaaS production deployment; the existing evaluator deployments are unchanged |
+| Production observed | Evaluator liveness only; no SaaS readiness or customer-production evidence |
+| Provider backup/restore observed | Not performed |
+| Browser acceptance | Blocked locally by unavailable browser host |
+| Customer UAT / accepted | Not performed |
 
-# Wimblo 0.5.0 evaluator release
+Open deployment blockers include provider database roles/migration, private object storage and backup scheduling, worker cost approval, and confirming ingress proxy trust on a real Render service (a one-hop Render profile exists in code but has not been observed). See the handover for the full list. Provider state in older documents may conflict with it; confirm before relying on either.
+
+---
+
+## Legacy nonprofit evaluator (0.5.0)
 
 Wimblo is an independently branded nonprofit CRM by Kode Kinetics, available as both a functional local evaluator and a public synthetic client evaluator built using Node.js 24, React, Vite, Express, and SQLite. It demonstrates connected workflows with synthetic records. The local evaluator retains its separate local database; the public evaluator deliberately resets its temporary data when the backend restarts. Wimblo is the product identity throughout the application.
 
@@ -98,7 +137,7 @@ These shared credentials are only for the synthetic local or hosted evaluator. D
 - Record-linked document upload/download/revisions/visibility/archive (PDF/PNG/JPEG/TXT/CSV, at most 1 MiB/file) and normalized constituent/designation/campaign/posted-gift/Logged-interaction migration preview/commit/replay (500 total rows, at most ten files). No complete NonProfitEasy/XLSX/history adapter.
 - Authenticated roles/lifecycle/session revocation, optional own-account workspace TOTP/recovery, stale-write/CSRF protections, audit and manual encrypted full-workspace backup/offline NEW-path restore.
 
-Follow [EVALUATOR-GUIDE.md](./EVALUATOR-GUIDE.md) for practical review steps. See [RFP-COVERAGE.md](./RFP-COVERAGE.md) for demonstrated workflows and remaining procurement/production gaps, and [FUTURE-CAPABILITIES.md](./FUTURE-CAPABILITIES.md) for the remaining roadmap. [API-CONTRACT.md](./API-CONTRACT.md) describes the initial API, while [PHASE-TWO-CONTRACT.md](./PHASE-TWO-CONTRACT.md) and [PHASE-TWO-ACCEPTANCE.md](./PHASE-TWO-ACCEPTANCE.md) cover the pledge, recognition, time-ledger, acknowledgment and saved-view additions.
+Follow [EVALUATOR-GUIDE.md](./EVALUATOR-GUIDE.md) for practical review steps. See [RFP-COVERAGE.md](./RFP-COVERAGE.md) for demonstrated workflows and remaining procurement/production gaps, and [FUTURE-CAPABILITIES.md](./FUTURE-CAPABILITIES.md) for the remaining roadmap. [API-CONTRACT.md](./API-CONTRACT.md) describes the initial API, while [PHASE-TWO-CONTRACT.md](docs/archive/2026-09-nonprofit-evaluator/PHASE-TWO-CONTRACT.md) and [PHASE-TWO-ACCEPTANCE.md](docs/archive/2026-09-nonprofit-evaluator/PHASE-TWO-ACCEPTANCE.md) cover the pledge, recognition, time-ledger, acknowledgment and saved-view additions.
 
 ## Build and verification
 

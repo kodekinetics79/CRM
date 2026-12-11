@@ -8,6 +8,9 @@ import {createControlRepository} from '../server/production/controlRepository.js
 import {createCrmRepository} from '../server/production/crmRepository.js';
 import {createJobRepository} from '../server/production/jobRepository.js';
 import {createProductionJobHandlers,runWorker} from '../server/production/worker.js';
+import {createModuleService} from '../server/production/moduleService.js';
+import {createFundraisingRepository} from '../server/production/fundraisingRepository.js';
+import {createFundraisingReceiptService} from '../server/production/fundraisingReceipts.js';
 import {createCrmImportService} from '../server/production/crmImportService.js';
 import {runRepresentativeCrmCapacity} from '../server/production/capacityCertification.js';
 import {redactCertificationDiagnostic} from './certification-redaction.mjs';
@@ -25,7 +28,8 @@ import {
   assertSecurityDefinerOwnersBypassRls,
   TENANT_TABLES,
   TENANT_FOUNDATION_TABLES,
-  PERSISTENCE_CODES
+  PERSISTENCE_CODES,
+  sha256
 } from '../server/persistence/index.js';
 
 const BASE_URL=process.env.WIMBLO_FOUNDATION_VERIFY_PG_URL||'postgres://wimblo_admin:wimblo-foundation@127.0.0.1:57733/wimblo_foundation';
@@ -101,9 +105,9 @@ async function main(){
   const controlPool=createPostgresPool({connectionString:databaseUrl(database,controlRole,controlPassword),max:2,applicationName:'wimblo-foundation-control'});
   pools.push(owner,tenantPool,controlPool);
 
-  await runStep('explicit migrations apply versions 1 through 18 with a non-superuser BYPASSRLS owner',async()=>{
+  await runStep('explicit migrations apply versions 1 through 22 with a non-superuser BYPASSRLS owner',async()=>{
     const result=await owner.withAdminSession(session=>applyMigrations(session));
-    assert(result.currentVersion===18&&SCHEMA_VERSION===18,'schema did not reach version 18');
+    assert(result.currentVersion===22&&SCHEMA_VERSION===22,'schema did not reach version 22');
     assert(result.applied.map(entry=>entry.version).join(',')===MIGRATIONS.map(entry=>entry.version).join(','),'migration order differs');
     for(const sql of applicationRoleGrants(tenantRole))await owner.withAdminSession(session=>session.query(sql));
     for(const sql of controlPlaneRoleGrants(controlRole))await owner.withAdminSession(session=>session.query(sql));
@@ -287,6 +291,11 @@ async function main(){
     return 'subject-identity=immutable, timeline-asof=stable, append-only=refused, completion=consistent, attachment=active-revision, cross-tenant=0, reminder-rollback=clean';
   });
 
+  // The worker authorizes every job against the tenant's own module rows, so the core capability must be
+  // enabled (by the owner-controlled lifecycle path in production; directly here) before any job can run.
+  await tenantPool.withTransaction(tenantA,session=>session.query("INSERT INTO wimblo_platform.tenant_modules(tenant_id,module_key,state) VALUES($1,'core','enabled')",[tenantA]));
+  await tenantPool.withTransaction(tenantB,session=>session.query("INSERT INTO wimblo_platform.tenant_modules(tenant_id,module_key,state) VALUES($1,'core','enabled')",[tenantB]));
+
   await runStep('due CRM reminders complete through the worker exactly once while stale work is suppressed',async()=>{
     const subjectId=randomUUID(),dueTaskId=randomUUID(),staleTaskId=randomUUID(),at='2099-02-01T02:00:00.000Z',reminderAt='2099-02-01T01:59:00.000Z';
     await tenantPool.withTransaction(tenantA,async session=>{
@@ -298,7 +307,7 @@ async function main(){
     await crm.createTask({tenantId:tenantA,taskId:dueTaskId,subjectId,title:'Due reminder',ownerIdentityId:identityId,actorIdentityId:identityId,reminderAt});
     await crm.createTask({tenantId:tenantA,taskId:staleTaskId,subjectId,title:'Completed before reminder',ownerIdentityId:identityId,actorIdentityId:identityId,reminderAt});
     await crm.updateTask({tenantId:tenantA,taskId:staleTaskId,expectedVersion:1,status:'completed',actorIdentityId:identityId});
-    const baseHandlers=createProductionJobHandlers({crmRepository:crm}),controller=new AbortController();let handled=0;
+    const moduleService=createModuleService({tenantPool}),baseHandlers=createProductionJobHandlers({crmRepository:crm,moduleService}),controller=new AbortController();let handled=0;
     const handlers={...baseHandlers,'crm.task_reminder':async job=>{await baseHandlers['crm.task_reminder'](job);if(++handled===2)controller.abort();}};
     await runBoundedWorkerVerification({controller,deadlineMs:15_000,expectedHandled:2,handled:()=>handled,run:signal=>runWorker({repository:jobs,handlers,signal,concurrency:1,tenantIds:[tenantA],pollIntervalMs:1,heartbeatIntervalMs:1_000,workerId:'foundation-reminder-worker'})});
     const jobRows=await tenantPool.withTenantSession(tenantA,session=>session.query("SELECT job_id::text,payload,state FROM wimblo_platform.durable_jobs WHERE kind='crm.task_reminder' AND payload->>'taskId'=ANY($1::text[]) ORDER BY payload->>'taskId'",[[dueTaskId,staleTaskId]]));
@@ -359,11 +368,8 @@ async function main(){
     const own=await tenantPool.withTenantSession(tenantA,session=>session.query('SELECT batch_id FROM crm_import_batches WHERE idempotency_key=$1',[key]));
     assert(own.rowCount===1&&own.rows[0].batch_id===batchA,'tenant-scoped import idempotency returned another tenant batch');
     await expectFailure(()=>controlPool.withAdminSession(session=>session.query('SELECT COUNT(*) FROM crm_saved_reports')),PERSISTENCE_CODES.ISOLATION,'control-role saved report read');
-    return 'schema=18, tenant-idempotency=isolated, stale-preview=refused, committed=immutable, person-mapping=enforced, delete=refused, control=refused';
+    return `schema=${SCHEMA_VERSION}, tenant-idempotency=isolated, stale-preview=refused, committed=immutable, person-mapping=enforced, delete=refused, control=refused`;
   });
-
-  await tenantPool.withTransaction(tenantA,session=>session.query("INSERT INTO wimblo_platform.tenant_modules(tenant_id,module_key,state) VALUES($1,'core','enabled')",[tenantA]));
-  await tenantPool.withTransaction(tenantB,session=>session.query("INSERT INTO wimblo_platform.tenant_modules(tenant_id,module_key,state) VALUES($1,'core','enabled')",[tenantB]));
 
   await runStep('representative CRM capacity stays inside measured query and pool bounds',async()=>{
     const evidence=await runRepresentativeCrmCapacity({tenantPool,tenantId:tenantA,operations:40,concurrency:4,poolMax:2});
@@ -407,6 +413,156 @@ async function main(){
       return result;
     }),PERSISTENCE_CODES.ISOLATION,'cross-tenant write');
     return 'cross-read=0, cross-write=refused';
+  });
+
+  await runStep('module authorization is decided by the requesting tenant rows only',async()=>{
+    const bareTenant=randomUUID(),moduleService=createModuleService({tenantPool});
+    await owner.withAdminSession(session=>session.query("INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'Module-less tenant','north-america','us-east-1','us-east-1')",[bareTenant]));
+    const bare=await moduleService.list(bareTenant);
+    assert(bare.every(item=>item.state==='disabled'&&item.version===0),'a tenant without module rows inherited another tenant capability state');
+    const own=(await moduleService.list(tenantA)).find(item=>item.code==='core');
+    assert(own.state==='enabled'&&own.tenantId===tenantA,'tenant A lost its own enabled core module');
+    assert((await moduleService.authorize({tenantId:bareTenant,code:'core',action:'job'})).allowed===false,'module-less tenant was authorized');
+    assert((await moduleService.authorize({tenantId:tenantA,code:'core',action:'job'})).allowed===true,'tenant A core module was not authorized');
+    return 'bare-tenant=disabled, own-tenant=enabled';
+  });
+
+  await runStep('tenant role cannot rewrite its lifecycle row, legal hold, retention date or object state',async()=>{
+    const objectId=`protected-${randomUUID()}`,insertObject="INSERT INTO object_metadata(tenant_id,object_id,revision,object_key,provider,bucket,namespace,region,residency_profile,custody,content_type,size_bytes,sha256,ciphertext_sha256,encryption_algorithm,encryption_key_id,state,legal_hold,retain_until) VALUES($1,$2,1,$3,'memory','private','crm','us-east-1','north-america','provider-managed-key','application/pdf',10,$4,$4,'AES-256-GCM','verify','active',true,'2099-01-01')";
+    await tenantPool.withTransaction(tenantA,session=>session.query(insertObject,[tenantA,objectId,`tenants/${tenantA}/protected/${objectId}`,'b'.repeat(64)]));
+    const attempts=[
+      ['tenant status update',"UPDATE tenants SET status='suspended' WHERE tenant_id=$1",[tenantA]],
+      ['tenant retention update',"UPDATE tenants SET retention_until=now() WHERE tenant_id=$1",[tenantA]],
+      ['tenant insert',"INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'Self-created','north-america','us-east-1','us-east-1')",[randomUUID()]],
+      ['tenant removal',"DELETE FROM tenants WHERE tenant_id=$1",[tenantA]],
+      ['legal hold release',"UPDATE object_metadata SET legal_hold=false WHERE tenant_id=$1 AND object_id=$2",[tenantA,objectId]],
+      ['retention shortening',"UPDATE object_metadata SET retain_until='2000-01-01' WHERE tenant_id=$1 AND object_id=$2",[tenantA,objectId]],
+      ['object state change',"UPDATE object_metadata SET state='deleted',deleted_at=now() WHERE tenant_id=$1 AND object_id=$2",[tenantA,objectId]],
+      ['held row removal',"DELETE FROM object_metadata WHERE tenant_id=$1 AND object_id=$2",[tenantA,objectId]]
+    ];
+    for(const [label,sql,values] of attempts)await expectFailure(()=>tenantPool.withTransaction(tenantA,session=>session.query(sql,values)),PERSISTENCE_CODES.ISOLATION,label);
+    await tenantPool.withTransaction(tenantA,session=>session.query("UPDATE object_metadata SET provider_version='v1' WHERE tenant_id=$1 AND object_id=$2",[tenantA,objectId]));
+    const after=await owner.withAdminSession(session=>session.query('SELECT legal_hold,retain_until::text AS retain_until,state,provider_version FROM object_metadata WHERE tenant_id=$1 AND object_id=$2',[tenantA,objectId]));
+    assert(after.rowCount===1&&after.rows[0].legal_hold===true&&after.rows[0].retain_until==='2099-01-01'&&after.rows[0].state==='active'&&after.rows[0].provider_version==='v1','protected object columns changed or the allowed column update was lost');
+    const status=await owner.withAdminSession(session=>session.query('SELECT status FROM tenants WHERE tenant_id=$1',[tenantA]));
+    assert(status.rows[0].status==='active','tenant lifecycle status changed');
+    return 'tenants=read-only, legal-hold/retention/state=refused, delete=refused, provider-bookkeeping=allowed';
+  });
+
+  await runStep('object lifecycle runs only through the owner-controlled function, which enforces hold, retention and transitions in SQL',async()=>{
+    const insert=(id,state,hold,retain)=>tenantPool.withTransaction(tenantA,session=>session.query("INSERT INTO object_metadata(tenant_id,object_id,revision,object_key,provider,bucket,namespace,region,residency_profile,custody,content_type,size_bytes,sha256,ciphertext_sha256,encryption_algorithm,encryption_key_id,state,legal_hold,retain_until) VALUES($1,$2,1,$3,'memory','private','crm','us-east-1','north-america','provider-managed-key','application/pdf',10,$4,$4,'AES-256-GCM','verify',$5,$6,$7::date)",[tenantA,id,`tenants/${tenantA}/life/${id}`,'c'.repeat(64),state,hold,retain]));
+    const call=(tenant,id,{state=null,hold=null,retain=null,deletedAt=null}={})=>tenantPool.withTransaction(tenantA,session=>session.query('SELECT state,legal_hold,retain_until::text AS retain_until,deleted_at FROM wimblo_platform.object_lifecycle_update($1,$2,1,$3,NULL,$4,$5::date,$6::timestamptz)',[tenant,id,state,hold,retain,deletedAt]));
+    const held=`held-${randomUUID()}`,plain=`plain-${randomUUID()}`;
+    await insert(held,'active',true,'2099-01-01');await insert(plain,'staged',false,null);
+    await expectFailure(()=>call(randomUUID(),plain,{state:'active'}),PERSISTENCE_CODES.ISOLATION,'lifecycle call for a different tenant');
+    await expectFailure(()=>call(tenantA,held,{retain:'2000-01-01'}),PERSISTENCE_CODES.INVALID,'retention shortening through the function');
+    await expectFailure(()=>call(tenantA,held,{state:'deletion_requested'}),PERSISTENCE_CODES.INVALID,'deletion of a held, retained revision');
+    await expectFailure(()=>call(tenantA,plain,{state:'deleted',deletedAt:new Date().toISOString()}),PERSISTENCE_CODES.INVALID,'skipping straight from staged to deleted');
+    assert((await call(tenantA,plain,{state:'active'})).rows[0].state==='active','staged to active');
+    assert((await call(tenantA,held,{hold:false})).rows[0].legal_hold===false,'releasing the hold through the function');
+    await expectFailure(()=>call(tenantA,held,{state:'deletion_requested'}),PERSISTENCE_CODES.INVALID,'deletion inside the retention window after the hold is released');
+    assert((await call(tenantA,held,{retain:'2100-01-01'})).rows[0].retain_until==='2100-01-01','retention extends');
+    assert((await call(tenantA,plain,{state:'deletion_requested'})).rows[0].state==='deletion_requested','active to deletion_requested');
+    const done=await call(tenantA,plain,{state:'deleted',deletedAt:new Date().toISOString()});assert(done.rows[0].state==='deleted'&&done.rows[0].deleted_at,'deletion_requested to deleted');
+    await expectFailure(()=>call(tenantA,plain,{hold:true}),PERSISTENCE_CODES.INVALID,'any change after deletion');
+    assert((await call(tenantA,`missing-${randomUUID()}`,{hold:true})).rowCount===0,'unknown revision returns no row');
+    return 'tenant-scope=enforced, shorten/held-delete/illegal-transition/post-delete=refused, legal transitions=allowed';
+  });
+
+  await runStep('boot refuses a tenant role whose platform-table isolation or protected privileges were weakened',async()=>{
+    const boot=()=>tenantPool.withAdminSession(session=>assertRowLevelSecurityEffective(session));
+    const restore=[];
+    try{
+      await boot();
+      await owner.withAdminSession(session=>session.query('ALTER TABLE wimblo_platform.tenant_modules NO FORCE ROW LEVEL SECURITY'));
+      restore.push(()=>owner.withAdminSession(session=>session.query('ALTER TABLE wimblo_platform.tenant_modules FORCE ROW LEVEL SECURITY')));
+      assert(/wimblo_platform\.tenant_modules \(row-level security not forced/.test((await expectFailure(boot,PERSISTENCE_CODES.ISOLATION,'unforced platform table')).message),'unforced platform table was not named');
+      await restore.pop()();
+      await owner.withAdminSession(session=>session.query('ALTER POLICY durable_jobs_tenant_isolation ON wimblo_platform.durable_jobs USING (true)'));
+      restore.push(()=>owner.withAdminSession(session=>session.query('ALTER POLICY durable_jobs_tenant_isolation ON wimblo_platform.durable_jobs USING (tenant_id = wimblo_current_tenant())')));
+      assert(/wimblo_platform\.durable_jobs \(no tenant-isolating policy\)/.test((await expectFailure(boot,PERSISTENCE_CODES.ISOLATION,'permissive platform policy')).message),'permissive platform policy was not named');
+      await restore.pop()();
+      await owner.withAdminSession(session=>session.query(`GRANT UPDATE ON object_metadata TO ${identifier(tenantRole)}`));
+      restore.push(async()=>{for(const sql of applicationRoleGrants(tenantRole))await owner.withAdminSession(session=>session.query(sql));});
+      assert(/object_metadata\.legal_hold UPDATE/.test((await expectFailure(boot,PERSISTENCE_CODES.ISOLATION,'table-level UPDATE on object_metadata')).message),'protected column grant was not named');
+      await restore.pop()();
+      await owner.withAdminSession(session=>session.query(`GRANT UPDATE ON tenants TO ${identifier(tenantRole)}`));
+      restore.push(async()=>{for(const sql of applicationRoleGrants(tenantRole))await owner.withAdminSession(session=>session.query(sql));});
+      assert(/tenants UPDATE/.test((await expectFailure(boot,PERSISTENCE_CODES.ISOLATION,'UPDATE on tenants')).message),'tenants write grant was not named');
+      await restore.pop()();
+      await boot();
+    }finally{for(const undo of restore.reverse())await undo().catch(()=>{});}
+    return 'unforced=refused, permissive-policy=refused, protected-column-grant=refused, tenants-write=refused, restored=accepted';
+  });
+
+  await runStep('migration 19 guards: actor membership, gift currency, duplicate primaries and active relationships',async()=>{
+    const personA=randomUUID(),personB=randomUUID(),stranger=randomUUID(),giftId=`currency-${randomUUID()}`;
+    await tenantPool.withTransaction(tenantA,async session=>{
+      await session.query("INSERT INTO parties(tenant_id,party_id,party_type,display_name) VALUES($1,$2,'person','Guard verifier one'),($1,$3,'person','Guard verifier two')",[tenantA,personA,personB]);
+      await session.query("INSERT INTO people(tenant_id,party_id,first_name,last_name) VALUES($1,$2,'Guard','One'),($1,$3,'Guard','Two')",[tenantA,personA,personB]);
+      await session.query("INSERT INTO contact_points(tenant_id,contact_id,party_id,type,normalized_value,display_value,is_primary) VALUES($1,$2,$3,'email','guard-one@example.invalid','guard-one@example.invalid',true)",[tenantA,randomUUID(),personA]);
+    });
+    const actorEvent=actor=>tenantPool.withTransaction(tenantA,session=>session.query("INSERT INTO party_events(tenant_id,event_id,target_type,target_id,action,actor_identity_id) VALUES($1,$2,'party',$3,'party.verified',$4)",[tenantA,randomUUID(),personA,actor]));
+    await actorEvent(identityId);
+    await actorEvent(null);
+    await expectFailure(()=>actorEvent(stranger),PERSISTENCE_CODES.INVALID,'party event from a non-member actor');
+    const fk=await owner.withAdminSession(session=>session.query("SELECT convalidated FROM pg_constraint WHERE conname='party_events_actor_membership_fk'"));
+    assert(fk.rowCount===1&&fk.rows[0].convalidated===false,'actor FK must exist and stay NOT VALID so legacy append-only rows are untouched');
+
+    await tenantPool.withTransaction(tenantA,async session=>{
+      await session.query("INSERT INTO records(tenant_id,collection,record_id,data,search_text,checksum) VALUES($1,'gifts',$2,'{}','currency',$3)",[tenantA,giftId,'c'.repeat(64)]);
+      await session.query("INSERT INTO gift_ledger(tenant_id,gift_id,gift_date,amount_cents,status,currency) VALUES($1,$2,'2026-01-01',1000,'Posted','USD')",[tenantA,giftId]);
+      await session.query("INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents,currency) VALUES($1,$2,'general',1000,'USD')",[tenantA,giftId]);
+    });
+    await expectFailure(()=>tenantPool.withTransaction(tenantA,async session=>{
+      await session.query("INSERT INTO records(tenant_id,collection,record_id,data,search_text,checksum) VALUES($1,'gifts',$2,'{}','nocurrency',$3)",[tenantA,`${giftId}-nocurrency`,'d'.repeat(64)]);
+      await session.query("INSERT INTO gift_ledger(tenant_id,gift_id,gift_date,amount_cents,status) VALUES($1,$2,'2026-01-01',1000,'Posted')",[tenantA,`${giftId}-nocurrency`]);
+    }),PERSISTENCE_CODES.INVALID,'a gift written without a currency must be refused, not recorded as USD');
+    const money=await tenantPool.withTenantSession(tenantA,session=>session.query('SELECT l.currency AS ledger_currency,a.currency AS allocation_currency FROM gift_ledger l JOIN gift_allocations a ON a.tenant_id=l.tenant_id AND a.gift_id=l.gift_id WHERE l.tenant_id=$1 AND l.gift_id=$2',[tenantA,giftId]));
+    assert(money.rows[0]?.ledger_currency==='USD'&&money.rows[0]?.allocation_currency==='USD','explicit USD gift writes did not round-trip');
+    await expectFailure(()=>tenantPool.withTransaction(tenantA,session=>session.query("UPDATE gift_ledger SET currency='usd' WHERE tenant_id=$1 AND gift_id=$2",[tenantA,giftId])),PERSISTENCE_CODES.INVALID,'lower-case ledger currency');
+    await expectFailure(()=>tenantPool.withTransaction(tenantA,session=>session.query("UPDATE gift_allocations SET currency='US' WHERE tenant_id=$1 AND gift_id=$2",[tenantA,giftId])),PERSISTENCE_CODES.INVALID,'short allocation currency');
+    const validated=await owner.withAdminSession(session=>session.query("SELECT conname,convalidated FROM pg_constraint WHERE conname IN ('gift_ledger_currency_check','gift_allocations_currency_check') ORDER BY conname"));
+    assert(validated.rowCount===2&&validated.rows.every(row=>row.convalidated===true),'currency checks must be validated');
+
+    await expectFailure(()=>tenantPool.withTransaction(tenantA,session=>session.query("INSERT INTO contact_points(tenant_id,contact_id,party_id,type,normalized_value,display_value,is_primary) VALUES($1,$2,$3,'email','guard-two@example.invalid','guard-two@example.invalid',true)",[tenantA,randomUUID(),personA])),PERSISTENCE_CODES.CONFLICT,'second active primary email for one party');
+    await tenantPool.withTransaction(tenantA,async session=>{
+      await session.query("INSERT INTO contact_points(tenant_id,contact_id,party_id,type,normalized_value,display_value,is_primary) VALUES($1,$2,$3,'phone','+15550100','+15550100',true)",[tenantA,randomUUID(),personA]);
+      await session.query("INSERT INTO contact_points(tenant_id,contact_id,party_id,type,normalized_value,display_value,is_primary) VALUES($1,$2,$3,'email','guard-three@example.invalid','guard-three@example.invalid',false)",[tenantA,randomUUID(),personA]);
+      await session.query("INSERT INTO contact_points(tenant_id,contact_id,party_id,type,normalized_value,display_value,is_primary,status) VALUES($1,$2,$3,'email','guard-retired@example.invalid','guard-retired@example.invalid',true,'retired')",[tenantA,randomUUID(),personA]);
+    });
+
+    const relationship=(status='active')=>tenantPool.withTransaction(tenantA,session=>session.query("INSERT INTO relationships(tenant_id,relationship_id,from_party_id,to_party_id,type,status,effective_from,effective_to) VALUES($1,$2,$3,$4,'partner',$5,'2026-01-01',CASE WHEN $5='ended' THEN '2026-02-01'::date END)",[tenantA,randomUUID(),personA,personB,status]));
+    await relationship('active');
+    await expectFailure(()=>relationship('active'),PERSISTENCE_CODES.CONFLICT,'second active relationship of one type between the same ordered pair');
+    await relationship('ended');
+    await tenantPool.withTransaction(tenantA,session=>session.query("INSERT INTO relationships(tenant_id,relationship_id,from_party_id,to_party_id,type,effective_from) VALUES($1,$2,$3,$4,'partner','2026-01-01')",[tenantA,randomUUID(),personB,personA]));
+
+    const dropped=await owner.withAdminSession(session=>session.query("SELECT indexname FROM pg_indexes WHERE schemaname='public' AND indexname IN ('contact_points_tenant_normalized','pipeline_stages_view')"));
+    assert(dropped.rowCount===0,'duplicate indexes were not dropped');
+    const kept=await owner.withAdminSession(session=>session.query("SELECT conname FROM pg_constraint WHERE conrelid='pipeline_stages'::regclass AND contype='u' AND pg_get_constraintdef(oid)='UNIQUE (tenant_id, pipeline_id, stage_id)'"));
+    assert(kept.rowCount===1,'the three-column pipeline stage key targeted by foreign keys must remain');
+    return 'actor-fk=not-valid+enforced, null-actor=allowed, currency=USD-default+checked, duplicate-primary=refused, duplicate-active-relationship=refused, duplicate-indexes=dropped';
+  });
+
+  await runStep('a migration queued behind a held table lock fails fast and records nothing',async()=>{
+    const probe={version:SCHEMA_VERSION+1,name:'verify-lock-timeout-probe',statements:['ALTER TABLE party_events ADD COLUMN verify_lock_probe integer'],checksum:sha256('verify-lock-timeout-probe')};
+    let elapsed=0;
+    await owner.withAdminSession(async holder=>{
+      await holder.query('BEGIN');
+      try{
+        await holder.query('LOCK TABLE party_events IN ACCESS EXCLUSIVE MODE');
+        const started=Date.now();
+        const failure=await expectFailure(()=>owner.withAdminSession(session=>applyMigrations(session,{list:[...MIGRATIONS,probe]})),PERSISTENCE_CODES.MIGRATION,'migration behind a held lock');
+        elapsed=Date.now()-started;
+        assert(/lock timeout/i.test(failure.message),`migration failed for a reason other than lock_timeout: ${failure.message}`);
+      }finally{await holder.query('ROLLBACK').catch(()=>{});}
+    });
+    assert(elapsed<8_000,`lock wait was not bounded: ${elapsed}ms`);
+    const ledger=await owner.withAdminSession(session=>session.query('SELECT max(version)::int AS version FROM wimblo_schema_migrations'));
+    const column=await owner.withAdminSession(session=>session.query("SELECT 1 FROM information_schema.columns WHERE table_name='party_events' AND column_name='verify_lock_probe'"));
+    assert(ledger.rows[0].version===SCHEMA_VERSION&&column.rowCount===0,'a lock-timed-out migration left schema or ledger changes behind');
+    return `lock_timeout=3s, failed-after=${elapsed}ms, ledger=unchanged`;
   });
 
   await runStep('missing tenant scope fails closed',async()=>{
@@ -483,6 +639,118 @@ async function main(){
     const rolledBack=await owner.withAdminSession(db=>db.query('SELECT membership_id FROM wimblo_platform.memberships WHERE membership_id=$1',[rolledBackMembership]));
     assert(rolledBack.rowCount===0,'membership survived a failed same-transaction audit');
     return 'identities=1, memberships=2, token-hashes=2, stale-write=refused, rollback=clean';
+  });
+
+  // ---- fundraising pack (migration 22) -----------------------------------------------------------------------------
+  // This group is the first time the fundraising pack meets a real PostgreSQL in this script. It runs last so that the
+  // module-row assertions of earlier steps (exactly one tenant_modules row for tenant A) are not disturbed. Tenant A is the
+  // fundraising tenant; the owner membership of identityId (created above) is the acting identity. State is shared only
+  // between the steps of this group, through `fundraising`.
+  const fundraising={};
+
+  await runStep('fundraising pack: settings, modules, campaign, designations and a two-allocation gift are saved through the repository',async()=>{
+    const jobs=createJobRepository({tenantPool,leaseMs:60_000}),crm=createCrmRepository({tenantPool,jobRepository:jobs}),moduleService=createModuleService({tenantPool});
+    const fundraisingRepository=createFundraisingRepository({tenantPool,jobRepository:jobs}),donorId=randomUUID();
+    await tenantPool.withTransaction(tenantA,async session=>{
+      await session.query("INSERT INTO parties(tenant_id,party_id,party_type,display_name) VALUES($1,$2,'person','Fundraising donor')",[tenantA,donorId]);
+      await session.query("INSERT INTO people(tenant_id,party_id,first_name,last_name) VALUES($1,$2,'Fundraising','Donor')",[tenantA,donorId]);
+      await session.query("INSERT INTO crm_subjects(tenant_id,subject_id,subject_type,party_id,owner_identity_id) VALUES($1,$2,'party',$2,$3)",[tenantA,donorId,identityId]);
+      // Same mechanism as the core module row inserted earlier: the owner-controlled lifecycle path in production, a direct row here.
+      await session.query("INSERT INTO wimblo_platform.tenant_modules(tenant_id,module_key,state) VALUES($1,'fundraising','enabled')",[tenantA]);
+    });
+    for(const code of ['core','fundraising'])assert((await moduleService.authorize({tenantId:tenantA,code,action:'write'})).allowed===true,`${code} module is not enabled for the fundraising tenant`);
+    const settings=await fundraisingRepository.updateSettings({tenantId:tenantA,actorIdentityId:identityId,baseCurrency:'USD',fiscalYearStartMonth:7,acknowledgementTaskEnabled:true,expectedVersion:0});
+    assert(settings.configured===true&&settings.baseCurrency==='USD'&&settings.version===1,'fundraising settings were not saved at version 1');
+    const campaign=await fundraisingRepository.createCampaign({tenantId:tenantA,actorIdentityId:identityId,name:'Foundation verifier appeal',campaignType:'annual',goalCents:500000,startDate:'2026-01-01',endDate:'2026-12-31',status:'active'});
+    const general=await fundraisingRepository.createDesignation({tenantId:tenantA,actorIdentityId:identityId,name:'General fund',accountCode:'4000'});
+    const scholarships=await fundraisingRepository.createDesignation({tenantId:tenantA,actorIdentityId:identityId,name:'Scholarships',accountCode:'4100'});
+    const request={tenantId:tenantA,actorIdentityId:identityId,idempotencyKey:'foundation-fundraising-gift-1',partyId:donorId,giftDate:'2026-01-15',amountCents:10000,currency:'USD',giftType:'cash',paymentMethod:'check',campaignId:campaign.campaignId,
+      allocations:[{designationId:general.designationId,amountCents:6000},{designationId:scholarships.designationId,amountCents:4000}]};
+    const created=await fundraisingRepository.createGift(request);
+    assert(created.created===true&&created.gift.status==='posted'&&created.gift.amountCents===10000,'the gift was not recorded as a posted 10000-cent gift');
+    assert(created.gift.allocations.length===2&&created.gift.allocations.reduce((sum,item)=>sum+item.amountCents,0)===10000,'the gift did not keep both allocations summing to its amount');
+    const replay=await fundraisingRepository.createGift(request);
+    assert(replay.created===false&&replay.gift.giftId===created.gift.giftId,'replaying the same idempotency key did not return the original gift');
+    const stored=await tenantPool.withTenantSession(tenantA,session=>session.query('SELECT (SELECT count(*) FROM fundraising_gifts)::int AS gifts,(SELECT count(*) FROM fundraising_gift_allocations)::int AS allocations'));
+    assert(stored.rows[0].gifts===1&&stored.rows[0].allocations===2,'the replayed gift request wrote extra rows');
+    Object.assign(fundraising,{jobs,crm,moduleService,fundraisingRepository,donorId,campaign,general,scholarships,gift:created.gift});
+    return 'settings=v1, modules=core+fundraising, campaign=1, designations=2, gift=posted with 2 allocations, replay=same gift';
+  });
+
+  await runStep('fundraising pack: an unbalanced allocation set is refused as INVALID inside the transaction and the pool connection survives',async()=>{
+    const {fundraisingRepository,donorId,general}=fundraising,earlyGiftId=randomUUID();
+    // Through the repository the rule is refused before any row is written.
+    const viaRepository=await expectFailure(()=>fundraisingRepository.createGift({tenantId:tenantA,actorIdentityId:identityId,idempotencyKey:'foundation-fundraising-unbalanced',partyId:donorId,giftDate:'2026-01-15',amountCents:10000,currency:'USD',giftType:'cash',paymentMethod:'check',
+      allocations:[{designationId:general.designationId,amountCents:9999}]}),PERSISTENCE_CODES.INVALID,'unbalanced allocations through the repository');
+    assert(/add up to the gift amount/.test(viaRepository.message),'repository refusal did not name the allocation sum rule');
+    // The database rule behind it: the deferred sum trigger, forced early by SET CONSTRAINTS ALL IMMEDIATE as the repository does, must surface as INVALID rather than as an ambiguous commit.
+    const viaDatabase=await expectFailure(()=>tenantPool.withTransaction(tenantA,async session=>{
+      await session.query("INSERT INTO fundraising_gifts(tenant_id,gift_id,party_id,gift_date,amount_cents,currency,gift_type,payment_method,recorded_by_identity_id,idempotency_key,request_sha256) VALUES($1,$2,$3,'2026-01-15',10000,'USD','cash','check',$4,$5,$6)",[tenantA,earlyGiftId,donorId,identityId,`foundation-unbalanced-${earlyGiftId}`,'0'.repeat(64)]);
+      await session.query("INSERT INTO fundraising_gift_allocations(tenant_id,gift_id,designation_id,amount_cents,currency) VALUES($1,$2,$3,9999,'USD')",[tenantA,earlyGiftId,general.designationId]);
+      await session.query('SET CONSTRAINTS ALL IMMEDIATE');
+    }),PERSISTENCE_CODES.INVALID,'unbalanced allocation set inside the transaction');
+    assert(viaDatabase.code!==PERSISTENCE_CODES.AMBIGUOUS&&/add up to the gift amount/.test(viaDatabase.message),'unbalanced allocations were not reported as an in-transaction sum violation');
+    // The same connection pool still serves reads and writes, and nothing of the failed transaction persisted.
+    const survivors=await tenantPool.withTenantSession(tenantA,session=>session.query('SELECT 1 AS ok,(SELECT count(*) FROM fundraising_gifts WHERE gift_id=$1)::int AS early,(SELECT count(*) FROM fundraising_gifts)::int AS gifts',[earlyGiftId]));
+    assert(survivors.rows[0].ok===1&&survivors.rows[0].early===0&&survivors.rows[0].gifts===1,'the pool did not recover cleanly after the refused unbalanced gift');
+    const next=await fundraisingRepository.listGifts(tenantA,{limit:10});
+    assert(next.gifts.length===1,'the repository could not read after the refused unbalanced gift');
+    return 'repository=INVALID, in-transaction trigger=INVALID (not ambiguous-commit), rollback=clean, pool=usable';
+  });
+
+  await runStep("fundraising pack: a second tenant cannot read the first tenant's gift",async()=>{
+    const {fundraisingRepository,gift}=fundraising;
+    await expectFailure(()=>fundraisingRepository.getGift(tenantB,gift.giftId),PERSISTENCE_CODES.NOT_FOUND,'tenant B read of tenant A gift');
+    const raw=await tenantPool.withTenantSession(tenantB,session=>session.query('SELECT (SELECT count(*) FROM fundraising_gifts WHERE gift_id=$1)::int AS gifts,(SELECT count(*) FROM fundraising_gift_allocations WHERE gift_id=$1)::int AS allocations,(SELECT count(*) FROM fundraising_settings)::int AS settings',[gift.giftId]));
+    assert(raw.rows[0].gifts===0&&raw.rows[0].allocations===0&&raw.rows[0].settings===0,'tenant B could see tenant A fundraising rows');
+    assert((await fundraisingRepository.getSettings(tenantB)).configured===false,'tenant B inherited tenant A fundraising settings');
+    assert((await fundraisingRepository.listGifts(tenantB,{limit:10})).gifts.length===0,'tenant B listed tenant A gifts');
+    const own=await fundraisingRepository.getGift(tenantA,gift.giftId);
+    assert(own.gift.giftId===gift.giftId,'tenant A lost its own gift');
+    return 'cross-tenant get=not-found, raw reads=0, settings=unconfigured, list=0';
+  });
+
+  await runStep('fundraising pack: receipts are numbered R-00000001 then R-00000002',async()=>{
+    const {fundraisingRepository,moduleService,gift,donorId,general}=fundraising,receipts=createFundraisingReceiptService({tenantPool,moduleService});
+    const profile=await receipts.approveReceiptProfile({tenantId:tenantA,actorRole:'owner',actorIdentityId:identityId,organizationName:'Foundation Verifier',address:'1 Main Street',taxIdentifier:'12-3456789',signatureLabel:'Treasurer',customFooter:'',approved:true,expectedProfileVersion:0});
+    assert(profile.profileVersion===1,'the receipt profile was not approved as version 1');
+    const second=await fundraisingRepository.createGift({tenantId:tenantA,actorIdentityId:identityId,idempotencyKey:'foundation-fundraising-gift-2',partyId:donorId,giftDate:'2026-01-16',amountCents:2500,currency:'USD',giftType:'cash',paymentMethod:'check',
+      allocations:[{designationId:general.designationId,amountCents:2500}]});
+    assert(second.created===true,'the second gift was not recorded');
+    const issue=async giftId=>{
+      const prepared=await receipts.prepareReceipt({tenantId:tenantA,actorRole:'staff',actorIdentityId:identityId,giftId,profileVersion:1,benefitsAssessment:'None provided',revenueClassification:'Contribution'});
+      assert(prepared.status==='prepared'&&prepared.receiptNumber===null,'a prepared receipt must not carry a number');
+      return receipts.issueReceipt({tenantId:tenantA,actorRole:'staff',actorIdentityId:identityId,receiptId:prepared.receiptId,expectedVersion:prepared.version,snapshotSha256:prepared.snapshotSha256,issueDate:'2026-01-20',channel:'print',printed:true,handSigned:true});
+    };
+    const first=await issue(gift.giftId),next=await issue(second.gift.giftId);
+    assert(first.receiptNumber==='R-00000001','the first issued receipt was not R-00000001');
+    assert(next.receiptNumber==='R-00000002','the second issued receipt was not R-00000002');
+    const view=await fundraisingRepository.getGift(tenantA,gift.giftId);
+    assert(view.gift.activeReceipt?.receiptNumber==='R-00000001','the gift does not report its issued receipt');
+    fundraising.secondGift=second.gift;
+    return 'profile=v1, numbers=R-00000001,R-00000002';
+  });
+
+  await runStep('fundraising pack: the acknowledgement job creates one task and reports replayed on the second run',async()=>{
+    const {jobs,crm,moduleService,fundraisingRepository,gift,secondGift}=fundraising,workerId='foundation-fundraising-worker',kind='fundraising.acknowledgement_task';
+    const handlers=createProductionJobHandlers({crmRepository:crm,moduleService,fundraisingRepository});
+    assert(typeof handlers[kind]==='function','the production job handlers did not register the acknowledgement handler');
+    const claimed=await jobs.claim({tenantId:tenantA,workerId,limit:10,kinds:[kind]});
+    assert(claimed.length===2,`expected one acknowledgement job per gift, claimed ${claimed.length}`);
+    const job=claimed.find(item=>item.payload.giftId===gift.giftId),other=claimed.find(item=>item.payload.giftId===secondGift.giftId);
+    assert(job&&other,'the claimed jobs do not match the two gifts');
+    const first=await handlers[kind](job);
+    assert(first.outcome==='delivered'&&first.replayed===false&&first.taskId===job.jobId,'the first run did not deliver a new task whose id is the job id');
+    const again=await handlers[kind](job);
+    assert(again.outcome==='delivered'&&again.replayed===true&&again.taskId===job.jobId,'the second run did not report the existing task as replayed');
+    const task=await crm.getTask(tenantA,job.jobId);
+    assert(task.subjectId===fundraising.donorId&&task.ownerIdentityId===identityId&&task.title.startsWith('Acknowledge gift of USD 100.00'),'the acknowledgement task has the wrong subject, owner or title');
+    const count=await tenantPool.withTenantSession(tenantA,session=>session.query('SELECT count(*)::int AS tasks FROM crm_tasks WHERE task_id=$1',[job.jobId]));
+    assert(count.rows[0].tasks===1,'the acknowledgement job created more than one task');
+    assert((await handlers[kind](other)).replayed===false,'the second gift job did not deliver its own task');
+    // Complete both claimed jobs so nothing is left leased in the queue when the script ends.
+    for(const item of claimed)assert((await jobs.complete({...item,workerId})).state==='completed','an acknowledgement job did not complete');
+    return 'jobs=2, tasks=1 for the first gift, second run=replayed, queue=clean';
   });
 
   line('FOUNDATION VERIFICATION PASSED');

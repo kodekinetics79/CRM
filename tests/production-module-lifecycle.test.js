@@ -23,6 +23,8 @@ test('the neutral catalog has immutable codes, explicit dependencies and version
  assert.deepEqual(CAPABILITY_CATALOG.map(item=>item.code),['core','sales','marketing','service','events','membership','fundraising','grants','volunteer','payments','intelligence']);
  for(const item of CAPABILITY_CATALOG){assert.ok(Object.isFrozen(item));assert.ok(Object.isFrozen(item.dependencies));assert.ok(Number.isInteger(item.version)&&item.version>=1);}
  assert.deepEqual(CAPABILITY_CATALOG.find(item=>item.code==='sales').dependencies,['core']);
+ // Migration 22 makes fundraising depend on core only: no membership pack exists, so the old ['core','membership'] could never be enabled.
+ assert.deepEqual(CAPABILITY_CATALOG.find(item=>item.code==='fundraising').dependencies,['core']);
  assert.throws(()=>createModuleService({tenantPool:poolFixture().pool,catalog:[...CAPABILITY_CATALOG,{code:'sales',version:2,dependencies:[]}]}),/duplicate/i);
 });
 

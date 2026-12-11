@@ -142,15 +142,9 @@ export function createPostgresObjectCatalog({pool,tenantId}){
   },
   async update(ref,patch){
    return pool.withTransaction(tenant,async session=>{
-    const sets=[],values=[tenant,ref.objectId,ref.revision];
-    const push=(column,value,cast='')=>{values.push(value);sets.push(`${column}=$${values.length}${cast}`);};
-    if('state' in patch){push('state',patch.state);sets.push('state_changed_at=now()');}
-    if('providerVersion' in patch)push('provider_version',patch.providerVersion);
-    if('legalHold' in patch)push('legal_hold',patch.legalHold);
-    if('retainUntil' in patch)push('retain_until',patch.retainUntil,'::date');
-    if('deletedAt' in patch)push('deleted_at',patch.deletedAt,'::timestamptz');
-    if(!sets.length)persistenceFail(PERSISTENCE_CODES.INVALID,'An object metadata update requires at least one field.');
-    const {rows}=await session.query(`UPDATE object_metadata SET ${sets.join(',')} WHERE tenant_id=$1 AND object_id=$2 AND revision=$3 RETURNING ${COLUMNS}`,values);
+    // state, legal hold and retention can only change through the owner-controlled function, which enforces the lifecycle rules in SQL.
+    if(!['state','providerVersion','legalHold','retainUntil','deletedAt'].some(key=>patch[key]!==undefined))persistenceFail(PERSISTENCE_CODES.INVALID,'An object metadata update requires at least one field.');
+    const {rows}=await session.query(`/*object:lifecycle*/ SELECT ${COLUMNS} FROM wimblo_platform.object_lifecycle_update($1,$2,$3,$4,$5,$6,$7::date,$8::timestamptz)`,[tenant,ref.objectId,ref.revision,patch.state??null,patch.providerVersion??null,patch.legalHold??null,patch.retainUntil??null,patch.deletedAt??null]);
     if(!rows.length)persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'Object metadata was not found.');
     return rowOf(rows[0]);
    });

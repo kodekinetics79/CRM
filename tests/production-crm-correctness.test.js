@@ -128,7 +128,7 @@ test('timestamp lte report filters include the entire requested end day',async()
  const tenantId=randomUUID();let captured;
  const service=createCrmReportingService({tenantPool:{withTenantSession:async(tenant,fn)=>fn({query:async(sql,values)=>{captured={sql,values};return {rows:[]};}})},moduleService:{authorize:async()=>({allowed:true})}});
  await service.executeReport({tenantId,actorRole:'viewer',definition:{dataset:'activities',columns:['summary'],filters:[{field:'occurredAt',operator:'lte',value:'2026-11-11'}]}});
- assert.match(captured.sql,/occurred_at<\(\$2::date \+ INTERVAL '1 day'\)/);assert.equal(captured.values[1],'2026-11-11');
+ assert.match(captured.sql,/occurred_at<\(\(\(\$2::date\)\+1\)::timestamp AT TIME ZONE 'UTC'\)/);assert.equal(captured.values[1],'2026-11-11');
 });
 
 test('relationship conflict reload refreshes selected task and note versions without replacing the note draft',async()=>{

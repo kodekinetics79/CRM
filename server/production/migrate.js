@@ -54,7 +54,7 @@ export async function assertRuntimeRoleHardening(session,{tenant,control}){
    CROSS JOIN pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
    WHERE n.nspname=ANY($2) AND c.relkind='S' AND has_sequence_privilege(role_name,c.oid,'UPDATE')`,[roles,RUNTIME_SCHEMAS]);
  const allowedFunctions={
-  [roles[0]]:['public.wimblo_current_tenant()','wimblo_platform.active_membership(uuid,uuid)'],
+  [roles[0]]:['public.wimblo_current_tenant()','wimblo_platform.active_membership(uuid,uuid)','wimblo_platform.object_lifecycle_update(uuid,text,integer,text,text,boolean,date,timestamptz)'],
   [roles[1]]:['wimblo_platform.tenant_state(uuid)','wimblo_platform.runnable_tenant_ids()','wimblo_platform.dead_letter_count()']
  };
  const {rows:functions}=await session.query(`SELECT requested.role_name,n.nspname||'.'||p.proname||'('||replace(oidvectortypes(p.proargtypes),', ', ',')||')' AS signature

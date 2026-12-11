@@ -5,30 +5,65 @@ import {resolveSaasRuntimeConfig} from './runtimeConfig.js';
 import {poolFromEnv,controlPoolFromEnv} from '../persistence/index.js';
 import {createJobRepository} from './jobRepository.js';
 import {createCrmRepository} from './crmRepository.js';
+import {createModuleService} from './moduleService.js';
 import {certifyProductionPools} from './startupChecks.js';
+import {createFundraisingJobHandlers} from './fundraisingJobs.js';
 
 const sleep=(ms,signal)=>signal?.aborted?Promise.resolve():new Promise(resolveSleep=>{const timer=setTimeout(done,ms);signal?.addEventListener('abort',done,{once:true});function done(){clearTimeout(timer);signal?.removeEventListener('abort',done);resolveSleep();}});
 const tenants=async source=>{const value=typeof source==='function'?await source():source;if(!value||typeof value[Symbol.iterator]!=='function')throw new TypeError('Worker tenantIds must be an iterable or a function returning one.');return [...new Set(value)];};
+const DEFAULT_IDLE_POLL_MS=1_000,DEFAULT_BUSY_POLL_MS=50,DEFAULT_TENANT_CACHE_TTL_MS=5_000,TENANT_BACKOFF_MS=30_000;
+const stderrLog=entry=>process.stderr.write(`${JSON.stringify(entry)}\n`);
+export function createTenantIdCache(source,{ttlMs=DEFAULT_TENANT_CACHE_TTL_MS,now=()=>Date.now(),log=stderrLog}={}){
+ let cached=null,expiresAt=0,loading=null;
+ return async()=>{
+  if(cached&&ttlMs>0&&now()<expiresAt)return cached;
+  // A failed refresh serves the last good list: one control-plane blip must not stop every tenant's jobs.
+  if(!loading)loading=tenants(source).then(list=>{cached=list;expiresAt=now()+ttlMs;return list;},error=>{if(!cached)throw error;log({level:'error',event:'worker_tenant_list_stale',message:String(error?.message).slice(0,500)});expiresAt=now()+ttlMs;return cached;}).finally(()=>{loading=null;});
+  return loading;
+ };
+}
 const handlerFor=(handlers,kind)=>handlers instanceof Map?handlers.get(kind):handlers?.[kind];
 const failure=error=>({errorCode:String(error?.code||'HANDLER_FAILED').slice(0,120),errorDetail:String(error?.message||'Job handler failed.').slice(0,2_000)});
 
-export function createProductionJobHandlers({crmRepository}={}){
+export function createProductionJobHandlers({crmRepository,moduleService,fundraisingRepository}={}){
  if(!crmRepository||typeof crmRepository.processTaskReminder!=='function')throw new TypeError('CRM reminder processing repository is required.');
+ if(!moduleService||typeof moduleService.authorize!=='function')throw new TypeError('A module service is required so suspended modules can deny background jobs.');
+ // Fundraising handlers are registered only when a fundraising repository exists, so a worker never claims a kind it cannot run.
+ const fundraising=fundraisingRepository?createFundraisingJobHandlers({fundraisingRepository,crmRepository,moduleService}):{};
  return Object.freeze({
   'platform.noop':async()=>{},
-  'crm.task_reminder':async job=>crmRepository.processTaskReminder({tenantId:job.tenantId,taskId:job.payload?.taskId,expectedTaskVersion:job.payload?.expectedTaskVersion,jobId:job.jobId})
+  'crm.task_reminder':async job=>{
+   const access=await moduleService.authorize({tenantId:job.tenantId,code:'core',action:'job'});
+   if(!access.allowed)return {outcome:'suppressed',reason:'module_suspended',taskId:job.payload?.taskId};
+   return crmRepository.processTaskReminder({tenantId:job.tenantId,taskId:job.payload?.taskId,expectedTaskVersion:job.payload?.expectedTaskVersion,jobId:job.jobId});
+  },
+  ...fundraising
  });
 }
 
-export async function runWorker({repository,handlers,signal,concurrency=4,tenantIds,pollIntervalMs=50,heartbeatIntervalMs=10_000,workerId=`worker-${randomUUID()}`}={}){
+// The fundraising repository module is loaded on demand. Only its own absence is tolerated (logged, handler not registered);
+// a syntax error, a missing dependency inside it, or a missing export must stop worker startup.
+export async function loadFundraisingRepository({tenantPool,jobRepository,importModule=()=>import('./fundraisingRepository.js'),log=stderrLog}={}){
+ let loaded;
+ try{loaded=await importModule();}
+ catch(error){
+  if(error?.code==='ERR_MODULE_NOT_FOUND'&&/Cannot find module '[^']*fundraisingRepository\.js'/.test(String(error.message))){log({level:'error',event:'worker_fundraising_unavailable',message:'fundraisingRepository.js is not present; fundraising jobs are not registered.'});return null;}
+  throw error;
+ }
+ if(typeof loaded?.createFundraisingRepository!=='function')throw new TypeError('fundraisingRepository.js must export createFundraisingRepository.');
+ return loaded.createFundraisingRepository({tenantPool,jobRepository});
+}
+
+export async function runWorker({repository,handlers,signal,concurrency=4,tenantIds,pollIntervalMs=DEFAULT_IDLE_POLL_MS,busyPollIntervalMs=DEFAULT_BUSY_POLL_MS,tenantCacheTtlMs=DEFAULT_TENANT_CACHE_TTL_MS,heartbeatIntervalMs=10_000,workerId=`worker-${randomUUID()}`,sleepFn=sleep,now=()=>Date.now(),log=stderrLog,tenantBackoffMs=TENANT_BACKOFF_MS}={}){
  if(!repository||typeof repository.claim!=='function'||typeof repository.complete!=='function'||typeof repository.retry!=='function')throw new TypeError('A durable job repository is required.');
  if(!signal||typeof signal.addEventListener!=='function')throw new TypeError('An AbortSignal is required.');
  if(!Number.isSafeInteger(concurrency)||concurrency<1||concurrency>100)throw new TypeError('Worker concurrency must be between 1 and 100.');
  if(!Number.isSafeInteger(pollIntervalMs)||pollIntervalMs<1||pollIntervalMs>60_000)throw new TypeError('Worker poll interval must be between 1 and 60000 milliseconds.');
+ if(!Number.isSafeInteger(busyPollIntervalMs)||busyPollIntervalMs<1||busyPollIntervalMs>60_000)throw new TypeError('Worker poll interval must be between 1 and 60000 milliseconds.');
  if(!Number.isSafeInteger(heartbeatIntervalMs)||heartbeatIntervalMs<1||heartbeatIntervalMs>60_000)throw new TypeError('Worker heartbeat interval must be between 1 and 60000 milliseconds.');
  const registeredKinds=(handlers instanceof Map?[...handlers.entries()]:Object.entries(handlers||{})).filter(([,handler])=>typeof handler==='function').map(([kind])=>kind).sort();
  if(!registeredKinds.length)throw new TypeError('At least one registered job handler is required before worker startup.');
- const active=new Set(),activeTenants=new Set();let tenantCursor=0;
+ const active=new Set(),activeTenants=new Set(),listTenants=createTenantIdCache(tenantIds,{ttlMs:tenantCacheTtlMs,now,log}),backoffUntil=new Map();let tenantCursor=0,claimedLastPass=false;
 
  const processJob=async job=>{
   let owned=job,stopped=false,leaseLost=false,heartbeatChain=Promise.resolve();const leaseSignal=new AbortController();
@@ -37,7 +72,9 @@ export async function runWorker({repository,handlers,signal,concurrency=4,tenant
   const stopHeartbeat=async()=>{if(stopped)return;stopped=true;if(timer)clearInterval(timer);await heartbeatChain;};
   try{
    const handler=handlerFor(handlers,job.kind);if(typeof handler!=='function'){const error=new Error(`No handler is registered for job kind ${job.kind}.`);error.code='HANDLER_NOT_REGISTERED';throw error;}
-   await handler({...job,signal:leaseSignal.signal});
+   const result=await handler({...job,signal:leaseSignal.signal});
+   // A suspended module means the work was NOT done. Completing the job would lose it for good; failing it keeps the attempt, error code and (after the last attempt) a dead-letter row.
+   if(result?.outcome==='suppressed'&&result.reason==='module_suspended'){const error=new Error('Capability is suspended; the job was not performed.');error.code='MODULE_SUSPENDED';throw error;}
    await stopHeartbeat();if(leaseLost)return;
    await repository.complete({...owned,workerId:owned.leaseOwner||workerId});
   }catch(error){
@@ -47,7 +84,7 @@ export async function runWorker({repository,handlers,signal,concurrency=4,tenant
  };
  const launch=job=>{
   activeTenants.add(job.tenantId);
-  const work=processJob(job).catch(()=>{}).finally(()=>{active.delete(work);activeTenants.delete(job.tenantId);});
+  const work=processJob(job).catch(error=>log({level:'error',event:'worker_job_settle_failed',tenantId:job.tenantId,jobId:job.jobId,code:String(error?.code||'').slice(0,64),message:String(error?.message).slice(0,500)})).finally(()=>{active.delete(work);activeTenants.delete(job.tenantId);});
   active.add(work);
  };
 
@@ -55,12 +92,14 @@ export async function runWorker({repository,handlers,signal,concurrency=4,tenant
  try{
   while(!signal.aborted){
    let claimed=false;
-   const availableTenants=await tenants(tenantIds);let visited=0;
+   const availableTenants=await listTenants();let visited=0;
    while(visited<availableTenants.length){
     if(signal.aborted||active.size>=concurrency)break;
     const tenantId=availableTenants[(tenantCursor+visited)%availableTenants.length];visited++;
-    if(activeTenants.has(tenantId))continue;
-    const [job]=await repository.claim({tenantId,workerId,limit:1,kinds:registeredKinds});
+    if(activeTenants.has(tenantId)||(backoffUntil.get(tenantId)??0)>now())continue;
+    let job;
+    try{[job]=await repository.claim({tenantId,workerId,limit:1,kinds:registeredKinds});}
+    catch(error){log({level:'error',event:'worker_claim_failed',tenantId,code:String(error?.code||'').slice(0,64),message:String(error?.message).slice(0,500)});backoffUntil.set(tenantId,now()+tenantBackoffMs);continue;}
     if(job){
      claimed=true;
      if(signal.aborted){
@@ -72,7 +111,8 @@ export async function runWorker({repository,handlers,signal,concurrency=4,tenant
    }
    if(availableTenants.length&&visited)tenantCursor=(tenantCursor+visited)%availableTenants.length;
    if(signal.aborted)break;
-   if(!claimed||active.size>=concurrency)await (active.size?Promise.race([...active,sleep(pollIntervalMs,signal)]):sleep(pollIntervalMs,signal));
+   const pause=claimedLastPass?Math.min(busyPollIntervalMs,pollIntervalMs):pollIntervalMs;claimedLastPass=claimed;
+   if(!claimed||active.size>=concurrency)await (active.size?Promise.race([...active,sleepFn(pause,signal)]):sleepFn(pause,signal));
   }
  }catch(error){loopFailure=error;}
  await Promise.allSettled([...active]);
@@ -88,7 +128,7 @@ export async function startWorkerRuntime({config,repository,handlers={},tenantId
  let poolClose;const closePools=()=>poolClose??=Promise.allSettled(pools.map(pool=>pool.end()));
  try{await verify();}catch(error){await closePools();throw error;}
  const controller=new AbortController(),abort=()=>controller.abort();if(signal?.aborted)abort();else signal?.addEventListener?.('abort',abort,{once:true});
- const execution=Promise.resolve().then(()=>run({repository,handlers,tenantIds,signal:controller.signal,concurrency:config.limits?.jobConcurrency??1,heartbeatIntervalMs}));
+ const execution=Promise.resolve().then(()=>run({repository,handlers,tenantIds,signal:controller.signal,concurrency:config.limits?.jobConcurrency??1,heartbeatIntervalMs,pollIntervalMs:config.limits?.jobIdlePollMs}));
  const running=execution.catch(async error=>{controller.abort();signal?.removeEventListener?.('abort',abort);await closePools();throw error;});let closed=false;
  return {running,async close(){if(closed)return;closed=true;controller.abort();await running.catch(()=>{});signal?.removeEventListener?.('abort',abort);await closePools();}};
 }
@@ -97,7 +137,8 @@ export async function main(env=process.env){
  const config=resolveSaasRuntimeConfig(env,process.cwd()),overrides={max:config.limits.dbPoolMax};
  const tenantPool=poolFromEnv(env,overrides),controlPool=controlPoolFromEnv(env,overrides),repository=createJobRepository({tenantPool,leaseMs:config.limits.jobLeaseMs}),crmRepository=createCrmRepository({tenantPool,jobRepository:repository});
  const tenantIds=async()=>controlPool.withAdminSession(async session=>(await session.query('SELECT tenant_id::text AS tenant_id FROM wimblo_platform.runnable_tenant_ids() ORDER BY tenant_id')).rows.map(row=>row.tenant_id));
- const runtime=await startWorkerRuntime({config,repository,handlers:createProductionJobHandlers({crmRepository}),tenantIds,pools:[controlPool,tenantPool],verify:()=>certifyProductionPools({tenantPool,controlPool})});
+ const fundraisingRepository=await loadFundraisingRepository({tenantPool,jobRepository:repository});
+ const runtime=await startWorkerRuntime({config,repository,handlers:createProductionJobHandlers({crmRepository,fundraisingRepository,moduleService:createModuleService({tenantPool})}),tenantIds,pools:[controlPool,tenantPool],verify:()=>certifyProductionPools({tenantPool,controlPool})});
  const shutdown=()=>runtime.close().catch(error=>{process.stderr.write(`Wimblo worker shutdown failed: ${error.message}\n`);process.exitCode=1;});process.once('SIGTERM',shutdown);process.once('SIGINT',shutdown);
  return runtime;
 }

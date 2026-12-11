@@ -1,17 +1,14 @@
-import {randomBytes,randomUUID,scrypt} from 'node:crypto';
-import {promisify} from 'node:util';
+import {randomUUID} from 'node:crypto';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {parsePostgresConnectionUrl} from '../persistence/databaseUrl.js';
 import {createPostgresPool} from '../persistence/index.js';
+import {hashPassword as defaultHashPassword} from './passwordHash.js';
 
-const derive=promisify(scrypt);
 const text=(value,label,max)=>{const out=typeof value==='string'?value.trim():'';if(!out||out.length>max)throw new Error(`Production bootstrap requires ${label}.`);return out;};
 const secret=(value,label,max)=>{if(typeof value!=='string'||!value||value.length>max)throw new Error(`Production bootstrap requires ${label}.`);return value;};
 const email=value=>{const out=text(value,'BOOTSTRAP_OWNER_EMAIL',320).toLowerCase();if(!/^[^\s@]+@[^\s@]+$/.test(out))throw new Error('Production bootstrap requires a valid BOOTSTRAP_OWNER_EMAIL.');return out;};
 const region=value=>{const out=text(value,'an approved region',32);if(!['us-east-1','us-east-2','us-west-1','us-west-2','ca-central-1','ca-west-1'].includes(out))throw new Error('Production bootstrap region is not approved.');return out;};
-
-async function defaultHashPassword(password){const salt=randomBytes(16).toString('hex'),digest=await derive(password,salt,64);return `scrypt-v1:${salt}:${digest.toString('hex')}`;}
 
 function bootstrapConfig(env){
  if(env.NODE_ENV!=='production'||env.BOOTSTRAP_CONFIRM!=='CREATE_INITIAL_TENANT')throw new Error('Production bootstrap requires NODE_ENV=production and the exact one-time confirmation.');

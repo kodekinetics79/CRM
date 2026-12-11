@@ -12,7 +12,17 @@ Run from a clean reviewed commit:
 npm run certify:crm:local
 ```
 
-The command runs focused CRM security/capacity/recovery tests, the disposable two-tenant PostgreSQL foundation verifier, the existing encrypted backup/readback/fresh-target restore verifier, the full regression suite, production and synthetic builds, the high-severity dependency audit, and the focused/skipped-test discipline gate. It stops at the first failure and never converts local evidence into provider claims.
+The command runs focused CRM security/capacity/recovery tests, the disposable two-tenant PostgreSQL foundation verifier, the existing encrypted backup/readback/fresh-target restore verifier, the full regression suite, production and synthetic builds, the high-severity dependency audit, and the focused/skipped-test discipline gate. It stops at the first failed step and never converts local evidence into provider claims.
+
+The command prints one JSON summary with an overall `status` and exits accordingly (`scripts/crm-production-certify.mjs`):
+
+| Overall status | Exit code | Meaning |
+|---|---|---|
+| `locally-certified` | 0 | Every step ran and passed. Still local evidence only; the summary reports `externalEvidence: "not-observed"`. |
+| `failed` | 1 | A step failed; later steps were not run. |
+| `incomplete` | 3 | No step failed, but at least one step was skipped. `npm run verify:postgres-foundation` and `npm run verify:postgres` are skipped (`skipped-requires-postgres`, or `skipped-requires-object-storage` for the backup/restore verifier) when their TCP endpoint does not answer. An `incomplete` result is not a pass: treat it as certification not done. |
+
+The reachability probe reads the same endpoint variables the verifiers read (`WIMBLO_FOUNDATION_VERIFY_PG_URL`, `WIMBLO_VERIFY_PG_URL`, `WIMBLO_VERIFY_S3_ENDPOINT`) and falls back to the loopback ports below. It checks that a port accepts a connection, not that the server is the disposable verification database.
 
 Local infrastructure is an explicit prerequisite: use a dedicated disposable loopback PostgreSQL 17 database on `127.0.0.1:57733` and a dedicated S3-compatible MinIO container on `127.0.0.1:57734`. Never point these destructive verifiers at a shared, remote, staging, or production database. Start the containers with the documented local-only credentials in the verifier headers, confirm their loopback port bindings, and stop and remove each verification container after evidence is captured. This local setup never proves provider readiness or provider recovery.
 
@@ -24,6 +34,7 @@ Web and worker startup also fail before listening or polling unless both databas
 
 - current checksum-protected schema version;
 - a non-superuser, non-`BYPASSRLS` tenant role with forced RLS on every tenant table;
+- a tenant role that can only read `tenants`, has no DELETE or table-clearing privilege on `object_metadata`, and cannot UPDATE its `legal_hold`, `retain_until` or `state` columns (`assertRowLevelSecurityEffective` in `server/persistence/roles.js`; these change only through the owner-controlled `wimblo_platform.object_lifecycle_update` function from migration 20, which rejects shortening retention, deleting a held or retained revision, illegal state transitions and any change after deletion);
 - a distinct least-privilege control-plane role with no tenant-business-table privileges;
 - control-role access to the audit sequence and `tenant_state`, `runnable_tenant_ids`, and `dead_letter_count` functions required at runtime.
 - every required `SECURITY DEFINER` function is owned by a superuser or `BYPASSRLS` migration owner, so forced-RLS global lifecycle and readiness reads cannot silently disappear.
@@ -42,7 +53,7 @@ Operate three logical components:
 2. SaaS web/API process using `npm run start:saas:web`.
 3. SaaS worker process using `npm run start:saas:worker`.
 
-The SaaS web composition serves the built `dist` bundle and API from one exact origin. The checked-in `render.yaml` stages the existing paid `Wimblo_CRM` web service plus a separate worker, keeps service auto-deploy disabled, and validates through the Render CLI. The synthetic evaluator is isolated on the free `Wimblo_CRM_Evaluator` service; `vercel.json` routes only evaluator API traffic to that service. Keep Blueprint Auto Sync disabled in Render as well as service auto-deploy.
+The SaaS web composition serves the built `dist` bundle and API from one exact origin. The checked-in `render.yaml` stages the existing paid `Wimblo_CRM` web service plus a separate worker, keeps service auto-deploy disabled, and validates through the Render CLI. As of the 2026-12-11 working tree, `render.yaml` defines only the web service and the worker, and `vercel.json` builds the synthetic evaluation (`npm run build:synthetic-evaluation`, output `dist-evaluation`) with no `/api` rewrite. Whether a `Wimblo_CRM_Evaluator` service still exists at Render, and whether the Vercel evaluator works without a backend, is UNVERIFIED; nothing was deployed or observed. Keep Blueprint Auto Sync disabled in Render as well as service auto-deploy.
 
 ## Provider and cost checkpoint
 
@@ -52,11 +63,25 @@ Inspection and controlled provisioning on 2026-11-12 established these boundarie
 - the synthetic evaluator clone `Wimblo_CRM_Evaluator` uses Render's free web plan. It is intentionally ephemeral and may cold-start; its exact evaluator commit and direct login must pass before changing the Vercel rewrite;
 - Render does not offer a free background-worker plan; the staged `0.5c-512mb` worker adds the provider's current $7/month compute charge;
 - Free Render Postgres expires after 30 days and has no backups, so it is not a production option; paid Render Postgres currently starts at $6/month;
-- the existing Neon Launch project `wimblo` is in `aws-us-east-1`; main is migrated through schema version 18 and has separate migration, tenant-runtime, and control-runtime roles;
-- Neon main has private `wimblo-production-documents` and `wimblo-production-backups` buckets. Live synthetic write/read/delete plus anonymous-read denial must pass before each promotion;
+> **UNVERIFIED — conflicts with PRODUCTION-FOUNDATION-HANDOVER.md; confirm provider state before relying on this.**
+>
+> `PRODUCTION-FOUNDATION-HANDOVER.md` (Deployment blockers 3 and 4) states that the Neon `wimblo` project has no Wimblo production schema or distinct migration/tenant/control roles, and that no private document/backup bucket has been provider-verified. The two statements below say the opposite. Provider state has not been re-observed; do not treat either document as authoritative until it is.
+>
+> Original text, retained verbatim:
+>
+> - the existing Neon Launch project `wimblo` is in `aws-us-east-1`; main is migrated through schema version 18 and has separate migration, tenant-runtime, and control-runtime roles;
+> - Neon main has private `wimblo-production-documents` and `wimblo-production-backups` buckets. Live synthetic write/read/delete plus anonymous-read denial must pass before each promotion;
 - Render terminates TLS, redirects HTTP, keeps the application port off the public internet, and documents the first forwarded address as the real client. `TRUSTED_PROXY_PROVIDER=render` is accepted only when Render's injected hostname exactly matches `APP_ORIGIN`; do not generalize this profile or add wildcard CIDRs.
 
-The owner approved the described production completion plan, including the `0.5c-512mb` worker charge. Do not add another paid service, enable autoscaling, or accept an unreviewed provider upgrade.
+> **UNVERIFIED — conflicts with PRODUCTION-FOUNDATION-HANDOVER.md; confirm provider state before relying on this.**
+>
+> `PRODUCTION-FOUNDATION-HANDOVER.md` (Deployment blocker 2) records the `0.5c-512mb` worker charge as awaiting explicit cost approval. Owner approval has not been verified. Do not create or promote the paid worker on the strength of the sentence below.
+>
+> Original text, retained verbatim: "The owner approved the described production completion plan, including the `0.5c-512mb` worker charge."
+
+Do not add another paid service, enable autoscaling, or accept an unreviewed provider upgrade.
+
+Schema version note (2026-12-11): the code in the repository working tree defines schema version 22 (`SCHEMA_VERSION` in `server/persistence/migrations.js`). Migrations 19 to 22 are uncommitted: 19 `production-db-integrity-guards`, 20 `object-lifecycle-owner-path` (uncommitted work from another session), 21 `production-hot-path-indexes`, 22 `fundraising-pack-v1` (ten `fundraising_*` tables). The "schema version 18" statement in the unverified block above is therefore at best a historical provider observation. Nothing in this repository shows that any provider database has been migrated to 22; web and worker startup refuse a database whose recorded schema version is not the code's current one (`startupChecks.js`), so deploying this code before the migration has run makes startup fail rather than run on a stale schema.
 
 ## Required private configuration
 
@@ -64,14 +89,66 @@ Follow `server/production/runtimeConfig.js` as the authoritative validator. Keep
 
 On Render, set `TRUSTED_PROXY_PROVIDER=render`; Render supplies `RENDER=true` and `RENDER_EXTERNAL_HOSTNAME`. Startup rejects the profile unless the injected hostname exactly matches the hostname in `APP_ORIGIN`. The profile uses Render's documented first-address forwarding contract so appended client spoof entries cannot rotate authentication rate limits. Never set wildcard CIDRs or reuse this provider profile elsewhere. The non-HTTP worker does not use ingress trust.
 
-Provision a third, non-runtime migration owner. It may be `NOSUPERUSER`, but it must hold `BYPASSRLS`; `applyMigrations` refuses before forced-RLS DDL, global backfills, or definer-function creation when the effective migration owner has neither `SUPERUSER` nor `BYPASSRLS`. This credential owns the schema and reviewed definer functions, runs only the explicit migration job, and must never be supplied to the web or worker process. Tenant and control runtime roles remain `NOSUPERUSER NOBYPASSRLS`. After every migration, rerun the tenant/control grants because new runtime functions are not granted through `PUBLIC`.
+Provision a third, non-runtime migration owner. It may be `NOSUPERUSER`, but it must hold `BYPASSRLS`; `applyMigrations` refuses before forced-RLS DDL, global backfills, or definer-function creation when the effective migration owner has neither `SUPERUSER` nor `BYPASSRLS`. This credential owns the schema and reviewed definer functions and runs only the explicit migration job and the operator commands below (`bootstrap:saas:production`, `provision:tenant`). The worker must never receive it, and the web runtime code never reads it. Tenant and control runtime roles remain `NOSUPERUSER NOBYPASSRLS`. After every migration, rerun the tenant/control grants because new runtime functions are not granted through `PUBLIC`; `npm run migrate:saas:production` (`server/production/migrate.js`) applies both grant sets itself in the same session and then re-verifies role hardening, so a separate rerun is only needed on a manual migration path.
+
+Migrations are run by the operator, not on deploy: `render.yaml` has no `preDeployCommand` and does not declare `MIGRATION_DATABASE_URL`, so no Render environment holds the schema-owner (`BYPASSRLS`) credential. Before promoting a release, run `npm run migrate:saas:production` from an operator environment with `MIGRATION_DATABASE_URL`, `DATABASE_URL` and `CONTROL_DATABASE_URL` set, confirm it reports the expected schema version, then deploy. Deploying code that needs a newer schema than the database has will fail readiness, so migrate first. `tests/ci-render-blueprint.test.js` pins this arrangement. With the blueprint non-activating (`autoDeploy: false`), nothing has run on Render.
 
 ## Health and readiness
 
-- `/health` is process liveness and deliberately works on Render's internal HTTP health probe without forwarded TLS headers.
-- `/ready` remains behind HTTPS/origin enforcement and proves pool connectivity only after startup certification has proved schema, role controls, private document storage, and private backup storage. The web does not listen at all if startup certification fails.
+- `/health` is process liveness and deliberately works on Render's internal HTTP health probe without forwarded TLS headers: it is registered ahead of the HTTPS gate in `server/production/app.js`, returns a static body, and touches no database, so the probe does not wake a scale-to-zero database. `render.yaml` sets `healthCheckPath: /health`.
+- `/ready` remains behind HTTPS/origin enforcement and proves pool connectivity (result cached for 5 seconds) only after startup certification has proved schema, role controls, private document storage, and private backup storage. The web does not listen at all if startup certification fails.
+- With `TRUSTED_PROXY_PROVIDER=render` the app sets Express `trust proxy` to exactly 1 hop, so `req.ip` is the address Render's single ingress hop appended. That is the code's behaviour; it has not been observed behind a real Render ingress (UNVERIFIED).
 - Worker evidence must show polling through the control-only runnable-tenant function and tenant-scoped job claims.
 - Exact deployed commit SHA, process type, restart persistence, migration state, and bundle provenance must be recorded independently.
+
+### Readiness gate statuses
+
+`npm run check:production-foundation` (`scripts/production-foundation-check.mjs`) prints redacted JSON with one status per gate and an overall status, and writes a note to stderr naming any gate that was not independently probed. Gate statuses:
+
+- `Pass`: the check observed the condition (reason `VERIFIED`).
+- `Blocked`: the evidence is missing or wrong (a fixed reason code such as `SCHEMA_VERSION_INVALID`).
+- `Attested`: the evidence looks right but it is an environment string or an operator-written evidence file, not something the script observed (reason `SELF_ATTESTED`).
+
+Overall status and process exit code: `Ready` exits 0 (every gate `Pass`), `Blocked` exits 2 (any gate `Blocked`), `Attested` exits 3 (nothing `Blocked`, at least one gate `Attested`). Five gates are `Attested` by construction today because no probe in the repository sets `probed:true` for them: `runtime-profile`, `private-object-storage`, `mfa-key`, `web-worker-processes` and `backup-configuration`. Until real probes exist, this command cannot return `Ready`, and a `Pass` on the other five gates (`runtime-roles`, `schema-version`, `forced-rls`, `control-privileges`, `dead-letters`) is the only observed evidence it produces. Do not treat exit 3 as success. The process and backup gates read an operator-written file named by `WIMBLO_PROCESS_EVIDENCE_FILE` (absolute path, regular file, owner-only permissions, at most 64 KiB, bound to `WIMBLO_EVIDENCE_BINDING`); whether anything writes that file in production is UNVERIFIED.
+
+## Provisioning an additional tenant
+
+`npm run provision:tenant` (`scripts/provision-tenant.mjs`, logic in `server/production/tenantProvisioning.js`) creates one more isolated organization in an already migrated database. It runs as the migration-owner role, in one transaction, and refuses to run without `NODE_ENV=production` (set by the npm script) and `PROVISION_CONFIRM=PROVISION_TENANT`. Run it from an operator environment that holds the migration credential, never from the web or worker process, and never paste its output into tickets or logs.
+
+Required variables: `MIGRATION_DATABASE_URL` (the `BYPASSRLS` owner, with credentials), `PROVISION_CONFIRM`, `PROVISION_TENANT_NAME` (1 to 200 characters), `PROVISION_TENANT_SLUG` (3 to 63 lower-case letters, digits or hyphens, not starting or ending with a hyphen), `PROVISION_OWNER_EMAIL`, `PROVISION_DATABASE_REGION` and `PROVISION_STORAGE_REGION` (each one of `us-east-1`, `us-east-2`, `us-west-1`, `us-west-2`, `ca-central-1`, `ca-west-1`). Optional: `PROVISION_DISPLAY_TIMEZONE` (IANA zone), `PROVISION_DEFAULT_CURRENCY` (three letters), `PROVISION_IDEMPOTENCY_KEY` (8 to 128 safe characters, must not start with `slug:`), `PROVISION_OPERATOR_LABEL`, `PROVISION_OPERATOR_IDENTITY_ID`, `SESSION_SECRET`.
+
+Procedure:
+
+1. Confirm the database is at the current schema version (see Deployment) and that the owner email is spelled as the person will sign in.
+2. Run the command with the variables above. It prints one JSON line on success; a failure message has any connection URL redacted.
+3. Owner handling depends on whether the owner email already has a global identity:
+   - Existing active identity: the command adds an `owner` membership for that identity (`owner.mode` is `existing_identity`) and no token is issued. An existing identity that is not active makes the command fail.
+   - No identity yet: the command creates an owner invitation (`owner.mode` is `invitation`). This path also requires `PROVISION_OPERATOR_IDENTITY_ID` (an existing active identity that is recorded as the inviter) and `SESSION_SECRET`, which must be the web runtime's own secret because the invitation token is signed with a value derived from it. The token is in the JSON as `ownerInvitation.token`, appears exactly once, is valid for 7 days, and only its SHA-256 digest is stored. Capture the output through a secure channel and hand the token to the owner out of band.
+4. A repeat run with the same slug (or the same idempotency key) is a replay: it returns `created: false`, the original identifiers and `ownerInvitation: null`. The token cannot be reproduced, and this command has no way to re-issue it; whether another route can re-invite the owner is UNVERIFIED. The same slug with a different idempotency key, or the same key with a different slug, is refused as a conflict.
+5. The new tenant starts with only the `core` module enabled and a default `Sales pipeline` with six stages. Any other module, including `fundraising`, must be enabled afterwards by that tenant's owner or admin (signed in with recent authentication) through `POST /api/modules/:code/enable`.
+
+Slug uniqueness is enforced by the application, not by a database constraint: the `tenants` table has no slug column. The command takes advisory locks on the slug and key, then looks the slug and key up in earlier `tenant.provisioned` rows of `wimblo_platform.control_audit`. A tenant created any other way (direct SQL, `bootstrap:saas:production`) is invisible to that check, so provision additional tenants only through this command. The unit tests for the command (`tests/production-tenant-provisioning.test.js`, `tests/production-tenant-provisioning-cli.test.js`) are the only evidence this repository has for it; it has not been run against a real PostgreSQL, and the end-to-end invitation acceptance (sign-up, MFA enrolment, first sign-in) for a provisioned owner is UNVERIFIED.
+
+## Worker polling and database idle cost
+
+The worker (`server/production/worker.js`) never stops polling. Each idle cycle it asks for the runnable tenant list through the control-only function (cached for 5 seconds) and runs one tenant-scoped claim transaction per runnable tenant, then sleeps for the idle poll interval. `JOB_IDLE_POLL_MS` sets that interval: default 1000, accepted range 250 to 60000, not set in `render.yaml` (so 1000 applies). While work is being claimed the worker waits a shorter 50 ms busy interval between passes instead. At the default, an idle worker therefore sends at least one transaction per runnable tenant per second, around the clock (read from `runWorker` and `createTenantIdCache`; not measured).
+
+Cost consequence: a serverless PostgreSQL that scales compute to zero can only do so while it receives no queries for its suspend delay. An idle worker polling every second means that never happens, so the database would be expected to run, and be billed, as continuously active compute (UNVERIFIED against the provider's actual behaviour and pricing). The web process does not do this: `/health` makes no database call and `/ready` is cached for 5 seconds. The Neon project's scale-to-zero setting, suspend delay, and compute-hour billing are UNVERIFIED here; read them in the Neon console before choosing an option. The worker's own cost is separate (the staged worker is the paid `0.5c-512mb` service).
+
+Options:
+
+1. Raise `JOB_IDLE_POLL_MS`. Set it on the worker service in the Render dashboard (or add it to `render.yaml`, which is a code change). The maximum is 60000 (one pass per minute). The cost is slower job pickup: a newly queued job, such as a task reminder or a gift acknowledgement task, can wait up to one interval before it is claimed. A longer interval only lets the database sleep if it is longer than the database's suspend delay; if that delay is several minutes, even 60000 keeps it awake (UNVERIFIED, depends on the provider setting).
+2. Later, run the worker loop inside the web process. This is NOT implemented: `server/production/web.js` does not start a worker and `npm run start:saas:worker` is a separate process. It would remove the separate paid worker service, but it is a design and code change that needs its own review (shutdown draining, one process failing the other, scaling the web service beyond one instance), and on its own it does not change how often the database is polled.
+
+Neither option has been measured. No cost figure here is an observation.
+
+## Bulk export and import
+
+CRM export and import are restricted to the `owner` and `admin` roles (`exportRole` and `importRole` in `server/production/crmRoutes.js`); staff and viewers cannot start them, and they also require a CSRF token and recent authentication. Report execution is available to any read role as an on-screen preview.
+
+## Fundraising pack
+
+The fundraising pack (`/api/fundraising`) is described in `docs/operations/FUNDRAISING-PACK-V1.md`. It has never been run against a real PostgreSQL; do not enable it for a tenant holding real donor data until the integration tests and the foundation verifier have passed on a disposable PostgreSQL 17 database.
 
 ## Backup and recovery
 

@@ -62,13 +62,14 @@ test('relationship creation sends the correct person or organization contract an
 });
 
 test('report access chooses core data and keeps suspended export separate from write',()=>{
- const h=harness('src/production/ReportsWorkspace.jsx'),access=h.exports.reportAccessForModules([{code:'core',state:'enabled',capabilities:{read:true,write:true,export:true}},{code:'sales',state:'suspended',capabilities:{read:true,write:false,export:true}}],'staff');
+ const h=harness('src/production/ReportsWorkspace.jsx'),access=h.exports.reportAccessForModules([{code:'core',state:'enabled',capabilities:{read:true,write:true,export:true}},{code:'sales',state:'suspended',capabilities:{read:true,write:false,export:true}}],'admin');
  assert.deepEqual(access,{dataset:'opportunities',canImport:true,canSave:false,canExport:true});
- assert.deepEqual(h.exports.reportAccessForModules([{code:'core',state:'enabled',capabilities:{read:true,write:false,export:true}}],'staff'),{dataset:'parties',canImport:false,canSave:false,canExport:true});
+ assert.deepEqual(h.exports.reportAccessForModules([{code:'core',state:'enabled',capabilities:{read:true,write:false,export:true}}],'admin'),{dataset:'parties',canImport:false,canSave:false,canExport:true});
+ assert.deepEqual(h.exports.reportAccessForModules([{code:'core',state:'enabled',capabilities:{read:true,write:true,export:true}}],'staff'),{dataset:'parties',canImport:false,canSave:true,canExport:false});
 });
 
 test('core-only reports render relationship data and suspended write keeps export enabled',()=>{
- const h=harness('src/production/ReportsWorkspace.jsx'),modules=[{code:'core',state:'suspended',capabilities:{read:true,write:false,export:true}}],tree=h.render({client:{request:async()=>({})},modules,role:'staff',initialDashboard:{total:2}}),markup=html(tree);assert.match(markup,/Relationship pulse/);const exportButton=find(tree,node=>node.type==='button'&&React.Children.toArray(node.props.children).includes('Export complete CSV')),file=find(tree,node=>node.type==='input'&&node.props.type==='file'),save=find(tree,node=>node.type==='button'&&React.Children.toArray(node.props.children).includes('Save report'));assert.equal(exportButton.props.disabled,false);assert.equal(file.props.disabled,true);assert.equal(save.props.disabled,true);
+ const h=harness('src/production/ReportsWorkspace.jsx'),modules=[{code:'core',state:'suspended',capabilities:{read:true,write:false,export:true}}],tree=h.render({client:{request:async()=>({})},modules,role:'admin',initialDashboard:{total:2}}),markup=html(tree);assert.match(markup,/Relationship pulse/);const exportButton=find(tree,node=>node.type==='button'&&React.Children.toArray(node.props.children).includes('Export complete CSV')),file=find(tree,node=>node.type==='input'&&node.props.type==='file'),save=find(tree,node=>node.type==='button'&&React.Children.toArray(node.props.children).includes('Save report'));assert.equal(exportButton.props.disabled,false);assert.equal(file.props.disabled,true);assert.equal(save.props.disabled,true);
 });
 
 test('sales report definition uses only server-catalogued opportunity fields',()=>{

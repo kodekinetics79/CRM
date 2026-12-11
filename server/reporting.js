@@ -1,6 +1,6 @@
 import {randomUUID,createHash} from 'node:crypto';
 import {deflateRawSync} from 'node:zlib';
-import {buildReportCatalog,validateReportDefinition,runCustomReport,ReportError,REPORT_LIMITS,inspectReportSourceFields,isReportSourceEntity} from '../src/reportEngine.js';
+import {buildReportCatalog,validateLegacyReportDefinition as validateReportDefinition,runCustomReport,ReportError,REPORT_LIMITS,inspectReportSourceFields,isReportSourceEntity} from './reportEngine.js';
 
 // --- Typed native export encoders -------------------------------------------
 // No new dependency is introduced: the workbook below is an Office Open XML

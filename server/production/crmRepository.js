@@ -5,10 +5,8 @@ const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]
 const PARTY_TYPES=new Set(['person','organization']);
 const PARTY_STATUSES=new Set(['active','inactive','merged']);
 const CONTACT_TYPES=new Set(['email','phone','address','website']);
-const CONTACT_STATUSES=new Set(['active','invalid','retired']);
 const RELATIONSHIP_TYPES=new Set(['employee','owner','member','parent','partner','other']);
 const RELATIONSHIP_STATUSES=new Set(['active','ended','merged']);
-const PIPELINE_STATUSES=new Set(['active','retired']);
 const STAGE_KINDS=new Set(['open','won','lost']);
 const LEAD_STATUSES=new Set(['new','working','qualified','converted','disqualified']);
 const OPPORTUNITY_STATUSES=new Set(['open','won','lost']);
@@ -244,8 +242,9 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
   async function createPerson(input){
     const tenant=uuid(input.tenantId,'Tenant ID'),partyId=uuid(input.partyId??randomUUID(),'Party ID');
     const displayName=text(input.displayName,'Display name',200),firstName=text(input.firstName,'First name',120),lastName=text(input.lastName,'Last name',160);
-    const status=input.status===undefined?'active':oneOf(input.status,PARTY_STATUSES,'Party status');
+    const status=input.status===undefined?'active':oneOf(input.status,PARTY_STATUSES,'Party status'),actor=uuid(input.actorIdentityId,'Actor identity ID');
     return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
       const {rows:[party]}=await session.query(
         `/*party:insert*/ INSERT INTO parties(tenant_id,party_id,party_type,display_name,status,created_at,updated_at)
          VALUES($1,$2,'person',$3,$4,$5::timestamptz,$5::timestamptz)
@@ -259,7 +258,7 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
         [tenant,partyId,firstName,optionalText(input.middleName,'Middle name',120),lastName,optionalText(input.preferredName,'Preferred name',160),optionalDate(input.birthDate,'Birth date'),input.isDeceased===true]
       );
       await registerSubject(session,{tenantId:tenant,subjectId:partyId,subjectType:'party'});
-      await appendEvent(session,{tenantId:tenant,targetType:'party',targetId:partyId,action:'party.created',actorIdentityId:optionalUuid(input.actorIdentityId,'Actor identity ID'),details:{partyType:'person',displayName}});
+      await appendEvent(session,{tenantId:tenant,targetType:'party',targetId:partyId,action:'party.created',actorIdentityId:actor,details:{partyType:'person',displayName}});
       return {...mapParty(party),person:mapPerson(person)};
     });
   }
@@ -270,7 +269,9 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
     const domain=optionalText(input.domain,'Domain',253),industry=optionalText(input.industry,'Industry',120);
     const status=input.status===undefined?'active':oneOf(input.status,PARTY_STATUSES,'Party status');
     if(input.employeeCount!==undefined&&input.employeeCount!==null&&(!Number.isSafeInteger(input.employeeCount)||input.employeeCount<0))fail('Employee count must be a non-negative integer.');
+    const actor=uuid(input.actorIdentityId,'Actor identity ID');
     return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
       const {rows:[party]}=await session.query(
         `/*party:insert*/ INSERT INTO parties(tenant_id,party_id,party_type,display_name,status,created_at,updated_at)
          VALUES($1,$2,'organization',$3,$4,$5::timestamptz,$5::timestamptz)
@@ -284,7 +285,7 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
         [tenant,partyId,legalName,domain,industry,input.employeeCount??null,optionalDate(input.foundedOn,'Founded on')]
       );
       await registerSubject(session,{tenantId:tenant,subjectId:partyId,subjectType:'party'});
-      await appendEvent(session,{tenantId:tenant,targetType:'party',targetId:partyId,action:'party.created',actorIdentityId:optionalUuid(input.actorIdentityId,'Actor identity ID'),details:{partyType:'organization',displayName}});
+      await appendEvent(session,{tenantId:tenant,targetType:'party',targetId:partyId,action:'party.created',actorIdentityId:actor,details:{partyType:'organization',displayName}});
       return {...mapParty(party),organization:mapOrganization(organization)};
     });
   }
@@ -308,14 +309,14 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
     const tenant=uuid(tenantId,'Tenant ID'),take=count(limit,'Limit',100),skip=safeOffset(offset);
     if(type!==null)oneOf(type,PARTY_TYPES,'Party type');
     if(search!==null&&search!==undefined)text(search,'Search',100);
-    const values=[tenant,type,search,take,skip];
+    const values=[tenant,type,typeof search==='string'?search.replace(/[\\%_]/g,'\\$&'):search,take,skip];
     const {rows}=await tenantPool.withTenantSession(tenant,session=>session.query(
       `/*party:list*/ SELECT p.*,pe.first_name,pe.middle_name,pe.last_name,pe.preferred_name,pe.birth_date,pe.is_deceased,
          o.legal_name,o.domain,o.industry,o.employee_count,o.founded_on
        FROM parties p
        LEFT JOIN people pe ON pe.tenant_id=p.tenant_id AND pe.party_id=p.party_id
        LEFT JOIN organizations o ON o.tenant_id=p.tenant_id AND o.party_id=p.party_id
-       WHERE p.tenant_id=$1 AND ($2::text IS NULL OR p.party_type=$2) AND ($3::text IS NULL OR p.display_name ILIKE '%' || $3 || '%')
+       WHERE p.tenant_id=$1 AND ($2::text IS NULL OR p.party_type=$2) AND ($3::text IS NULL OR p.display_name ILIKE '%' || $3 || '%' ESCAPE '\\')
        ORDER BY p.display_name,p.party_id
        LIMIT $4 OFFSET $5`,
       values
@@ -327,8 +328,9 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
     const tenant=uuid(input.tenantId,'Tenant ID'),partyId=uuid(input.partyId,'Party ID'),expected=version(input.expectedVersion);
     if(input.displayName===undefined&&input.status===undefined)fail('Party update requires display name or status.');
     const displayName=input.displayName===undefined?null:text(input.displayName,'Display name',200);
-    const status=input.status===undefined?null:oneOf(input.status,PARTY_STATUSES,'Party status');
+    const status=input.status===undefined?null:oneOf(input.status,PARTY_STATUSES,'Party status'),actor=uuid(input.actorIdentityId,'Actor identity ID');
     return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
       const {rows:[row]}=await session.query(
         `/*party:update*/ UPDATE parties SET display_name=COALESCE($3,display_name),status=COALESCE($4,status),version=version+1,updated_at=$5::timestamptz
          WHERE tenant_id=$1 AND party_id=$2 AND version=$6
@@ -336,7 +338,7 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
         [tenant,partyId,displayName,status,now(),expected]
       );
       if(!row)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Party version conflict. Reload before retrying.');
-      await appendEvent(session,{tenantId:tenant,targetType:'party',targetId:partyId,action:'party.updated',actorIdentityId:optionalUuid(input.actorIdentityId,'Actor identity ID'),details:{displayName,status}});
+      await appendEvent(session,{tenantId:tenant,targetType:'party',targetId:partyId,action:'party.updated',actorIdentityId:actor,details:{displayName,status}});
       return mapParty(row);
     });
   }
@@ -344,14 +346,25 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
   async function createContact(input){
     const tenant=uuid(input.tenantId,'Tenant ID'),contactId=uuid(input.contactId??randomUUID(),'Contact ID'),partyId=uuid(input.partyId,'Party ID');
     const type=oneOf(input.type,CONTACT_TYPES,'Contact type'),normalized=normalizeContact(type,input.value),display=input.displayValue===undefined?text(input.value,'Contact value',500):text(input.displayValue,'Display value',500);
+    const actor=uuid(input.actorIdentityId,'Actor identity ID');
     return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
+      if(input.isPrimary===true){
+        const {rows:demoted=[]}=await session.query(
+          `/*contact:demote-primary*/ UPDATE contact_points SET is_primary=false,version=version+1,updated_at=$4::timestamptz
+           WHERE tenant_id=$1 AND party_id=$2 AND type=$3 AND is_primary AND status='active' RETURNING contact_id`,
+          [tenant,partyId,type,now()]
+        );
+        // The demotion changes business data, so it gets a history event like every other contact change.
+        for(const old of demoted)await appendEvent(session,{tenantId:tenant,targetType:'contact',targetId:old.contact_id,action:'contact.updated',actorIdentityId:actor,details:{type,isPrimary:false,replacedBy:contactId}});
+      }
       const {rows:[row]}=await session.query(
         `/*contact:insert*/ INSERT INTO contact_points(tenant_id,contact_id,party_id,type,normalized_value,display_value,is_primary,verified_at,created_at,updated_at)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8::timestamptz,$9::timestamptz,$9::timestamptz)
          RETURNING tenant_id,contact_id,party_id,type,normalized_value,display_value,status,is_primary,verified_at,version,created_at,updated_at`,
         [tenant,contactId,partyId,type,normalized,display,input.isPrimary===true,input.verifiedAt===undefined||input.verifiedAt===null?null:new Date(input.verifiedAt).toISOString(),now()]
       );
-      await appendEvent(session,{tenantId:tenant,targetType:'contact',targetId:contactId,action:'contact.created',actorIdentityId:optionalUuid(input.actorIdentityId,'Actor identity ID'),details:{type,normalizedValue:normalized}});
+      await appendEvent(session,{tenantId:tenant,targetType:'contact',targetId:contactId,action:'contact.created',actorIdentityId:actor,details:{type,normalizedValue:normalized}});
       return mapContact(row);
     });
   }
@@ -372,15 +385,16 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
     const fromPartyId=uuid(input.fromPartyId,'From party ID'),toPartyId=uuid(input.toPartyId,'To party ID');
     if(fromPartyId===toPartyId)persistenceFail(PERSISTENCE_CODES.INVALID,'A relationship cannot link the same party.');
     const type=oneOf(input.type,RELATIONSHIP_TYPES,'Relationship type'),effectiveFrom=date(input.effectiveFrom,'Effective from');
-    const status=input.status===undefined?'active':oneOf(input.status,RELATIONSHIP_STATUSES,'Relationship status'),effectiveTo=optionalDate(input.effectiveTo,'Effective to');
+    const status=input.status===undefined?'active':oneOf(input.status,RELATIONSHIP_STATUSES,'Relationship status'),effectiveTo=optionalDate(input.effectiveTo,'Effective to'),actor=uuid(input.actorIdentityId,'Actor identity ID');
     return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
       const {rows:[row]}=await session.query(
         `/*relationship:insert*/ INSERT INTO relationships(tenant_id,relationship_id,from_party_id,to_party_id,type,status,effective_from,effective_to,created_at,updated_at)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::timestamptz,$9::timestamptz)
          RETURNING tenant_id,relationship_id,from_party_id,to_party_id,type,status,effective_from,effective_to,version,created_at,updated_at`,
         [tenant,relationshipId,fromPartyId,toPartyId,type,status,effectiveFrom,effectiveTo,now()]
       );
-      await appendEvent(session,{tenantId:tenant,targetType:'relationship',targetId:relationshipId,action:'relationship.created',actorIdentityId:optionalUuid(input.actorIdentityId,'Actor identity ID'),details:{type,fromPartyId,toPartyId}});
+      await appendEvent(session,{tenantId:tenant,targetType:'relationship',targetId:relationshipId,action:'relationship.created',actorIdentityId:actor,details:{type,fromPartyId,toPartyId}});
       return mapRelationship(row);
     });
   }
@@ -390,9 +404,9 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
     if(!['both','from','to'].includes(direction))fail('Relationship direction is invalid.');
     const {rows}=await tenantPool.withTenantSession(tenant,session=>session.query(
       `/*relationship:list*/ SELECT tenant_id,relationship_id,from_party_id,to_party_id,type,status,effective_from,effective_to,version,created_at,updated_at
-       FROM relationships WHERE tenant_id=$1 AND ($2::uuid IS NULL OR from_party_id=$2 OR to_party_id=$2)
-       ORDER BY effective_from DESC,relationship_id LIMIT $3 OFFSET $4`,
-      [tenant,party,take,skip]
+       FROM relationships WHERE tenant_id=$1 AND ($2::uuid IS NULL OR (from_party_id=$2 AND $3::text IN ('from','both')) OR (to_party_id=$2 AND $3::text IN ('to','both')))
+       ORDER BY effective_from DESC,relationship_id LIMIT $4 OFFSET $5`,
+      [tenant,party,direction,take,skip]
     ));
     return rows.map(mapRelationship);
   }
@@ -437,7 +451,7 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
            FROM pipeline_stages WHERE tenant_id=$1 AND pipeline_id=$2 ORDER BY position`,
           [tenant,existing.pipeline_id]
         );
-        return {...mapPipeline(existing),stages:stageRows.map(mapStage)};
+        return Object.defineProperty({...mapPipeline(existing),stages:stageRows.map(mapStage)},'created',{value:false});
       }
       const {rows:[pipeline]}=await session.query(
         `/*pipeline:insert*/ INSERT INTO pipelines(tenant_id,pipeline_id,name,is_default,status,created_at,updated_at)
@@ -455,7 +469,7 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
         );
         inserted.push(mapStage(row));
       }
-      return {...mapPipeline(pipeline),stages:inserted};
+      return Object.defineProperty({...mapPipeline(pipeline),stages:inserted},'created',{value:true});
     });
   }
 
@@ -485,7 +499,7 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
 
   async function convertLead(input){
     const tenant=uuid(input.tenantId,'Tenant ID'),leadId=uuid(input.leadId,'Lead ID'),opportunityId=uuid(input.opportunityId??randomUUID(),'Opportunity ID'),expected=version(input.expectedVersion);
-    const name=text(input.name,'Opportunity name',200),amount=cents(input.amountCents,'Opportunity amount'),money=currency(input.currency),chance=probability(input.probability),expectedCloseDate=date(input.expectedCloseDate,'Expected close date');
+    const name=text(input.name,'Opportunity name',200),requestedAmount=input.amountCents===undefined||input.amountCents===null?null:cents(input.amountCents,'Opportunity amount'),requestedCurrency=input.currency===undefined||input.currency===null?null:currency(input.currency),chance=probability(input.probability),expectedCloseDate=date(input.expectedCloseDate,'Expected close date');
     return tenantPool.withTransaction(tenant,async session=>{
       const {rows:[lead]}=await session.query(
         `/*lead:lock*/ SELECT tenant_id,lead_id,party_id,pipeline_id,stage_id,source,status,owner_identity_id,expected_value_cents,currency,probability,expected_close_date,version
@@ -495,6 +509,8 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
       if(!lead)persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'Lead was not found.');
       if(Number(lead.version)!==expected)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Lead version conflict. Reload before retrying.');
       if(lead.status==='converted')persistenceFail(PERSISTENCE_CODES.CONFLICT,'Lead is already converted.');
+      if(requestedCurrency!==null&&requestedCurrency!==lead.currency)fail('Opportunity currency must match the lead currency.');
+      const money=lead.currency,amount=requestedAmount??cents(Number(lead.expected_value_cents),'Opportunity amount');
       const {rows:[stage]}=await session.query(
         `/*pipeline-stage:get*/ SELECT tenant_id,stage_id,pipeline_id,name,kind,position,probability,version,created_at,updated_at
          FROM pipeline_stages WHERE tenant_id=$1 AND stage_id=$2`,
@@ -529,6 +545,7 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
       );
       if(!opportunity)persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'Opportunity was not found.');
       if(Number(opportunity.version)!==expected)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Opportunity version conflict. Reload before retrying.');
+      if(stageId===opportunity.stage_id)fail('Opportunity is already in that stage.');
       const {rows:[stage]}=await session.query(
         `/*pipeline-stage:get*/ SELECT tenant_id,stage_id,pipeline_id,name,kind,position,probability,version,created_at,updated_at
          FROM pipeline_stages WHERE tenant_id=$1 AND stage_id=$2`,
@@ -615,8 +632,8 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
 
   async function listTasks(tenantId,{subjectId,limit=50,cursor=null}={}){
     const tenant=uuid(tenantId,'Tenant ID'),subject=uuid(subjectId,'Subject ID'),take=count(limit,'Limit',100),decoded=decodeArtifactCursor(cursor,tenant,subject,'task'),asOf=decoded?.asOf??now();
-    const {rows}=await tenantPool.withTenantSession(tenant,session=>session.query(`/*task:list*/ SELECT tenant_id,task_id,subject_id,title,status,owner_identity_id,due_at,reminder_at,completed_at,version,created_at,updated_at FROM crm_tasks WHERE tenant_id=$1 AND subject_id=$2 AND updated_at<=$3::timestamptz AND ($4::timestamptz IS NULL OR (updated_at,task_id)<($4::timestamptz,$5::uuid)) ORDER BY updated_at DESC,task_id DESC LIMIT $6`,[tenant,subject,asOf,decoded?.lastAt??null,decoded?.lastId??null,take+1]));
-    const tasks=rows.slice(0,take).map(mapTaskSummary),last=tasks.at(-1),nextCursor=rows.length>take&&last?Buffer.from(JSON.stringify({kind:'task',tenantId:tenant,subjectId:subject,asOf,lastAt:new Date(last.updatedAt).toISOString(),lastId:last.taskId})).toString('base64url'):null;
+    const {rows}=await tenantPool.withTenantSession(tenant,session=>session.query(`/*task:list*/ SELECT tenant_id,task_id,subject_id,title,status,owner_identity_id,due_at,reminder_at,completed_at,version,created_at,updated_at FROM crm_tasks WHERE tenant_id=$1 AND subject_id=$2 AND created_at<=$3::timestamptz AND ($4::timestamptz IS NULL OR (created_at,task_id)<($4::timestamptz,$5::uuid)) ORDER BY created_at DESC,task_id DESC LIMIT $6`,[tenant,subject,asOf,decoded?.lastAt??null,decoded?.lastId??null,take+1]));
+    const tasks=rows.slice(0,take).map(mapTaskSummary),last=tasks.at(-1),nextCursor=rows.length>take&&last?Buffer.from(JSON.stringify({kind:'task',tenantId:tenant,subjectId:subject,asOf,lastAt:new Date(last.createdAt).toISOString(),lastId:last.taskId})).toString('base64url'):null;
     return {tasks,nextCursor,asOf};
   }
 
@@ -634,14 +651,15 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
 
   async function listNotes(tenantId,{subjectId,limit=50,cursor=null}={}){
     const tenant=uuid(tenantId,'Tenant ID'),subject=uuid(subjectId,'Subject ID'),take=count(limit,'Limit',100),decoded=decodeArtifactCursor(cursor,tenant,subject,'note'),asOf=decoded?.asOf??now();
-    const {rows}=await tenantPool.withTenantSession(tenant,session=>session.query(`/*note:list*/ SELECT tenant_id,note_id,subject_id,title,current_revision,version,created_at,updated_at FROM crm_notes WHERE tenant_id=$1 AND subject_id=$2 AND updated_at<=$3::timestamptz AND ($4::timestamptz IS NULL OR (updated_at,note_id)<($4::timestamptz,$5::uuid)) ORDER BY updated_at DESC,note_id DESC LIMIT $6`,[tenant,subject,asOf,decoded?.lastAt??null,decoded?.lastId??null,take+1]));
-    const notes=rows.slice(0,take).map(mapNote),last=notes.at(-1),nextCursor=rows.length>take&&last?Buffer.from(JSON.stringify({kind:'note',tenantId:tenant,subjectId:subject,asOf,lastAt:new Date(last.updatedAt).toISOString(),lastId:last.noteId})).toString('base64url'):null;
+    const {rows}=await tenantPool.withTenantSession(tenant,session=>session.query(`/*note:list*/ SELECT tenant_id,note_id,subject_id,title,current_revision,version,created_at,updated_at FROM crm_notes WHERE tenant_id=$1 AND subject_id=$2 AND created_at<=$3::timestamptz AND ($4::timestamptz IS NULL OR (created_at,note_id)<($4::timestamptz,$5::uuid)) ORDER BY created_at DESC,note_id DESC LIMIT $6`,[tenant,subject,asOf,decoded?.lastAt??null,decoded?.lastId??null,take+1]));
+    const notes=rows.slice(0,take).map(mapNote),last=notes.at(-1),nextCursor=rows.length>take&&last?Buffer.from(JSON.stringify({kind:'note',tenantId:tenant,subjectId:subject,asOf,lastAt:new Date(last.createdAt).toISOString(),lastId:last.noteId})).toString('base64url'):null;
     return {notes,nextCursor,asOf};
   }
 
   async function createActivity(input){
     const tenant=uuid(input.tenantId,'Tenant ID'),activityId=uuid(input.activityId??randomUUID(),'Activity ID'),subjectId=uuid(input.subjectId,'Subject ID'),actor=uuid(input.actorIdentityId,'Actor identity ID');
     const type=oneOf(input.activityType,ACTIVITY_TYPES,'Activity type'),summary=text(input.summary,'Activity summary',500),outcome=optionalText(input.outcome,'Activity outcome',2000),occurredAt=instant(input.occurredAt??now(),'Activity occurrence');
+    if(occurredAt>now())fail('Activity occurrence cannot be in the future.');
     return tenantPool.withTransaction(tenant,async session=>{
       await getSubjectWithSession(session,tenant,subjectId);await requireActiveMembership(session,tenant,actor);
       const {rows:[row]}=await session.query(
@@ -796,7 +814,7 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
       if((current.owner_identity_id??null)===owner)fail('Subject owner must change.');
       const {rows:[updated]}=await session.query(`/*subject:owner-update*/ UPDATE crm_subjects SET owner_identity_id=$3,version=version+1,updated_at=$4::timestamptz WHERE tenant_id=$1 AND subject_id=$2 AND version=$5 RETURNING *`,[tenant,subjectId,owner,now(),expected]);
       if(current.subject_type==='lead'||current.subject_type==='opportunity'){
-        const table=current.subject_type==='lead'?'leads':'opportunities',idColumn=current.subject_type==='lead'?'lead_id':'opportunity_id',synced=await session.query(`/*${current.subject_type}:owner-sync*/ UPDATE ${table} SET owner_identity_id=$3,version=version+1,updated_at=$4::timestamptz WHERE tenant_id=$1 AND ${idColumn}=$2`,[tenant,subjectId,owner,now()]);
+        const table=current.subject_type==='lead'?'leads':'opportunities',idColumn=current.subject_type==='lead'?'lead_id':'opportunity_id',synced=await session.query(`/*${current.subject_type}:owner-sync*/ UPDATE ${table} SET owner_identity_id=$3,updated_at=$4::timestamptz WHERE tenant_id=$1 AND ${idColumn}=$2`,[tenant,subjectId,owner,now()]);
         if(synced.rowCount!==1)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Sales ownership could not be synchronized.');
       }
       await session.query(`/*ownership-event:insert*/ INSERT INTO crm_ownership_events(tenant_id,event_id,subject_id,from_owner_identity_id,to_owner_identity_id,actor_identity_id,occurred_at) VALUES($1,$2,$3,$4,$5,$6,$7::timestamptz)`,[tenant,randomUUID(),subjectId,current.owner_identity_id,owner,actor,now()]);

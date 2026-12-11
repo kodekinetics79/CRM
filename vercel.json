@@ -1,8 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "rewrites": [
-    { "source": "/api/:path*", "destination": "https://wimblo-crm-evaluator.onrender.com/api/:path*" }
-  ],
+  "buildCommand": "npm run build:synthetic-evaluation",
+  "outputDirectory": "dist-evaluation",
   "headers": [
     {
       "source": "/(.*)",

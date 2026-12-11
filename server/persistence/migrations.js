@@ -946,6 +946,446 @@ export const MIGRATIONS=Object.freeze([
   `ALTER TABLE crm_task_events VALIDATE CONSTRAINT crm_task_events_action_expand_check`,
   `ALTER TABLE crm_task_events DROP CONSTRAINT crm_task_events_action_check`,
   `ALTER TABLE crm_task_events RENAME CONSTRAINT crm_task_events_action_expand_check TO crm_task_events_action_check`
+ ]),
+ // Migration 19: integrity guards found by the database audit. Written to be safe on a live database and on a
+ // fresh install: nothing here rewrites a table, and the runner sets lock_timeout before the first statement.
+ //
+ //  * party_events is append-only by trigger, so a row that references a non-member actor can never be corrected
+ //    afterwards. The actor FK is therefore added NOT VALID and is deliberately NOT validated here: it is enforced
+ //    for every new row, legacy rows are left untouched, and a NULL actor stays legal (MATCH SIMPLE). Validate it
+ //    later, out of band, with ALTER TABLE party_events VALIDATE CONSTRAINT party_events_actor_membership_fk once
+ //    `SELECT 1 FROM party_events e WHERE e.actor_identity_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM
+ //    wimblo_platform.memberships m WHERE m.tenant_id=e.tenant_id AND m.identity_id=e.actor_identity_id)` is empty.
+ //  * Gift money gets an explicit currency. Existing rows are USD by construction (the legacy projection was
+ //    single-currency), so the default is a metadata-only change and the CHECK validates safely after adding it.
+ //    A composite gift->allocation currency FK is a follow-up once writers set currency on both tables.
+ //  * The two unique indexes refuse duplicate data; they FAIL this migration (rolling it back) if a tenant already
+ //    holds two active primary contacts of one type for a party, or two active relationships of the same type
+ //    between the same ordered pair. Detect first with:
+ //      SELECT tenant_id,party_id,type,count(*) FROM contact_points WHERE is_primary AND status='active' GROUP BY 1,2,3 HAVING count(*)>1;
+ //      SELECT tenant_id,from_party_id,to_party_id,type,count(*) FROM relationships WHERE status='active' GROUP BY 1,2,3,4 HAVING count(*)>1;
+ //    Nothing is auto-demoted or ended here: that would be a silent business-data change with no history event.
+ //  * Two indexes are byte-for-byte duplicates of UNIQUE constraint indexes and only cost write amplification.
+ //    pipeline_stages UNIQUE (tenant_id,pipeline_id,stage_id) is NOT touched: three-column FKs target it.
+ //  * No trigram index on parties.display_name: under forced RLS the ILIKE '%term%' qual is not leakproof, so the
+ //    trigram part is never an index condition for the application role (see migration 3), and the existing
+ //    parties_tenant_name btree already bounds the scan to the tenant. It would add write cost for no gain.
+ migration(19,'production-db-integrity-guards',[
+  `ALTER TABLE party_events ADD CONSTRAINT party_events_actor_membership_fk FOREIGN KEY (tenant_id, actor_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT NOT VALID`,
+  // The default only backfills existing rows; it is dropped straight away so a writer that forgets currency fails loudly instead of recording USD.
+  `ALTER TABLE gift_ledger ADD COLUMN currency char(3) NOT NULL DEFAULT 'USD'`,
+  `ALTER TABLE gift_ledger ALTER COLUMN currency DROP DEFAULT`,
+  `ALTER TABLE gift_ledger ADD CONSTRAINT gift_ledger_currency_check CHECK (currency ~ '^[A-Z]{3}$') NOT VALID`,
+  `ALTER TABLE gift_ledger VALIDATE CONSTRAINT gift_ledger_currency_check`,
+  `ALTER TABLE gift_allocations ADD COLUMN currency char(3) NOT NULL DEFAULT 'USD'`,
+  `ALTER TABLE gift_allocations ALTER COLUMN currency DROP DEFAULT`,
+  `ALTER TABLE gift_allocations ADD CONSTRAINT gift_allocations_currency_check CHECK (currency ~ '^[A-Z]{3}$') NOT VALID`,
+  `ALTER TABLE gift_allocations VALIDATE CONSTRAINT gift_allocations_currency_check`,
+  // shortcut: plain CREATE UNIQUE INDEX blocks writes to the table while it builds (CONCURRENTLY cannot run inside the migration transaction). Fine while these CRM tables are small or new; build out of band before running this on a large live tenant.
+  `CREATE UNIQUE INDEX contact_points_one_primary ON contact_points(tenant_id, party_id, type) WHERE is_primary AND status = 'active'`,
+  `CREATE UNIQUE INDEX relationships_active_unique ON relationships(tenant_id, from_party_id, to_party_id, type) WHERE status = 'active'`,
+  `DROP INDEX IF EXISTS contact_points_tenant_normalized`,
+  `DROP INDEX IF EXISTS pipeline_stages_view`
+ ]),
+ // Migration 20: the owner-controlled path for object lifecycle. The tenant role cannot UPDATE state, legal_hold or
+ // retain_until directly (roles.js), so every change to them goes through this function. The rules live here, in the
+ // database, so no caller can skip them: nothing changes once deleted, retention only extends, and a revision under
+ // hold or inside its retention window cannot enter deletion. NULL arguments mean "leave unchanged".
+ migration(20,'object-lifecycle-owner-path',[
+  `CREATE FUNCTION wimblo_platform.object_lifecycle_update(requested_tenant uuid,p_object_id text,p_revision integer,p_state text,p_provider_version text,p_legal_hold boolean,p_retain_until date,p_deleted_at timestamptz) RETURNS SETOF public.object_metadata
+   LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $fn$
+   DECLARE r public.object_metadata%ROWTYPE;
+   BEGIN
+    IF requested_tenant IS DISTINCT FROM public.wimblo_current_tenant() THEN
+     RAISE EXCEPTION 'Tenant scope was missing or refused' USING ERRCODE = '42501';
+    END IF;
+    SELECT * INTO r FROM public.object_metadata WHERE tenant_id = requested_tenant AND object_id = p_object_id AND revision = p_revision FOR UPDATE;
+    IF NOT FOUND THEN RETURN; END IF;
+    IF r.state = 'deleted' THEN RAISE EXCEPTION 'A deleted revision cannot change' USING ERRCODE = '23514'; END IF;
+    IF p_retain_until IS NOT NULL AND r.retain_until IS NOT NULL AND p_retain_until < r.retain_until THEN
+     RAISE EXCEPTION 'Retention can be extended but not shortened' USING ERRCODE = '23514';
+    END IF;
+    IF p_state IS NOT NULL AND p_state <> r.state THEN
+     IF NOT ((r.state = 'staged' AND p_state = 'active') OR (r.state = 'active' AND p_state = 'deletion_requested') OR (r.state = 'deletion_requested' AND p_state = 'deleted')) THEN
+      RAISE EXCEPTION 'Illegal object state transition % to %', r.state, p_state USING ERRCODE = '23514';
+     END IF;
+     IF p_state IN ('deletion_requested','deleted') AND (r.legal_hold OR r.retain_until > current_date) THEN
+      RAISE EXCEPTION 'A revision under legal hold or inside its retention window cannot be deleted' USING ERRCODE = '23514';
+     END IF;
+    END IF;
+    RETURN QUERY UPDATE public.object_metadata o SET
+      state = COALESCE(p_state, o.state),
+      state_changed_at = CASE WHEN p_state IS NOT NULL AND p_state <> o.state THEN now() ELSE o.state_changed_at END,
+      provider_version = COALESCE(p_provider_version, o.provider_version),
+      legal_hold = COALESCE(p_legal_hold, o.legal_hold),
+      retain_until = COALESCE(p_retain_until, o.retain_until),
+      deleted_at = COALESCE(p_deleted_at, o.deleted_at)
+     WHERE o.tenant_id = requested_tenant AND o.object_id = p_object_id AND o.revision = p_revision RETURNING o.*;
+   END
+   $fn$`,
+  `REVOKE ALL ON FUNCTION wimblo_platform.object_lifecycle_update(uuid,text,integer,text,text,boolean,date,timestamptz) FROM PUBLIC`
+ ]),
+ // Migration 21: hot-path indexes, each derived from a query the application really runs (file named above each index).
+ // Every index leads with tenant_id: forced RLS adds tenant_id = wimblo_current_tenant() to every query.
+ // These are plain CREATE INDEX statements (CONCURRENTLY cannot run inside the migration transaction), so each takes a
+ // brief write lock on its table while it builds. That is fine at current volume; build large tenants out of band first.
+ // Deliberately NOT added: trigram/GIN (ILIKE is not leakproof, so it is never an index condition under RLS), any index
+ // for the durable job claim (durable_jobs_due_claim_v2 / durable_jobs_expired_claim_v2 already give a tenant+queue bounded
+ // scan), timeline legs, relationships, parties by name, task worklist and saved reports (all already indexed), and FK
+ // child indexes (no code path deletes a referenced CRM row, so a RESTRICT/CASCADE check never runs).
+ // Date-range indexes cover an immutable column, so they never block HOT updates of the row.
+ migration(21,'production-hot-path-indexes',[
+  // crmRepository.js task:list keyset page: tenant + subject, newest first, cursor on (created_at, task_id).
+  `CREATE INDEX crm_tasks_subject_recent ON crm_tasks(tenant_id, subject_id, created_at DESC, task_id DESC)`,
+  // crmRepository.js note:list keyset page: tenant + subject, newest first, cursor on (created_at, note_id).
+  `CREATE INDEX crm_notes_subject_recent ON crm_notes(tenant_id, subject_id, created_at DESC, note_id DESC)`,
+  // crmRepository.js lead:list ordered by expected_close_date, lead_id (status is an optional filter) with offset paging.
+  `CREATE INDEX leads_close_date ON leads(tenant_id, expected_close_date, lead_id)`,
+  // crmReportingService.js dashboard/report dateRange count over parties.created_at for one tenant.
+  `CREATE INDEX parties_created ON parties(tenant_id, created_at)`,
+  // crmReportingService.js dashboard (default dataset) and report dateRange over opportunities.created_at for one tenant.
+  `CREATE INDEX opportunities_created ON opportunities(tenant_id, created_at)`,
+  // crmReportingService.js dashboard/report dateRange count over crm_activities.occurred_at across all subjects of a tenant.
+  `CREATE INDEX crm_activities_occurred ON crm_activities(tenant_id, occurred_at)`
+ ]),
+ // Migration 22: fundraising pack v1 (docs/superpowers/plans/2026-12-11-fundraising-pack-v1.md). Expand-only: ten new
+ // tenant tables, one widened CHECK on crm_saved_reports and one catalog row. Nothing existing is dropped or rewritten.
+ //  * Why new tables: the legacy gift_ledger/gift_allocations projection has no pledges, receipts, counters, campaigns or
+ //    event history and is still written by the legacy runtime, so it is not reused. Tenant-owned; kept as long as the tenant.
+ //  * Every key and index leads with tenant_id; every table has forced RLS with the _tenant_isolation policy. RLS gives
+ //    tenant isolation only: per-employee scope is enforced by the service.
+ //  * Money is bigint minor units plus a currency that must equal the tenant base currency (FK to fundraising_settings).
+ //  * Trigger functions are SECURITY INVOKER with a fixed search_path, so RLS applies to every read they make.
+ //  * The allocation sum is a DEFERRABLE INITIALLY DEFERRED constraint trigger, so it fires at COMMIT. A COMMIT failure
+ //    is reported by the pool as AMBIGUOUS_COMMIT, so a writer must run SET CONSTRAINTS ALL IMMEDIATE as the last
+ //    statement of its transaction: the same SQLSTATE 23514 then surfaces inside the transaction as an INVALID error.
+ //  * New tables are empty, so no NOT VALID/VALIDATE is used on them. The crm_saved_reports CHECK is widened with the
+ //    expand pattern of migration 18 (the old list is a strict subset, so existing rows always satisfy the new one).
+ //  * Deliberately unindexed foreign keys: designations/campaigns/memberships referenced by pledges and gifts (no code path
+ //    deletes a referenced row, so a RESTRICT check never runs). Plain CREATE INDEX on empty tables takes no meaningful lock.
+ migration(22,'fundraising-pack-v1',[
+  `CREATE TABLE fundraising_settings(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    base_currency char(3) NOT NULL CHECK (base_currency ~ '^[A-Z]{3}$'),
+    fiscal_year_start_month smallint NOT NULL DEFAULT 7 CHECK (fiscal_year_start_month BETWEEN 1 AND 12),
+    acknowledgement_task_enabled boolean NOT NULL DEFAULT false,
+    version integer NOT NULL DEFAULT 1 CHECK (version >= 1),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id),
+    UNIQUE (tenant_id, base_currency)
+   )`,
+  `CREATE TABLE fundraising_receipt_profiles(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    profile_version integer NOT NULL CHECK (profile_version >= 1),
+    organization_name text NOT NULL CHECK (char_length(organization_name) BETWEEN 1 AND 250),
+    address text NOT NULL CHECK (char_length(address) BETWEEN 1 AND 2000),
+    tax_identifier text NOT NULL CHECK (char_length(tax_identifier) BETWEEN 1 AND 100),
+    signature_label text NOT NULL CHECK (char_length(signature_label) BETWEEN 1 AND 250),
+    custom_footer text CHECK (char_length(custom_footer) <= 4000),
+    approved_by_identity_id uuid NOT NULL,
+    approved_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, profile_version),
+    FOREIGN KEY (tenant_id, approved_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT
+   )`,
+  `CREATE TABLE fundraising_receipt_counters(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    prefix text NOT NULL DEFAULT 'R-' CHECK (prefix ~ '^[A-Z0-9-]{1,10}$'),
+    next_number bigint NOT NULL DEFAULT 1 CHECK (next_number >= 1 AND next_number <= 9007199254740991),
+    PRIMARY KEY (tenant_id)
+   )`,
+  `CREATE TABLE fundraising_campaigns(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    campaign_id uuid NOT NULL,
+    name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 250),
+    campaign_type text NOT NULL CHECK (campaign_type IN ('annual','capital','major_gifts','planned_giving','matching_gifts','peer_to_peer')),
+    goal_cents bigint NOT NULL DEFAULT 0 CHECK (goal_cents >= 0 AND goal_cents <= 1000000000000),
+    currency char(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    start_date date,
+    end_date date,
+    status text NOT NULL DEFAULT 'planned' CHECK (status IN ('planned','active','completed')),
+    description text CHECK (char_length(description) <= 8000),
+    version integer NOT NULL DEFAULT 1 CHECK (version >= 1),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, campaign_id),
+    FOREIGN KEY (tenant_id, currency) REFERENCES fundraising_settings(tenant_id, base_currency) ON DELETE RESTRICT,
+    CONSTRAINT fundraising_campaigns_dates_ordered CHECK (end_date IS NULL OR start_date IS NULL OR end_date >= start_date)
+   )`,
+  `CREATE TABLE fundraising_designations(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    designation_id uuid NOT NULL,
+    name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 250),
+    department text CHECK (char_length(department) BETWEEN 1 AND 200),
+    parent_designation_id uuid,
+    account_code text CHECK (char_length(account_code) BETWEEN 1 AND 100),
+    description text CHECK (char_length(description) <= 8000),
+    status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','inactive')),
+    version integer NOT NULL DEFAULT 1 CHECK (version >= 1),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, designation_id),
+    FOREIGN KEY (tenant_id, parent_designation_id) REFERENCES fundraising_designations(tenant_id, designation_id) ON DELETE RESTRICT,
+    CONSTRAINT fundraising_designations_not_own_parent CHECK (parent_designation_id IS NULL OR parent_designation_id <> designation_id)
+   )`,
+  `CREATE TABLE fundraising_pledges(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    pledge_id uuid NOT NULL,
+    party_id uuid NOT NULL,
+    name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 250),
+    amount_cents bigint NOT NULL CHECK (amount_cents BETWEEN 1 AND 1000000000000),
+    currency char(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    start_date date NOT NULL,
+    installments integer NOT NULL CHECK (installments BETWEEN 1 AND 120),
+    frequency text NOT NULL CHECK (frequency IN ('monthly','quarterly','annual')),
+    designation_id uuid,
+    campaign_id uuid,
+    status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','paused','cancelled')),
+    notes text CHECK (char_length(notes) <= 8000),
+    created_by_identity_id uuid NOT NULL,
+    version integer NOT NULL DEFAULT 1 CHECK (version >= 1),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, pledge_id),
+    UNIQUE (tenant_id, pledge_id, party_id),
+    FOREIGN KEY (tenant_id, party_id) REFERENCES parties(tenant_id, party_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, designation_id) REFERENCES fundraising_designations(tenant_id, designation_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, campaign_id) REFERENCES fundraising_campaigns(tenant_id, campaign_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, currency) REFERENCES fundraising_settings(tenant_id, base_currency) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, created_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT
+   )`,
+  `CREATE TABLE fundraising_gifts(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    gift_id uuid NOT NULL,
+    party_id uuid NOT NULL,
+    gift_date date NOT NULL,
+    amount_cents bigint NOT NULL CHECK (amount_cents BETWEEN 1 AND 1000000000000),
+    currency char(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    gift_type text NOT NULL CHECK (gift_type IN ('cash','in_kind','grant','fee_payment','employee_giving','sponsorship')),
+    payment_method text NOT NULL CHECK (payment_method IN ('check','cash','credit_card','ach','payroll','in_kind')),
+    gift_kind text NOT NULL DEFAULT 'one_time' CHECK (gift_kind IN ('one_time','recurring','pledge_payment','matching','planned')),
+    status text NOT NULL DEFAULT 'posted' CHECK (status IN ('posted','voided','refunded')),
+    status_reason text CHECK (char_length(status_reason) BETWEEN 1 AND 2000),
+    status_changed_at timestamptz,
+    refund_date date,
+    campaign_id uuid,
+    pledge_id uuid,
+    external_ref text CHECK (char_length(external_ref) BETWEEN 1 AND 200),
+    notes text CHECK (char_length(notes) <= 8000),
+    acknowledged_on date,
+    acknowledgement_channel text CHECK (acknowledgement_channel IN ('email','phone','meeting','post')),
+    acknowledgement_notes text CHECK (char_length(acknowledgement_notes) <= 4000),
+    idempotency_key text CHECK (char_length(idempotency_key) BETWEEN 1 AND 200),
+    request_sha256 char(64) CHECK (request_sha256 ~ '^[a-f0-9]{64}$'),
+    recorded_by_identity_id uuid NOT NULL,
+    version integer NOT NULL DEFAULT 1 CHECK (version >= 1),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, gift_id),
+    UNIQUE (tenant_id, gift_id, currency),
+    UNIQUE (tenant_id, idempotency_key),
+    FOREIGN KEY (tenant_id, party_id) REFERENCES parties(tenant_id, party_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, campaign_id) REFERENCES fundraising_campaigns(tenant_id, campaign_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, pledge_id, party_id) REFERENCES fundraising_pledges(tenant_id, pledge_id, party_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, currency) REFERENCES fundraising_settings(tenant_id, base_currency) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, recorded_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    CONSTRAINT fundraising_gifts_in_kind_matches_method CHECK ((gift_type = 'in_kind') = (payment_method = 'in_kind')),
+    CONSTRAINT fundraising_gifts_refund_date_matches_status CHECK ((status = 'refunded') = (refund_date IS NOT NULL)),
+    CONSTRAINT fundraising_gifts_reason_when_not_posted CHECK (status = 'posted' OR status_reason IS NOT NULL),
+    CONSTRAINT fundraising_gifts_pledge_is_monetary CHECK (pledge_id IS NULL OR gift_type NOT IN ('in_kind','fee_payment')),
+    CONSTRAINT fundraising_gifts_acknowledged_after_gift CHECK (acknowledged_on IS NULL OR acknowledged_on >= gift_date),
+    CONSTRAINT fundraising_gifts_acknowledgement_complete CHECK (acknowledged_on IS NOT NULL OR (acknowledgement_channel IS NULL AND acknowledgement_notes IS NULL)),
+    CONSTRAINT fundraising_gifts_refund_after_gift CHECK (refund_date IS NULL OR refund_date >= gift_date),
+    CONSTRAINT fundraising_gifts_idempotency_pair CHECK ((idempotency_key IS NULL) = (request_sha256 IS NULL))
+   )`,
+  `CREATE TABLE fundraising_gift_allocations(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    gift_id uuid NOT NULL,
+    designation_id uuid NOT NULL,
+    amount_cents bigint NOT NULL CHECK (amount_cents BETWEEN 1 AND 1000000000000),
+    currency char(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    PRIMARY KEY (tenant_id, gift_id, designation_id),
+    FOREIGN KEY (tenant_id, gift_id, currency) REFERENCES fundraising_gifts(tenant_id, gift_id, currency) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, designation_id) REFERENCES fundraising_designations(tenant_id, designation_id) ON DELETE RESTRICT
+   )`,
+  `CREATE TABLE fundraising_receipts(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    receipt_id uuid NOT NULL,
+    gift_id uuid NOT NULL,
+    party_id uuid NOT NULL,
+    status text NOT NULL DEFAULT 'prepared' CHECK (status IN ('prepared','issued','voided')),
+    receipt_number text CHECK (char_length(receipt_number) BETWEEN 1 AND 40),
+    profile_version integer NOT NULL,
+    snapshot jsonb NOT NULL CHECK (jsonb_typeof(snapshot) = 'object' AND octet_length(snapshot::text) <= 1048576),
+    snapshot_sha256 char(64) NOT NULL CHECK (snapshot_sha256 ~ '^[a-f0-9]{64}$'),
+    monetary_cents bigint NOT NULL CHECK (monetary_cents >= 0 AND monetary_cents <= 1000000000000),
+    currency char(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    issue_date date,
+    issue_channel text CHECK (issue_channel IN ('print')),
+    printed boolean NOT NULL DEFAULT false,
+    hand_signed boolean NOT NULL DEFAULT false,
+    prior_receipt_id uuid,
+    reissue_reason text CHECK (char_length(reissue_reason) BETWEEN 1 AND 2000),
+    void_reason text CHECK (char_length(void_reason) BETWEEN 1 AND 2000),
+    prepared_by_identity_id uuid NOT NULL,
+    issued_by_identity_id uuid,
+    voided_by_identity_id uuid,
+    version integer NOT NULL DEFAULT 1 CHECK (version >= 1),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, receipt_id),
+    UNIQUE (tenant_id, receipt_number),
+    UNIQUE (tenant_id, receipt_id, gift_id),
+    FOREIGN KEY (tenant_id, gift_id, currency) REFERENCES fundraising_gifts(tenant_id, gift_id, currency) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, party_id) REFERENCES parties(tenant_id, party_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, profile_version) REFERENCES fundraising_receipt_profiles(tenant_id, profile_version) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, prior_receipt_id, gift_id) REFERENCES fundraising_receipts(tenant_id, receipt_id, gift_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, prepared_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, issued_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, voided_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    CONSTRAINT fundraising_receipts_number_matches_status CHECK ((status = 'prepared') = (receipt_number IS NULL)),
+    CONSTRAINT fundraising_receipts_issued_is_printed_and_signed CHECK (status = 'prepared' OR (issue_channel = 'print' AND printed AND hand_signed AND issue_date IS NOT NULL AND issued_by_identity_id IS NOT NULL)),
+    CONSTRAINT fundraising_receipts_void_reason_matches_status CHECK ((status = 'voided') = (void_reason IS NOT NULL)),
+    CONSTRAINT fundraising_receipts_voided_by_matches_status CHECK ((status = 'voided') = (voided_by_identity_id IS NOT NULL)),
+    CONSTRAINT fundraising_receipts_reissue_reason_matches_prior CHECK ((prior_receipt_id IS NULL) = (reissue_reason IS NULL)),
+    CONSTRAINT fundraising_receipts_not_own_prior CHECK (prior_receipt_id IS NULL OR prior_receipt_id <> receipt_id)
+   )`,
+  `CREATE TABLE fundraising_events(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    event_id uuid NOT NULL,
+    target_type text NOT NULL CHECK (target_type IN ('settings','campaign','designation','pledge','gift','receipt')),
+    target_id uuid NOT NULL,
+    action text NOT NULL CHECK (char_length(action) BETWEEN 1 AND 120),
+    actor_identity_id uuid,
+    details jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(details) = 'object' AND octet_length(details::text) <= 262144),
+    at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, event_id),
+    FOREIGN KEY (tenant_id, actor_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT
+   )`,
+  // Indexes: each names the query it serves (fundraising plan sections 2, 3 and 5). All lead with tenant_id.
+  // Donor giving history and donor summary (GET /gifts?partyId, /parties/:id/summary); also the party FK child check.
+  `CREATE INDEX fundraising_gifts_party_date ON fundraising_gifts(tenant_id, party_id, gift_date DESC) INCLUDE (amount_cents, status, gift_type)`,
+  // Date-range giving totals and the gifts report dataset; covering so a posted-total scan can be index-only.
+  `CREATE INDEX fundraising_gifts_date ON fundraising_gifts(tenant_id, gift_date) INCLUDE (amount_cents, status, gift_type, campaign_id)`,
+  // Campaign totals and GET /gifts?campaignId; also the campaign FK child check.
+  `CREATE INDEX fundraising_gifts_campaign_date ON fundraising_gifts(tenant_id, campaign_id, gift_date) WHERE campaign_id IS NOT NULL`,
+  // Pledge received total and schedule (linked gifts); also the pledge FK child check.
+  `CREATE INDEX fundraising_gifts_pledge ON fundraising_gifts(tenant_id, pledge_id) WHERE pledge_id IS NOT NULL`,
+  // Legacy rule: a non-empty external reference is unique per tenant, even on voided gifts.
+  `CREATE UNIQUE INDEX fundraising_gifts_external_ref ON fundraising_gifts(tenant_id, external_ref) WHERE external_ref IS NOT NULL`,
+  // Giving summary grouped by designation; also the designation FK child check.
+  `CREATE INDEX fundraising_allocations_designation ON fundraising_gift_allocations(tenant_id, designation_id) INCLUDE (amount_cents)`,
+  `CREATE INDEX fundraising_pledges_party ON fundraising_pledges(tenant_id, party_id)`,
+  `CREATE INDEX fundraising_pledges_status_start ON fundraising_pledges(tenant_id, status, start_date)`,
+  `CREATE INDEX fundraising_designations_parent ON fundraising_designations(tenant_id, parent_designation_id)`,
+  `CREATE INDEX fundraising_designations_name ON fundraising_designations(tenant_id, name)`,
+  `CREATE INDEX fundraising_campaigns_status_start ON fundraising_campaigns(tenant_id, status, start_date)`,
+  // GET /receipts?partyId newest first; and the full receipt list of one gift (GET /gifts/:id), also the gift FK child check.
+  `CREATE INDEX fundraising_receipts_party_created ON fundraising_receipts(tenant_id, party_id, created_at DESC)`,
+  `CREATE INDEX fundraising_receipts_gift ON fundraising_receipts(tenant_id, gift_id)`,
+  // At most one issued receipt per gift, and at most one issued replacement per voided receipt (partial, so history stays).
+  `CREATE UNIQUE INDEX fundraising_receipts_one_issued_per_gift ON fundraising_receipts(tenant_id, gift_id) WHERE status = 'issued'`,
+  `CREATE UNIQUE INDEX fundraising_receipts_one_issued_per_prior ON fundraising_receipts(tenant_id, prior_receipt_id) WHERE status = 'issued'`,
+  // History of one gift, receipt or other target, newest first.
+  `CREATE INDEX fundraising_events_target ON fundraising_events(tenant_id, target_type, target_id, at DESC)`,
+  `CREATE FUNCTION wimblo_fundraising_append_only() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    BEGIN
+     RAISE EXCEPTION 'Fundraising history is append-only' USING ERRCODE = '55000';
+    END
+   $fn$`,
+  ...['fundraising_events','fundraising_receipt_profiles'].flatMap(table=>[
+   `CREATE TRIGGER ${table}_append_only BEFORE UPDATE OR DELETE ON ${table} FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_append_only()`,
+   `CREATE TRIGGER ${table}_no_truncate BEFORE TRUNCATE ON ${table} FOR EACH STATEMENT EXECUTE FUNCTION wimblo_fundraising_append_only()`
+  ]),
+  `CREATE FUNCTION wimblo_fundraising_pledge_party_immutable() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    BEGIN
+     IF NEW.party_id IS DISTINCT FROM OLD.party_id THEN
+      RAISE EXCEPTION 'A pledge donor cannot change' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_pledge_party_immutable';
+     END IF;
+     RETURN NEW;
+    END
+   $fn$`,
+  `CREATE TRIGGER fundraising_pledge_party_immutable BEFORE UPDATE OF party_id ON fundraising_pledges FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_pledge_party_immutable()`,
+  `CREATE FUNCTION wimblo_fundraising_gift_status_terminal() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    BEGIN
+     IF OLD.status <> 'posted' AND NEW.status IS DISTINCT FROM OLD.status THEN
+      RAISE EXCEPTION 'A voided or refunded gift is terminal' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_gift_status_terminal';
+     END IF;
+     RETURN NEW;
+    END
+   $fn$`,
+  `CREATE TRIGGER fundraising_gift_status_terminal BEFORE UPDATE OF status ON fundraising_gifts FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_gift_status_terminal()`,
+  `CREATE FUNCTION wimblo_fundraising_receipt_frozen() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    BEGIN
+     IF NEW.gift_id IS DISTINCT FROM OLD.gift_id OR NEW.party_id IS DISTINCT FROM OLD.party_id
+        OR NEW.prior_receipt_id IS DISTINCT FROM OLD.prior_receipt_id OR NEW.snapshot IS DISTINCT FROM OLD.snapshot
+        OR NEW.snapshot_sha256 IS DISTINCT FROM OLD.snapshot_sha256 OR NEW.monetary_cents IS DISTINCT FROM OLD.monetary_cents
+        OR NEW.currency IS DISTINCT FROM OLD.currency OR NEW.profile_version IS DISTINCT FROM OLD.profile_version THEN
+      RAISE EXCEPTION 'A receipt snapshot and the facts it was built from are frozen' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_receipt_frozen';
+     END IF;
+     IF OLD.receipt_number IS NOT NULL AND NEW.receipt_number IS DISTINCT FROM OLD.receipt_number THEN
+      RAISE EXCEPTION 'A receipt number is frozen once assigned' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_receipt_frozen';
+     END IF;
+     IF NEW.status IS DISTINCT FROM OLD.status
+        AND NOT ((OLD.status = 'prepared' AND NEW.status = 'issued') OR (OLD.status = 'issued' AND NEW.status = 'voided')) THEN
+      RAISE EXCEPTION 'Illegal receipt status transition % to %', OLD.status, NEW.status USING ERRCODE = '23514', CONSTRAINT = 'fundraising_receipt_frozen';
+     END IF;
+     RETURN NEW;
+    END
+   $fn$`,
+  `CREATE TRIGGER fundraising_receipt_frozen BEFORE UPDATE ON fundraising_receipts FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_receipt_frozen()`,
+  // Fires per changed row at COMMIT (see header). Re-checks both the old and the new gift when an allocation moves.
+  `CREATE FUNCTION wimblo_fundraising_allocations_balance() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    DECLARE
+     v_tenants uuid[];
+     v_gifts uuid[];
+     v_index integer;
+     v_amount bigint;
+     v_allocated numeric;
+     v_count integer;
+    BEGIN
+     IF TG_OP = 'DELETE' THEN
+      v_tenants := ARRAY[OLD.tenant_id];
+      v_gifts := ARRAY[OLD.gift_id];
+     ELSE
+      v_tenants := ARRAY[NEW.tenant_id];
+      v_gifts := ARRAY[NEW.gift_id];
+      IF TG_OP = 'UPDATE' THEN
+       IF OLD.tenant_id IS DISTINCT FROM NEW.tenant_id OR OLD.gift_id IS DISTINCT FROM NEW.gift_id THEN
+        v_tenants := v_tenants || OLD.tenant_id;
+        v_gifts := v_gifts || OLD.gift_id;
+       END IF;
+      END IF;
+     END IF;
+     FOR v_index IN 1..array_length(v_gifts, 1) LOOP
+      SELECT g.amount_cents INTO v_amount FROM public.fundraising_gifts g WHERE g.tenant_id = v_tenants[v_index] AND g.gift_id = v_gifts[v_index];
+      IF NOT FOUND THEN CONTINUE; END IF;
+      SELECT COALESCE(sum(a.amount_cents), 0), count(*) INTO v_allocated, v_count
+       FROM public.fundraising_gift_allocations a WHERE a.tenant_id = v_tenants[v_index] AND a.gift_id = v_gifts[v_index];
+      IF v_count < 1 OR v_count > 100 OR v_allocated <> v_amount THEN
+       RAISE EXCEPTION 'Gift allocations must be 1 to 100 lines that add up to the gift amount' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_gift_allocations_balance';
+      END IF;
+     END LOOP;
+     RETURN NULL;
+    END
+   $fn$`,
+  `CREATE CONSTRAINT TRIGGER fundraising_allocations_sum AFTER INSERT OR UPDATE OR DELETE ON fundraising_gift_allocations DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_allocations_balance()`,
+  `CREATE CONSTRAINT TRIGGER fundraising_gifts_allocation_sum AFTER INSERT OR UPDATE OF amount_cents ON fundraising_gifts DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_allocations_balance()`,
+  ...[
+   'fundraising_settings','fundraising_receipt_profiles','fundraising_receipt_counters','fundraising_campaigns','fundraising_designations',
+   'fundraising_pledges','fundraising_gifts','fundraising_gift_allocations','fundraising_receipts','fundraising_events'
+  ].flatMap(table=>[
+   `ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`,
+   `ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`,
+   `CREATE POLICY ${table}_tenant_isolation ON ${table} USING (tenant_id = wimblo_current_tenant()) WITH CHECK (tenant_id = wimblo_current_tenant())`
+  ]),
+  // Report datasets 'gifts' and 'pledges'. Same expand pattern as migration 18; the column CHECK from migration 16 has the
+  // PostgreSQL default name crm_saved_reports_dataset_check.
+  `ALTER TABLE crm_saved_reports ADD CONSTRAINT crm_saved_reports_dataset_expand_check CHECK (dataset IN ('parties','leads','opportunities','tasks','activities','gifts','pledges')) NOT VALID`,
+  `ALTER TABLE crm_saved_reports VALIDATE CONSTRAINT crm_saved_reports_dataset_expand_check`,
+  `ALTER TABLE crm_saved_reports DROP CONSTRAINT crm_saved_reports_dataset_check`,
+  `ALTER TABLE crm_saved_reports RENAME CONSTRAINT crm_saved_reports_dataset_expand_check TO crm_saved_reports_dataset_check`,
+  // No membership pack exists, so a nonprofit could never enable fundraising. Packs already enabled are unaffected.
+  `UPDATE wimblo_platform.module_catalog SET dependencies = '["core"]'::jsonb, updated_at = now() WHERE module_key = 'fundraising'`
  ])
 ]);
 
@@ -987,6 +1427,7 @@ export function planMigrations(applied=[],list=MIGRATIONS){
  return {currentVersion:rows.length,targetVersion:list.length,pending:list.slice(rows.length)};
 }
 
+export const MIGRATION_LOCK_TIMEOUT_SQL="SET LOCAL lock_timeout = '3s'";
 const GLOBAL_FORCED_RLS_BACKFILLS=new Set([9,15]);
 const migrationRequiresRlsBypass=entry=>GLOBAL_FORCED_RLS_BACKFILLS.has(entry.version)||entry.statements.some(statement=>/FORCE ROW LEVEL SECURITY|SECURITY DEFINER/.test(statement));
 
@@ -1012,6 +1453,9 @@ export async function applyMigrations(session,{list=MIGRATIONS,dryRun=false}={})
   if(migrationRequiresRlsBypass(entry))await assertMigrationOwnerCanBypassRls(session);
   await session.query('BEGIN');
   try{
+   // First statement of every migration transaction: a DDL statement queued behind a long reader would otherwise
+   // block every later query on that table. Fail fast instead; the transaction rolls back and can be retried.
+   await session.query(MIGRATION_LOCK_TIMEOUT_SQL);
    for(const statement of entry.statements)await session.query(statement);
    await session.query(`INSERT INTO ${MIGRATION_LEDGER_TABLE}(version,name,checksum) VALUES($1,$2,$3)`,[entry.version,entry.name,entry.checksum]);
    await session.query('COMMIT');

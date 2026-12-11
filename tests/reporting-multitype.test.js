@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {buildReportCatalog,runCustomReport,inspectReportSourceFields} from '../src/reportEngine.js';
+import {buildReportCatalog,runCustomReport,inspectReportSourceFields} from '../server/reportEngine.js';
 const data=()=>({constituents:[{id:'one',name:'One person',type:'Individual',additionalTypes:['Alumni','Employee','Staff']},{id:'two',name:'Legacy employee',type:'Employee'},{id:'three',name:'Business',type:'Business',additionalTypes:['Foundation']}],gifts:[{id:'gift',constituentId:'one',amount:10001,type:'Employee giving',method:'Payroll',status:'Posted',date:'2026-09-13',allocations:[]}],designations:[],campaigns:[]});
 const def=patch=>({name:'Category report',entity:'constituents',columns:['name','type','constituentCategories','employeeCategory'],...patch});
 test('category reports use one row per identity and keep primary type separate from effective membership',()=>{

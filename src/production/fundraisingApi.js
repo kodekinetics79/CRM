@@ -1,0 +1,102 @@
+// Client for /api/fundraising. Every real route wraps its body ({settings}, {gifts,nextCursor,asOf}, {gift}, {summary}...),
+// so this module unwraps in one place and the screens never touch the envelope. It never makes a request itself: it only
+// calls the injected `client.request`, which is the production client or the offline synthetic client.
+
+const allows=(module,action)=>Array.isArray(module?.capabilities)?module.capabilities.includes(action):module?.capabilities?.[action]===true;
+const STAFF=['owner','admin','staff'],ADMIN=['owner','admin'],FROZEN=['suspended','retiring'];
+
+// What the signed-in member may do. Writes need the pack's write capability, the core pack's write capability (the server
+// checks both), a staff-or-above role, and a pack that is not suspended or retiring. Refund, settings and the receipt profile
+// are owner/admin only.
+export function fundraisingAccess(modules=[],role=null){
+  const pack=modules.find(item=>item.code==='fundraising'),core=modules.find(item=>item.code==='core');
+  const canRead=allows(pack,'read')&&allows(core,'read'),state=pack?.state??null,suspended=canRead&&FROZEN.includes(state);
+  const canWrite=canRead&&!suspended&&allows(pack,'write')&&allows(core,'write')&&STAFF.includes(role);
+  return {
+    canRead,canWrite,canAdmin:canWrite&&ADMIN.includes(role),canExport:canRead&&allows(pack,'export'),
+    suspended,readOnly:canRead&&!canWrite,state,role,isAdminRole:ADMIN.includes(role)
+  };
+}
+
+export function describeFundraisingError(error){
+  const status=error?.status??0,message=typeof error?.message==='string'?error.message:'';
+  if(error?.name==='AbortError')return {kind:'aborted',message:'',status};
+  if(status===409)return {kind:'conflict',message:'This record changed, or setup changed, since it was loaded. Reload to see the current data.',status};
+  if(status===403){
+    if(/recent authentication/i.test(message))return {kind:'reauth',message:'Confirm your identity by signing in again, then retry.',status};
+    if(error?.code==='MODULE_UNAVAILABLE')return {kind:'unavailable',message:'Fundraising is not available for this organization.',status};
+    return {kind:'forbidden',message:'You do not have access.',status};
+  }
+  if(status===404)return {kind:'not-found',message:'That record was not found.',status};
+  if(status===400)return {kind:'invalid',message:message||'The request was not accepted.',status};
+  if(error?.code==='NETWORK_ERROR')return {kind:'network',message:message||'The workspace could not be reached.',status};
+  return {kind:'error',message:message||'Something went wrong.',status};
+}
+
+const query=values=>{
+  const params=new URLSearchParams();
+  for(const [key,value] of Object.entries(values||{}))if(value!==undefined&&value!==null&&value!=='')params.set(key,String(value));
+  const text=params.toString();
+  return text?`?${text}`:'';
+};
+const PAGE=100,MAX_PAGES=20;
+
+export function createFundraisingApi(client){
+  const get=(path,values,options={})=>client.request(`/fundraising${path}${query(values)}`,options);
+  const send=(method,path,body,options={})=>client.request(`/fundraising${path}`,{method,body,...options});
+  async function listAll(path,key,values,options){
+    const all=[];
+    for(let page=0;page<MAX_PAGES;page++){
+      const result=await get(path,{...values,limit:PAGE,offset:page*PAGE},options),items=result[key]||[];
+      all.push(...items);
+      if(items.length<PAGE)break;
+    }
+    return all;
+  }
+  return Object.freeze({
+    getSettings:async options=>(await get('/settings',null,options)).settings,
+    saveSettings:async(body,options)=>(await send('PUT','/settings',body,options)).settings,
+
+    listCampaigns:async(values,options)=>(await get('/campaigns',values,options)).campaigns||[],
+    listAllCampaigns:(values,options)=>listAll('/campaigns','campaigns',values,options),
+    createCampaign:async(body,options)=>(await send('POST','/campaigns',body,options)).campaign,
+    updateCampaign:async(id,body,options)=>(await send('PATCH',`/campaigns/${id}`,body,options)).campaign,
+
+    listDesignations:async(values,options)=>(await get('/designations',values,options)).designations||[],
+    listAllDesignations:(values,options)=>listAll('/designations','designations',values,options),
+    createDesignation:async(body,options)=>(await send('POST','/designations',body,options)).designation,
+    updateDesignation:async(id,body,options)=>(await send('PATCH',`/designations/${id}`,body,options)).designation,
+
+    async listGifts(values,options){
+      const result=await get('/gifts',values,options);
+      return {gifts:result.gifts||[],nextCursor:result.nextCursor??null,asOf:result.asOf??null};
+    },
+    async getGift(id,options){
+      const result=await get(`/gifts/${id}`,null,options);
+      return {gift:result.gift,events:result.events||[],receipts:result.receipts||[]};
+    },
+    // The Idempotency-Key header is mandatory; the caller owns the key so a retry can reuse it.
+    createGift:async(body,idempotencyKey,options={})=>(await send('POST','/gifts',body,{...options,headers:{'Idempotency-Key':idempotencyKey}})).gift,
+    correctGift:async(id,body,options)=>(await send('POST',`/gifts/${id}/corrections`,body,options)).gift,
+    voidGift:async(id,body,options)=>(await send('POST',`/gifts/${id}/void`,body,options)).gift,
+    refundGift:async(id,body,options)=>(await send('POST',`/gifts/${id}/refund`,body,options)).gift,
+    acknowledgeGift:async(id,body,options)=>(await send('POST',`/gifts/${id}/acknowledgement`,body,options)).gift,
+
+    listPledges:async(values,options)=>(await get('/pledges',values,options)).pledges||[],
+    getPledge:async(id,values,options)=>(await get(`/pledges/${id}`,values,options)).pledge,
+    createPledge:async(body,options)=>(await send('POST','/pledges',body,options)).pledge,
+    updatePledge:async(id,body,options)=>(await send('PATCH',`/pledges/${id}`,body,options)).pledge,
+
+    donorSummary:async(partyId,values,options)=>(await get(`/parties/${partyId}/summary`,values,options)).summary,
+    givingSummary:async(values,options)=>(await get('/summary',values,options)).summary,
+
+    getReceiptProfile:async options=>(await get('/receipt-profile',null,options)).profile??null,
+    approveReceiptProfile:async(body,options)=>(await send('POST','/receipt-profile',body,options)).profile,
+    listReceipts:async(values,options)=>(await get('/receipts',values,options)).receipts||[],
+    getReceipt:async(id,options)=>(await get(`/receipts/${id}`,null,options)).receipt,
+    prepareReceipt:async(body,options)=>(await send('POST','/receipts',body,options)).receipt,
+    issueReceipt:async(id,body,options)=>(await send('POST',`/receipts/${id}/issue`,body,options)).receipt,
+    voidReceipt:async(id,body,options)=>(await send('POST',`/receipts/${id}/void`,body,options)).receipt,
+    reissueReceipt:async(id,body,options)=>(await send('POST',`/receipts/${id}/reissue`,body,options)).receipt
+  });
+}

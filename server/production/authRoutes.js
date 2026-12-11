@@ -10,7 +10,7 @@ export function requireIdentitySession(sessionService,{allowUnverifiedMfa=true}=
 }
 export function requireTenantSession(sessionService){return requireIdentitySession(sessionService,{allowUnverifiedMfa:false});}
 export function requireCsrf(sessionService,appOrigin){
- return (req,res,next)=>{try{if(req.get('Origin')!==appOrigin)return forbidden('The request origin was refused.');if(!sessionService.verifyCsrf(req.productionSession,req.get('X-CSRF-Token')))return forbidden('CSRF verification failed.');next();}catch(error){next(error);}};
+ return (req,res,next)=>{try{if(res.locals)res.locals.denial='csrf';if(req.get('Origin')!==appOrigin)return forbidden('The request origin was refused.');if(!sessionService.verifyCsrf(req.productionSession,req.get('X-CSRF-Token')))return forbidden('CSRF verification failed.');if(res.locals)delete res.locals.denial;next();}catch(error){next(error);}};
 }
 export function requireRecentAuthentication(sessionService){return(req,res,next)=>{try{if(!sessionService.isRecent(req.productionSession))return forbidden('Recent authentication is required.');next();}catch(error){next(error);}};}
 
