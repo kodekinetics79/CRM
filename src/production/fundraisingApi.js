@@ -97,6 +97,21 @@ export function createFundraisingApi(client){
     prepareReceipt:async(body,options)=>(await send('POST','/receipts',body,options)).receipt,
     issueReceipt:async(id,body,options)=>(await send('POST',`/receipts/${id}/issue`,body,options)).receipt,
     voidReceipt:async(id,body,options)=>(await send('POST',`/receipts/${id}/void`,body,options)).receipt,
-    reissueReceipt:async(id,body,options)=>(await send('POST',`/receipts/${id}/reissue`,body,options)).receipt
+    reissueReceipt:async(id,body,options)=>(await send('POST',`/receipts/${id}/reissue`,body,options)).receipt,
+
+    // Annual employee receipts. The preview body is bare on the real route; a wrapped {preview} is tolerated.
+    async previewAnnualReceipt(values,options){
+      const result=await get('/annual-receipts/preview',values,options),body=result?.preview??result;
+      return {...body,eligible:body?.eligible||[],blockers:body?.blockers||[]};
+    },
+    async listAnnualReceipts(values,options){
+      const result=await get('/annual-receipts',values,options);
+      return {annualReceipts:result.annualReceipts||[],nextCursor:result.nextCursor??null};
+    },
+    getAnnualReceipt:async(id,options)=>(await get(`/annual-receipts/${id}`,null,options)).annualReceipt,
+    prepareAnnualReceipt:async(body,options)=>(await send('POST','/annual-receipts',body,options)).annualReceipt,
+    issueAnnualReceipt:async(id,body,options)=>(await send('POST',`/annual-receipts/${id}/issue`,body,options)).annualReceipt,
+    voidAnnualReceipt:async(id,body,options)=>(await send('POST',`/annual-receipts/${id}/void`,body,options)).annualReceipt,
+    reissueAnnualReceipt:async(id,body,options)=>(await send('POST',`/annual-receipts/${id}/reissue`,body,options)).annualReceipt
   });
 }

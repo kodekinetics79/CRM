@@ -214,6 +214,7 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
       if(row.status!=='posted')conflict('Only posted gifts can be corrected.');
       const {rows:issued}=await session.query(`/*fr-receipt:issued*/ SELECT 1 AS ok FROM fundraising_receipts WHERE tenant_id=$1 AND gift_id=$2 AND status='issued' LIMIT 1`,[tenant,giftId]);
       if(issued.length)conflict('This gift has an issued receipt. Void the receipt before correcting the gift.');
+      await refuseIfInIssuedAnnualReceipt(session,tenant,giftId);
       const allocations=await loadAllocations(session,tenant,[giftId]),current=currentOf(row,allocations),plan=rules.planCorrection(current,patch);
       const {after,changedFields}=plan,changed=name=>changedFields.includes(name);
       if(changed('partyId'))await requireParty(session,tenant,after.partyId);
@@ -240,6 +241,13 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
   }
 
   // Void, refund and acknowledgement share one guarded UPDATE shape: lock, check, write with the version guard, then record the event.
+  // A gift inside an issued annual receipt is frozen: correcting, voiding or refunding it would silently change what the donor was told.
+  async function refuseIfInIssuedAnnualReceipt(session,tenant,giftId){
+    const {rows:annual}=await session.query(
+      `/*fr-annual-receipt:issued*/ SELECT 1 AS ok FROM fundraising_annual_receipts WHERE tenant_id=$1 AND status='issued' AND annual_receipt_id IN (SELECT annual_receipt_id FROM fundraising_annual_receipt_gifts WHERE tenant_id=$1 AND gift_id=$2) LIMIT 1`,
+      [tenant,giftId]);
+    if(annual.length)conflict('This gift is part of an issued annual receipt. Void the annual receipt first.');
+  }
   async function changeStatus(input,{action,transition,extra=()=>({})}){
     const {tenant,actor}=ids(input),giftId=assertUuid(input.giftId,'Gift ID'),expected=rules.expectedVersion(input.expectedVersion);
     const reason=rules.requireReason(input.reason),details=extra();
@@ -247,6 +255,7 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
       await requireActiveMembership(session,tenant,actor);
       const row=await lockGift(session,tenant,giftId,expected);
       rules.assertGiftTransition(row.status,transition);
+      await refuseIfInIssuedAnnualReceipt(session,tenant,giftId);
       if(transition==='refunded')rules.assertRefundDate(details.refundDate,row.gift_date,today());
       const stamp=now(),{rows:[updated]}=await session.query(
         `/*fr-gift:status*/ UPDATE fundraising_gifts SET status=$3,status_reason=$4,status_changed_at=$5::timestamptz,refund_date=$6::date,version=version+1,updated_at=$5::timestamptz

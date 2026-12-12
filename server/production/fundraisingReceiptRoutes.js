@@ -30,10 +30,32 @@ const listSchema=z.object({
   status:z.enum(['prepared','issued','voided']).optional(),partyId:uuid.optional(),giftId:uuid.optional(),limit:z.string().regex(/^\d{1,3}$/).optional()
 }).strict();
 
+// Annual employee receipts (migration 24). Same strictness: no tenant, actor, number, status or gift list is ever accepted from the client.
+const year=z.string().regex(/^\d{4}$/).transform(Number).refine(value=>value>=1900&&value<=9998,'Use a four-digit calendar year.');
+const currency=z.string().regex(/^[A-Z]{3}$/);
+const annualPreviewSchema=z.object({partyId:uuid,calendarYear:year,currency:currency.optional()}).strict();
+const annualListSchema=z.object({
+  status:z.enum(['prepared','issued','voided']).optional(),partyId:uuid.optional(),calendarYear:year.optional(),limit:z.string().regex(/^\d{1,3}$/).optional(),
+  cursor:z.string().regex(/^[A-Za-z0-9_-]{1,1000}$/).optional()
+}).strict();
+const annualPrepareSchema=z.object({partyId:uuid,calendarYear:z.number().int().min(1900).max(9998),currency:currency.optional(),profileVersion:version}).strict();
+const annualIssueSchema=z.object({
+  expectedVersion:version,preparationDigest:z.string().regex(/^[a-f0-9]{64}$/),issueDate:day,channel:z.literal('print'),printed:z.literal(true),handSigned:z.literal(true)
+}).strict();
+const annualReissueSchema=z.object({expectedVersion:version,reason:text,profileVersion:version}).strict();
+const ANNUAL_METHODS=['previewAnnualReceipt','prepareAnnualReceipt','listAnnualReceipts','getAnnualReceipt','issueAnnualReceipt','voidAnnualReceipt','reissueAnnualReceipt'];
+
 const parse=(schema,value,message='Request is invalid.')=>{
   const result=schema.safeParse(value);
   if(!result.success)persistenceFail(PERSISTENCE_CODES.INVALID,message);
   return result.data;
+};
+const parseAnnualList=query=>{
+  const {limit,...rest}=parse(annualListSchema,query??{},'Annual receipt query is invalid.');
+  if(limit===undefined)return rest;
+  const take=Number(limit);
+  if(take<1||take>100)persistenceFail(PERSISTENCE_CODES.INVALID,'Limit must be between 1 and 100.');
+  return {...rest,limit:take};
 };
 const parseId=value=>parse(uuid,value,'Receipt ID must be a UUID.');
 const parseList=query=>{
@@ -46,10 +68,13 @@ const parseList=query=>{
 // Tenant, role and actor identity come from the authenticated session only; bodies and queries can never supply them.
 const context=req=>({tenantId:req.productionSession.tenantId,actorRole:req.productionSession.membership.role,actorIdentityId:req.productionSession.identityId});
 
-export function installFundraisingReceiptRoutes(router,{receiptService,guards}={}){
+export function installFundraisingReceiptRoutes(router,{receiptService,annualReceiptService,guards}={}){
   if(!router||typeof router.get!=='function'||typeof router.post!=='function')throw new TypeError('Fundraising receipt routes require an Express router.');
   for(const method of ['getReceiptProfile','approveReceiptProfile','listReceipts','getReceipt','prepareReceipt','issueReceipt','voidReceipt','reissueReceipt']){
     if(!receiptService||typeof receiptService[method]!=='function')throw new TypeError(`Fundraising receipt routes require receiptService.${method}.`);
+  }
+  if(annualReceiptService!==undefined)for(const method of ANNUAL_METHODS){
+    if(!annualReceiptService||typeof annualReceiptService[method]!=='function')throw new TypeError(`Fundraising receipt routes require annualReceiptService.${method}.`);
   }
   if(!guards||!Array.isArray(guards.read)||!guards.read.length||typeof guards.write!=='function')throw new TypeError('Fundraising receipt routes require guards.read and guards.write(roles).');
   const read=guards.read;
@@ -73,5 +98,25 @@ export function installFundraisingReceiptRoutes(router,{receiptService,guards}={
     const receiptId=parseId(req.params.receiptId);
     res.status(201).json({receipt:await receiptService.reissueReceipt({...parse(reissueSchema,req.body),receiptId,...context(req)})});
   });
+  if(annualReceiptService){
+    const parseAnnualId=value=>parse(uuid,value,'Annual receipt ID must be a UUID.');
+    // The static preview route is registered before the id route so that "preview" is never read as an id.
+    router.get('/annual-receipts/preview',...read,async(req,res)=>res.json(await annualReceiptService.previewAnnualReceipt({...parse(annualPreviewSchema,req.query??{},'Annual receipt preview query is invalid.'),...context(req)})));
+    router.get('/annual-receipts',...read,async(req,res)=>res.json(await annualReceiptService.listAnnualReceipts({...parseAnnualList(req.query),...context(req)})));
+    router.get('/annual-receipts/:annualReceiptId',...read,async(req,res)=>res.json({annualReceipt:await annualReceiptService.getAnnualReceipt({annualReceiptId:parseAnnualId(req.params.annualReceiptId),...context(req)})}));
+    router.post('/annual-receipts',...staff,async(req,res)=>res.status(201).json({annualReceipt:await annualReceiptService.prepareAnnualReceipt({...parse(annualPrepareSchema,req.body),...context(req)})}));
+    router.post('/annual-receipts/:annualReceiptId/issue',...staff,async(req,res)=>{
+      const annualReceiptId=parseAnnualId(req.params.annualReceiptId);
+      res.json({annualReceipt:await annualReceiptService.issueAnnualReceipt({...parse(annualIssueSchema,req.body),annualReceiptId,...context(req)})});
+    });
+    router.post('/annual-receipts/:annualReceiptId/void',...staff,async(req,res)=>{
+      const annualReceiptId=parseAnnualId(req.params.annualReceiptId);
+      res.json({annualReceipt:await annualReceiptService.voidAnnualReceipt({...parse(voidSchema,req.body),annualReceiptId,...context(req)})});
+    });
+    router.post('/annual-receipts/:annualReceiptId/reissue',...staff,async(req,res)=>{
+      const annualReceiptId=parseAnnualId(req.params.annualReceiptId);
+      res.status(201).json({annualReceipt:await annualReceiptService.reissueAnnualReceipt({...parse(annualReissueSchema,req.body),annualReceiptId,...context(req)})});
+    });
+  }
   return router;
 }

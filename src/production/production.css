@@ -136,3 +136,16 @@
 @media (max-width:900px){.gr-agenda-item{padding:.6rem .75rem}}
 @media (max-width:700px){.gr-agenda-item button{justify-self:stretch}}
 @media (forced-colors:active){.gr-agenda-item{border:2px solid CanvasText}}
+.reports-workspace h1{margin:.2rem 0;font-size:1.5em}
+.reports-workspace h2{font-size:1.17em;margin:.2rem 0}
+/* fundraising annual employee receipts: check form, eligibility answer, register and print layout. Tokens only; status is text plus a glyph */
+.fr-annual{display:grid;gap:.9rem;margin-top:1.6rem;border-top:1px solid var(--line);padding-top:1rem}
+.fr-annual-form{max-width:36rem}
+.fr-annual-preview{min-height:1.4em;display:grid;gap:.6rem}
+.fr-annual-preview p{margin:0}
+.fr-annual-blockers{margin:0;padding-left:1.2rem;display:grid;gap:.3rem}
+.fr-annual-gifts tfoot th,.fr-annual-gifts tfoot td{border-top:2px solid var(--ink);font-weight:600}
+.fr-annual>.fr-actions{align-items:center}
+@media (max-width:700px){.fr-annual-form{max-width:none}}
+@media (forced-colors:active){.fr-annual{border-top-color:CanvasText}.fr-annual-gifts tfoot th,.fr-annual-gifts tfoot td{border-top-color:CanvasText}}
+@media print{.fr-annual-receipt{border:0;padding:0;max-width:none}.fr-annual-gifts{break-inside:auto}.fr-annual-gifts tr{break-inside:avoid}}

@@ -1662,6 +1662,159 @@ export const MIGRATIONS=Object.freeze([
   `ALTER TABLE crm_saved_reports VALIDATE CONSTRAINT crm_saved_reports_dataset_expand_check`,
   `ALTER TABLE crm_saved_reports DROP CONSTRAINT crm_saved_reports_dataset_check`,
   `ALTER TABLE crm_saved_reports RENAME CONSTRAINT crm_saved_reports_dataset_expand_check TO crm_saved_reports_dataset_check`
+ ]),
+ // Migration 24: annual employee receipts (docs/superpowers/plans/2026-12-11-annual-employee-receipts.md). Expand-only: two new tenant
+ // tables, three trigger functions. No existing table is altered and no row is written. fundraising_receipts.gift_id is NOT NULL and
+ // names one gift, so a receipt covering many gifts cannot live there; it gets its own table and shares only the number counter.
+ //  * One annual receipt = one party, one calendar year, one currency. The gifts it covers are append-only rows in
+ //    fundraising_annual_receipt_gifts; the snapshot, totals and gift_count are frozen at insert (guard trigger) and the totals are
+ //    re-proved against the gift rows when the receipt is issued.
+ //  * Status prepared|issued|voided. A prepared receipt may be voided (a discarded draft keeps a NULL number); a number exists
+ //    exactly from issue on. Only one issued receipt per (party, year, currency).
+ //  * Every trigger is an immediate BEFORE row trigger, never deferred: a deferred failure at COMMIT is an ambiguous commit. The
+ //    service-level locking (receipt, then its gifts FOR UPDATE in gift_id order) is the primary guard; the triggers are the backstop.
+ //  * Trigger functions are SECURITY INVOKER with a fixed search_path, so RLS applies to every read they make. They raise 23514 with a
+ //    CONSTRAINT name (INVALID in the API). No explicit CHECK name equals an inline column CHECK's automatic <table>_<column>_check
+ //    name (PostgreSQL would refuse the whole migration with 42710).
+ //  * Every key and index leads with tenant_id; both tables have forced RLS with the _tenant_isolation policy. No DELETE is granted.
+ //  * Deliberately unindexed foreign keys: memberships (actor columns), profile versions and prior_receipt_id; no code path deletes a
+ //    referenced row, so a RESTRICT check never runs. New tables are empty, so plain CREATE INDEX takes no meaningful lock.
+ migration(24,'fundraising-annual-receipts',[
+  `CREATE TABLE fundraising_annual_receipts(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    annual_receipt_id uuid NOT NULL,
+    party_id uuid NOT NULL,
+    calendar_year integer NOT NULL CHECK (calendar_year BETWEEN 1900 AND 9998),
+    currency char(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    status text NOT NULL DEFAULT 'prepared' CHECK (status IN ('prepared','issued','voided')),
+    receipt_number text CHECK (char_length(receipt_number) BETWEEN 1 AND 40),
+    profile_version integer NOT NULL,
+    snapshot jsonb NOT NULL CHECK (jsonb_typeof(snapshot) = 'object' AND octet_length(snapshot::text) <= 1048576),
+    snapshot_sha256 char(64) NOT NULL CHECK (snapshot_sha256 ~ '^[a-f0-9]{64}$'),
+    monetary_cents bigint NOT NULL CHECK (monetary_cents BETWEEN 0 AND 1000000000000),
+    gift_count integer NOT NULL CHECK (gift_count BETWEEN 1 AND 10000),
+    issue_date date,
+    issue_channel text CHECK (issue_channel IN ('print')),
+    printed boolean NOT NULL DEFAULT false,
+    hand_signed boolean NOT NULL DEFAULT false,
+    prior_receipt_id uuid,
+    reissue_reason text CHECK (char_length(reissue_reason) BETWEEN 1 AND 2000),
+    void_reason text CHECK (char_length(void_reason) BETWEEN 1 AND 2000),
+    prepared_by_identity_id uuid NOT NULL,
+    issued_by_identity_id uuid,
+    voided_by_identity_id uuid,
+    version integer NOT NULL DEFAULT 1 CHECK (version >= 1),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, annual_receipt_id),
+    UNIQUE (tenant_id, receipt_number),
+    UNIQUE (tenant_id, annual_receipt_id, party_id, calendar_year, currency),
+    FOREIGN KEY (tenant_id, party_id) REFERENCES parties(tenant_id, party_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, profile_version) REFERENCES fundraising_receipt_profiles(tenant_id, profile_version) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, prior_receipt_id, party_id, calendar_year, currency) REFERENCES fundraising_annual_receipts(tenant_id, annual_receipt_id, party_id, calendar_year, currency) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, prepared_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, issued_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, voided_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    CONSTRAINT fundraising_annual_receipts_number_matches_status CHECK ((status = 'prepared' AND receipt_number IS NULL) OR (status = 'issued' AND receipt_number IS NOT NULL) OR status = 'voided'),
+    CONSTRAINT fundraising_annual_receipts_issued_is_printed_and_signed CHECK (receipt_number IS NULL OR (issue_channel = 'print' AND printed AND hand_signed AND issue_date IS NOT NULL AND issued_by_identity_id IS NOT NULL)),
+    CONSTRAINT fundraising_annual_receipts_number_matches_issue_date CHECK ((receipt_number IS NULL) = (issue_date IS NULL)),
+    CONSTRAINT fundraising_annual_receipts_void_reason_matches_status CHECK ((status = 'voided') = (void_reason IS NOT NULL)),
+    CONSTRAINT fundraising_annual_receipts_voided_by_matches_status CHECK ((status = 'voided') = (voided_by_identity_id IS NOT NULL)),
+    CONSTRAINT fundraising_annual_receipts_reissue_reason_matches_prior CHECK ((prior_receipt_id IS NULL) = (reissue_reason IS NULL)),
+    CONSTRAINT fundraising_annual_receipts_not_own_prior CHECK (prior_receipt_id IS NULL OR prior_receipt_id <> annual_receipt_id)
+   )`,
+  `CREATE TABLE fundraising_annual_receipt_gifts(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    annual_receipt_id uuid NOT NULL,
+    gift_id uuid NOT NULL,
+    amount_cents bigint NOT NULL CHECK (amount_cents BETWEEN 1 AND 1000000000000),
+    currency char(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    PRIMARY KEY (tenant_id, annual_receipt_id, gift_id),
+    FOREIGN KEY (tenant_id, annual_receipt_id) REFERENCES fundraising_annual_receipts(tenant_id, annual_receipt_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, gift_id, currency) REFERENCES fundraising_gifts(tenant_id, gift_id, currency) ON DELETE RESTRICT
+   )`,
+  // Indexes: each names the query it serves. All lead with tenant_id.
+  // At most one issued annual receipt per party, calendar year and currency (partial, so voided history stays).
+  `CREATE UNIQUE INDEX fundraising_annual_receipts_one_issued ON fundraising_annual_receipts(tenant_id, party_id, calendar_year, currency) WHERE status = 'issued'`,
+  // GET /annual-receipts?partyId&calendarYear, the eligibility and duplicate pre-checks of prepare; also the party FK child check.
+  `CREATE INDEX fundraising_annual_receipts_party_year ON fundraising_annual_receipts(tenant_id, party_id, calendar_year, created_at DESC)`,
+  // GET /annual-receipts keyset-less newest-first list (optionally filtered by status).
+  `CREATE INDEX fundraising_annual_receipts_created ON fundraising_annual_receipts(tenant_id, created_at DESC, annual_receipt_id DESC)`,
+  // "Is this gift in an annual receipt": gift correct/void/refund freeze checks, individual receipt prepare/issue exclusion, the issue overlap backstop; also the gift FK child check.
+  `CREATE INDEX fundraising_annual_receipt_gifts_gift ON fundraising_annual_receipt_gifts(tenant_id, gift_id)`,
+  `CREATE FUNCTION wimblo_fundraising_annual_receipt_frozen() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    BEGIN
+     IF NEW.annual_receipt_id IS DISTINCT FROM OLD.annual_receipt_id OR NEW.party_id IS DISTINCT FROM OLD.party_id OR NEW.calendar_year IS DISTINCT FROM OLD.calendar_year
+        OR NEW.currency IS DISTINCT FROM OLD.currency OR NEW.prior_receipt_id IS DISTINCT FROM OLD.prior_receipt_id OR NEW.snapshot IS DISTINCT FROM OLD.snapshot
+        OR NEW.snapshot_sha256 IS DISTINCT FROM OLD.snapshot_sha256 OR NEW.monetary_cents IS DISTINCT FROM OLD.monetary_cents OR NEW.gift_count IS DISTINCT FROM OLD.gift_count
+        OR NEW.profile_version IS DISTINCT FROM OLD.profile_version THEN
+      RAISE EXCEPTION 'An annual receipt snapshot and the facts it was built from are frozen' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_annual_receipt_frozen';
+     END IF;
+     IF NEW.receipt_number IS DISTINCT FROM OLD.receipt_number AND (OLD.receipt_number IS NOT NULL OR NOT (OLD.status = 'prepared' AND NEW.status = 'issued')) THEN
+      RAISE EXCEPTION 'An annual receipt number is set only by issuing the receipt and is frozen once assigned' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_annual_receipt_frozen';
+     END IF;
+     IF OLD.receipt_number IS NOT NULL AND (NEW.issue_channel IS DISTINCT FROM OLD.issue_channel OR NEW.printed IS DISTINCT FROM OLD.printed OR NEW.hand_signed IS DISTINCT FROM OLD.hand_signed) THEN
+      RAISE EXCEPTION 'An annual receipt issue channel and signature facts are frozen once issued' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_annual_receipt_frozen';
+     END IF;
+     IF OLD.issue_date IS NOT NULL AND (NEW.issue_date IS DISTINCT FROM OLD.issue_date OR NEW.issued_by_identity_id IS DISTINCT FROM OLD.issued_by_identity_id) THEN
+      RAISE EXCEPTION 'An annual receipt issue date and issuer are frozen once issued' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_annual_receipt_frozen';
+     END IF;
+     IF NEW.status IS DISTINCT FROM OLD.status AND NOT ((OLD.status = 'prepared' AND NEW.status IN ('issued','voided')) OR (OLD.status = 'issued' AND NEW.status = 'voided')) THEN
+      RAISE EXCEPTION 'Illegal annual receipt status transition % to %', OLD.status, NEW.status USING ERRCODE = '23514', CONSTRAINT = 'fundraising_annual_receipt_frozen';
+     END IF;
+     RETURN NEW;
+    END
+   $fn$`,
+  `CREATE TRIGGER fundraising_annual_receipts_frozen BEFORE UPDATE ON fundraising_annual_receipts FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_annual_receipt_frozen()`,
+  // Backstop for the service-level locking: runs inside the issuing UPDATE, so a violation is a normal 23514 and never an ambiguous commit.
+  `CREATE FUNCTION wimblo_fundraising_annual_receipt_issue_guard() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    DECLARE
+     v_count bigint;
+     v_total numeric;
+    BEGIN
+     IF EXISTS (SELECT 1 FROM public.fundraising_annual_receipt_gifts mine JOIN public.fundraising_annual_receipt_gifts other ON other.tenant_id = mine.tenant_id AND other.gift_id = mine.gift_id AND other.annual_receipt_id <> mine.annual_receipt_id JOIN public.fundraising_annual_receipts r ON r.tenant_id = other.tenant_id AND r.annual_receipt_id = other.annual_receipt_id AND r.status = 'issued' WHERE mine.tenant_id = NEW.tenant_id AND mine.annual_receipt_id = NEW.annual_receipt_id)
+        OR EXISTS (SELECT 1 FROM public.fundraising_annual_receipt_gifts mine JOIN public.fundraising_receipts i ON i.tenant_id = mine.tenant_id AND i.gift_id = mine.gift_id AND i.status = 'issued' WHERE mine.tenant_id = NEW.tenant_id AND mine.annual_receipt_id = NEW.annual_receipt_id) THEN
+      RAISE EXCEPTION 'A gift is already covered by another issued receipt' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_annual_receipts_gift_overlap_check';
+     END IF;
+     SELECT count(*), COALESCE(sum(g.amount_cents), 0) INTO v_count, v_total FROM public.fundraising_annual_receipt_gifts g WHERE g.tenant_id = NEW.tenant_id AND g.annual_receipt_id = NEW.annual_receipt_id;
+     IF v_count <> NEW.gift_count OR v_total <> NEW.monetary_cents THEN
+      RAISE EXCEPTION 'The gifts of an annual receipt must match its count and total' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_annual_receipts_totals_check';
+     END IF;
+     RETURN NEW;
+    END
+   $fn$`,
+  `CREATE TRIGGER fundraising_annual_receipts_issue_guard BEFORE UPDATE OF status ON fundraising_annual_receipts FOR EACH ROW WHEN (OLD.status = 'prepared' AND NEW.status = 'issued') EXECUTE FUNCTION wimblo_fundraising_annual_receipt_issue_guard()`,
+  // Every gift row is checked when it is inserted: receipt still prepared, and the gift is a posted payroll employee gift of the same party, year, currency and amount.
+  `CREATE FUNCTION wimblo_fundraising_annual_gift_guard() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    DECLARE
+     v_receipt record;
+     v_gift record;
+    BEGIN
+     SELECT r.status, r.party_id, r.calendar_year, r.currency INTO v_receipt FROM public.fundraising_annual_receipts r WHERE r.tenant_id = NEW.tenant_id AND r.annual_receipt_id = NEW.annual_receipt_id;
+     IF NOT FOUND THEN
+      RETURN NEW;
+     END IF;
+     IF v_receipt.status <> 'prepared' THEN
+      RAISE EXCEPTION 'Gifts can only be added to a prepared annual receipt' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_annual_receipt_gifts_prepared_check';
+     END IF;
+     SELECT g.party_id, g.gift_date, g.currency, g.status, g.gift_type, g.payment_method, g.amount_cents INTO v_gift FROM public.fundraising_gifts g WHERE g.tenant_id = NEW.tenant_id AND g.gift_id = NEW.gift_id;
+     IF NOT FOUND THEN
+      RETURN NEW;
+     END IF;
+     IF v_gift.party_id <> v_receipt.party_id OR extract(year FROM v_gift.gift_date) <> v_receipt.calendar_year OR v_gift.currency <> v_receipt.currency OR NEW.currency <> v_receipt.currency
+        OR v_gift.status <> 'posted' OR v_gift.gift_type <> 'employee_giving' OR v_gift.payment_method <> 'payroll' OR v_gift.amount_cents <> NEW.amount_cents THEN
+      RAISE EXCEPTION 'The gift is not an eligible payroll gift of this recipient, year and currency' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_annual_receipt_gifts_eligible_check';
+     END IF;
+     RETURN NEW;
+    END
+   $fn$`,
+  `CREATE TRIGGER fundraising_annual_receipt_gifts_guard BEFORE INSERT ON fundraising_annual_receipt_gifts FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_annual_gift_guard()`,
+  `CREATE TRIGGER fundraising_annual_receipt_gifts_append_only BEFORE UPDATE OR DELETE ON fundraising_annual_receipt_gifts FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_append_only()`,
+  `CREATE TRIGGER fundraising_annual_receipt_gifts_no_truncate BEFORE TRUNCATE ON fundraising_annual_receipt_gifts FOR EACH STATEMENT EXECUTE FUNCTION wimblo_fundraising_append_only()`,
+  ...['fundraising_annual_receipts','fundraising_annual_receipt_gifts'].flatMap(table=>[
+   `ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`,
+   `ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`,
+   `CREATE POLICY ${table}_tenant_isolation ON ${table} USING (tenant_id = wimblo_current_tenant()) WITH CHECK (tenant_id = wimblo_current_tenant())`
+  ])
  ])
 ]);
 

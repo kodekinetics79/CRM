@@ -8,7 +8,7 @@ import {CAPABILITY_CATALOG} from '../server/production/moduleService.js';
 
 const NAME='fundraising-pack-v1';
 const VERSION=22;
-const LATEST=23;
+const LATEST=24;
 const squash=sql=>sql.replace(/\s+/g,' ').trim();
 const migration=()=>MIGRATIONS.find(entry=>entry.name===NAME);
 const statements=()=>migration().statements.map(squash);
@@ -75,15 +75,16 @@ test('the fundraising migration is version 22, history is checksum-pinned except
  assert.equal(SCHEMA_VERSION,LATEST);
  assert.deepEqual(MIGRATIONS.map(entry=>entry.version),Array.from({length:LATEST},(_,index)=>index+1));
  assert.equal(MIGRATIONS[VERSION-1].name,NAME);
- assert.equal(MIGRATIONS.at(-1).name,'grants-pack-v1');
+ assert.equal(MIGRATIONS[22].name,'grants-pack-v1');
+ assert.equal(MIGRATIONS.at(-1).name,'fundraising-annual-receipts');
  assert.equal(MIGRATIONS.filter(entry=>entry.name===NAME).length,1);
  assert.equal(migration().version,VERSION);
  // Migration 20 comes from another change set that may still be edited, so it is deliberately left out of the pin.
  const history=MIGRATIONS.filter(entry=>entry.version<=21&&entry.version!==20).map(entry=>entry.checksum);
  assert.equal(history.length,20);
  assert.equal(createHash('sha256').update(history.join('\n')).digest('hex'),'fdcc83485339042c7e7ea015f6bcd726fee4246e31fb047ca29f05539153b952');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,21))).pending.map(entry=>entry.version),[VERSION,LATEST],'a v21 database upgrades by applying this migration and then the grants migration');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,19))).pending.map(entry=>entry.version),[20,21,VERSION,LATEST]);
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,21))).pending.map(entry=>entry.version),[VERSION,23,LATEST],'a v21 database upgrades by applying this migration, then the grants and annual receipt migrations');
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,19))).pending.map(entry=>entry.version),[20,21,VERSION,23,LATEST]);
 });
 
 test('exactly ten fundraising tables are created, in dependency order, with the contracted column names',()=>{

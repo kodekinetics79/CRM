@@ -23,7 +23,12 @@ const gifts=[
   gift(2,{partyId:MORGAN,giftDate:'2026-10-03',amountCents:12500,paymentMethod:'credit_card',campaignId:U(10)},[[U(1),12500]]),
   gift(3,{partyId:MORGAN,giftDate:'2026-11-02',amountCents:50000,paymentMethod:'ach',giftKind:'pledge_payment',pledgeId:U(40)},[[U(3),50000]]),
   gift(4,{partyId:ATLAS,giftDate:'2025-12-10',amountCents:100000,paymentMethod:'check'},[[U(1),100000]]),
-  gift(5,{partyId:ATLAS,giftDate:'2026-09-01',amountCents:7500,paymentMethod:'cash',status:'voided',statusReason:'Duplicate entry',version:2},[[U(1),7500]])
+  gift(5,{partyId:ATLAS,giftDate:'2026-09-01',amountCents:7500,paymentMethod:'cash',status:'voided',statusReason:'Duplicate entry',version:2},[[U(1),7500]]),
+  // Payroll giving by one synthetic employee (a person), the basis of the two annual employee receipts below.
+  gift(6,{partyId:MORGAN,giftDate:'2025-03-31',amountCents:20000,giftType:'employee_giving',paymentMethod:'payroll'},[[U(1),20000]]),
+  gift(7,{partyId:MORGAN,giftDate:'2025-09-30',amountCents:20050,giftType:'employee_giving',paymentMethod:'payroll'},[[U(1),20050]]),
+  gift(8,{partyId:MORGAN,giftDate:'2026-03-31',amountCents:25000,giftType:'employee_giving',paymentMethod:'payroll'},[[U(1),25000]]),
+  gift(9,{partyId:MORGAN,giftDate:'2026-09-30',amountCents:25025,giftType:'employee_giving',paymentMethod:'payroll'},[[U(1),25025]])
 ];
 const schedule=[['2026-10-01',30000,30000,'Received'],['2026-11-01',30000,20000,'Overdue'],['2026-12-01',30000,0,'Scheduled'],['2027-01-01',30000,0,'Scheduled']]
   .map(([dueDate,amountCents,receivedCents,status])=>({dueDate,amountCents,receivedCents,balanceCents:amountCents-receivedCents,status}));
@@ -43,6 +48,22 @@ const first=gifts[0],snapshot={
 };
 const receipts=[{receiptId:U(50),giftId:first.giftId,partyId:ATLAS,status:'issued',receiptNumber:'SYN-00000001',profileVersion:1,snapshot,snapshotSha256:'0123456789abcdef'.repeat(4),monetaryCents:first.amountCents,
   currency:'USD',issueDate:'2026-08-16',channel:'print',priorReceiptId:null,voidReason:null,version:2,createdAt:'2026-08-15T15:00:00.000Z'}];
+const annualSnapshotOf=(giftNumbers,calendarYear,preparedAt)=>{
+  const rows=giftNumbers.map(number=>gifts.find(item=>item.giftId===U(20+number))),totalCents=rows.reduce((sum,row)=>sum+row.amountCents,0);
+  return {kind:'annual_employee',profile,recipient:{partyId:MORGAN,displayName:'Morgan Rivera (Synthetic)'},calendarYear,currency:'USD',giftCount:rows.length,totalCents,
+    gifts:rows.map(({giftId,giftDate,amountCents})=>({giftId,giftDate,amountCents})).sort((a,b)=>a.giftId.localeCompare(b.giftId)),preparedAt};
+};
+const annualReceipt=(fields,giftNumbers,calendarYear,preparedAt)=>{
+  const snapshot=annualSnapshotOf(giftNumbers,calendarYear,preparedAt);
+  return {partyId:MORGAN,partyName:'Morgan Rivera (Synthetic)',calendarYear,currency:'USD',receiptNumber:null,profileVersion:1,snapshot,monetaryCents:snapshot.totalCents,giftCount:snapshot.giftCount,
+    issueDate:null,priorReceiptId:null,voidReason:null,...fields,gifts:snapshot.gifts.map(row=>({...row,currency:'USD'})),
+    events:[{eventId:`${fields.annualReceiptId}-1`,targetType:'receipt',targetId:fields.annualReceiptId,action:'receipt.prepared',actorIdentityId:IDENTITY,details:{receiptKind:'annual'},at:preparedAt},
+      ...(fields.status==='issued'?[{eventId:`${fields.annualReceiptId}-2`,targetType:'receipt',targetId:fields.annualReceiptId,action:'receipt.issued',actorIdentityId:IDENTITY,details:{receiptKind:'annual'},at:`${fields.issueDate}T09:00:00.000Z`}]:[])]};
+};
+const annualReceipts=[
+  annualReceipt({annualReceiptId:U(60),status:'issued',receiptNumber:'SYN-00000002',snapshotSha256:'89abcdef01234567'.repeat(4),issueDate:'2026-01-15',version:2,createdAt:'2026-01-10T15:00:00.000Z'},[6,7],2025,'2026-01-10T15:00:00.000Z'),
+  annualReceipt({annualReceiptId:U(61),status:'prepared',snapshotSha256:'fedcba9876543210'.repeat(4),version:1,createdAt:'2026-11-20T15:00:00.000Z'},[8,9],2026,'2026-11-20T15:00:00.000Z')
+];
 const eventsOf=item=>[
   {eventId:`${item.giftId}-1`,targetType:'gift',targetId:item.giftId,action:'gift.created',actorIdentityId:IDENTITY,details:{},at:item.createdAt},
   ...(item.acknowledgement?[{eventId:`${item.giftId}-2`,
@@ -53,7 +74,7 @@ const eventsOf=item=>[
 
 export const SYNTHETIC_FUNDRAISING={
   settings:{configured:true,baseCurrency:'USD',fiscalYearStartMonth:START_MONTH,acknowledgementTaskEnabled:false,version:1,createdAt:'2026-08-01T12:00:00.000Z',updatedAt:'2026-08-01T12:00:00.000Z'},
-  designations,campaigns,gifts,pledges,profile,receipts,asOf:AS_OF
+  designations,campaigns,gifts,pledges,profile,receipts,annualReceipts,asOf:AS_OF
 };
 
 const fiscalLabel=(date)=>{const [year,month]=date.split('-').map(Number),start=month>=START_MONTH?year:year-1;return `${start}–${start+1}`;};
@@ -114,7 +135,33 @@ export function syntheticFundraisingResponse(data,verb,path,query){
   if(path==='/receipts')return {receipts:data.receipts.filter(item=>(!query.get('status')||item.status===query.get('status'))&&(!query.get('giftId')||item.giftId===query.get('giftId')))};
   const receiptMatch=path.match(/^\/receipts\/([^/]+)$/);
   if(receiptMatch){const item=data.receipts.find(entry=>entry.receiptId===receiptMatch[1]);if(!item)throw Object.assign(new Error('Receipt not found.'),{status:404});return {receipt:item};}
+  if(path==='/annual-receipts/preview')return annualPreview(data,query);
+  if(path==='/annual-receipts'){
+    const matching=data.annualReceipts.filter(item=>(!query.get('status')||item.status===query.get('status'))&&(!query.get('partyId')||item.partyId===query.get('partyId'))
+      &&(!query.get('calendarYear')||item.calendarYear===Number(query.get('calendarYear')))).sort((a,b)=>b.createdAt.localeCompare(a.createdAt)||a.annualReceiptId.localeCompare(b.annualReceiptId));
+    const limit=Math.min(100,Number(query.get('limit')||25)),offset=Number(query.get('cursor')||0),items=matching.slice(offset,offset+limit).map(({gifts:_gifts,events:_events,...item})=>item);
+    return {annualReceipts:items,nextCursor:offset+items.length<matching.length?String(offset+items.length):null};
+  }
+  const annualMatch=path.match(/^\/annual-receipts\/([^/]+)$/);
+  if(annualMatch){const item=data.annualReceipts.find(entry=>entry.annualReceiptId===annualMatch[1]);if(!item)throw Object.assign(new Error('Annual receipt not found.'),{status:404});return {annualReceipt:item};}
   throw Object.assign(new Error('Synthetic evaluation route is unavailable.'),{status:404,code:'NOT_FOUND'});
+}
+
+// What the eligibility check would answer: the year's posted payroll gifts per currency, plus a blocker for an active annual receipt.
+function annualPreview(data,query){
+  const partyId=query.get('partyId'),calendarYear=Number(query.get('calendarYear')),currency=query.get('currency');
+  const matching=data.gifts.filter(item=>item.status==='posted'&&item.giftType==='employee_giving'&&item.paymentMethod==='payroll'
+    &&item.partyId===partyId&&item.giftDate.startsWith(`${calendarYear}-`)&&(!currency||item.currency===currency));
+  const eligible=[...new Set(matching.map(item=>item.currency))].sort().map(code=>{
+    const rows=matching.filter(item=>item.currency===code);
+    return {currency:code,giftCount:rows.length,totalCents:rows.reduce((sum,row)=>sum+row.amountCents,0)};
+  });
+  const blockers=[];
+  if(!eligible.length)blockers.push({code:'NO_ELIGIBLE_GIFTS',message:'No posted payroll gifts were found for this employee in that year.'});
+  for(const item of data.annualReceipts.filter(entry=>entry.partyId===partyId&&entry.calendarYear===calendarYear&&entry.status!=='voided'&&(!currency||entry.currency===currency)))
+    blockers.push(item.status==='issued'?{code:'ANNUAL_RECEIPT_ISSUED',message:'An annual receipt is already issued for this year; void it first.'}
+      :{code:'ANNUAL_RECEIPT_PREPARED',message:'An annual receipt is already prepared for this year; issue or void it first.'});
+  return {partyId,calendarYear,eligible,blockers};
 }
 
 // Report builder answers for the offline evaluation: the same dataset and field names as the server, over the synthetic rows.

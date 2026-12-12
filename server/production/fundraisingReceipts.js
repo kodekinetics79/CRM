@@ -218,6 +218,15 @@ export function createFundraisingReceiptService({tenantPool,moduleService,clock=
     if(!row)notFound('Gift was not found.');
     return mapGift(row);
   }
+  // A gift inside a prepared or issued annual receipt is receipted there; the individual flow refuses it so one gift is never receipted twice.
+  async function refuseIfInAnnualReceipt(session,tenant,giftId){
+    const {rows:[covered]}=await session.query(
+      `/*receipt:annual-for-gift*/ SELECT annual_receipt_id FROM fundraising_annual_receipts
+       WHERE tenant_id=$1 AND status IN ('prepared','issued') AND annual_receipt_id IN (SELECT annual_receipt_id FROM fundraising_annual_receipt_gifts WHERE tenant_id=$1 AND gift_id=$2) LIMIT 1`,
+      [tenant,giftId]
+    );
+    if(covered)conflict('This gift is part of an annual receipt. Void that annual receipt before receipting the gift individually.');
+  }
   // Everything after the profile and gift lock: eligibility and the deterministic snapshot.
   async function deriveSnapshot(session,tenant,{request,gift,profile}){
     if(gift.status!=='posted'||gift.giftType==='fee_payment')conflict('Receipts require posted non-fee source gifts. Voids and fees are excluded.');
@@ -315,6 +324,7 @@ export function createFundraisingReceiptService({tenantPool,moduleService,clock=
       await requireActiveMembership(session,tenant,actor);
       const profile=await requireCurrentProfile(session,tenant,request.profileVersion);
       const gift=await lockGift(session,tenant,request.giftId,'share');
+      await refuseIfInAnnualReceipt(session,tenant,gift.giftId);
       const snapshot=await deriveSnapshot(session,tenant,{request,gift,profile});
       const receipt=await insertPrepared(session,tenant,{snapshot,gift,actor});
       await appendEvent(session,{tenant,targetId:receipt.receiptId,action:'receipt.prepared',actor,details:{giftId:gift.giftId,profileVersion:profile.profileVersion,monetaryCents:snapshot.monetaryCents,snapshotSha256:receipt.snapshotSha256}});
@@ -359,6 +369,7 @@ export function createFundraisingReceiptService({tenantPool,moduleService,clock=
         [tenant,row.gift_id]
       );
       if(active)conflict('This gift already has an active issued receipt. Void it before issuing another.');
+      await refuseIfInAnnualReceipt(session,tenant,row.gift_id);
       // Numbering: created on first use inside this transaction; the increment commits or rolls back with the issue.
       await session.query(
         `/*counter:ensure*/ INSERT INTO fundraising_receipt_counters(tenant_id,prefix,next_number) VALUES($1,'R-',1) ON CONFLICT (tenant_id) DO NOTHING`,
@@ -424,6 +435,7 @@ export function createFundraisingReceiptService({tenantPool,moduleService,clock=
       const gift=await lockGift(session,tenant,unlocked.gift_id,'share');
       const prior=await readReceiptRow(session,tenant,receiptId,{tag:'receipt:lock',lock:true});
       if(prior.status!=='voided')conflict('Void the issued original receipt before preparing a replacement.');
+      await refuseIfInAnnualReceipt(session,tenant,gift.giftId);
       const {rows:[taken]}=await session.query(
         `/*receipt:issued-replacement*/ SELECT receipt_id FROM fundraising_receipts WHERE tenant_id=$1 AND prior_receipt_id=$2 AND status='issued' LIMIT 1`,
         [tenant,receiptId]

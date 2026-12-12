@@ -46,6 +46,7 @@ function fakeDb(overrides={}){
         return rows(list.map(receiptOut));
       }
       case 'receipt:active-for-gift':{const r=[...state.receipts.values()].find(x=>x.gift_id===v[1]&&x.status==='issued');return rows(r?[{receipt_id:r.receipt_id,receipt_number:r.receipt_number}]:[]);}
+      case 'receipt:annual-for-gift':{const a=(state.annualCover??[]).find(x=>x.giftId===v[1]&&['prepared','issued'].includes(x.status));return rows(a?[{annual_receipt_id:a.annualReceiptId}]:[]);}
       case 'receipt:issued-replacement':{const r=[...state.receipts.values()].find(x=>x.prior_receipt_id===v[1]&&x.status==='issued');return rows(r?[{receipt_id:r.receipt_id}]:[]);}
       case 'counter:ensure':if(!state.counter)state.counter={prefix:'R-',next_number:1};return {rows:[],rowCount:0};
       case 'counter:next':{const was=state.counter.next_number;state.counter.next_number+=1;return rows([{prefix:state.counter.prefix,assigned_number:String(was)}]);}
@@ -107,7 +108,7 @@ const code=expected=>error=>{assert.equal(error.code,expected,`expected ${expect
 test('prepare builds a deterministic snapshot in one transaction with the contract SQL order',async()=>{
   const {db,service}=setup();
   const receipt=await prepare(service);
-  assert.deepEqual(db.tags(),['membership:active','profile:latest','gift:lock','allocation:list','party:get','receipt:insert','event:insert']);
+  assert.deepEqual(db.tags(),['membership:active','profile:latest','gift:lock','receipt:annual-for-gift','allocation:list','party:get','receipt:insert','event:insert']);
   assert.equal(db.calls[0].sql,'BEGIN');assert.equal(db.calls.at(-1).sql,'COMMIT');
   assert.match(db.calls.find(c=>c.tag==='gift:lock').sql,/FOR SHARE/);
   assert.equal(receipt.status,'prepared');assert.equal(receipt.receiptNumber,null);assert.equal(receipt.issueDate,null);assert.equal(receipt.channel,null);
@@ -171,7 +172,7 @@ test('full lifecycle: prepare, issue with a gapless number, void, reissue, issue
   const prepared=await prepare(service);
   const mark=db.mark();
   const issued=await service.issueReceipt(issueInput(prepared));
-  assert.deepEqual(db.since(mark).filter(c=>c.tag).map(c=>c.tag),['membership:active','receipt:get','gift:lock','receipt:lock','profile:latest','allocation:list','party:get','receipt:active-for-gift','counter:ensure','counter:next','receipt:issue','event:insert']);
+  assert.deepEqual(db.since(mark).filter(c=>c.tag).map(c=>c.tag),['membership:active','receipt:get','gift:lock','receipt:lock','profile:latest','allocation:list','party:get','receipt:active-for-gift','receipt:annual-for-gift','counter:ensure','counter:next','receipt:issue','event:insert']);
   assert.match(db.since(mark).find(c=>c.tag==='gift:lock').sql,/FOR UPDATE/);
   assert.match(db.since(mark).find(c=>c.tag==='receipt:lock').sql,/FOR UPDATE/);
   assert.equal(issued.status,'issued');assert.equal(issued.receiptNumber,'R-00000001');assert.equal(issued.issueDate,'2026-12-10');assert.equal(issued.channel,'print');assert.equal(issued.version,2);
@@ -189,7 +190,7 @@ test('full lifecycle: prepare, issue with a gapless number, void, reissue, issue
 
   const mark2=db.mark();
   const replacement=await service.reissueReceipt({...base(),receiptId:prepared.receiptId,reason:'Corrected name',profileVersion:1,...cashExtras});
-  assert.deepEqual(db.since(mark2).filter(c=>c.tag).map(c=>c.tag),['membership:active','receipt:get','gift:lock','receipt:lock','receipt:issued-replacement','profile:latest','allocation:list','party:get','receipt:insert','event:insert']);
+  assert.deepEqual(db.since(mark2).filter(c=>c.tag).map(c=>c.tag),['membership:active','receipt:get','gift:lock','receipt:lock','receipt:annual-for-gift','receipt:issued-replacement','profile:latest','allocation:list','party:get','receipt:insert','event:insert']);
   assert.equal(replacement.status,'prepared');assert.equal(replacement.priorReceiptId,prepared.receiptId);
   const reissueInsert=db.since(mark2).find(c=>c.tag==='receipt:insert');
   assert.equal(reissueInsert.values[9],prepared.receiptId);assert.equal(reissueInsert.values[10],'Corrected name');
@@ -512,4 +513,31 @@ test('a failed write rolls back events and counter together',async()=>{
   assert.equal(db.state.events.length,eventsBefore);
   assert.equal(db.state.counter===null||db.state.counter.next_number===1,true);
   assert.equal(db.calls.at(-1).sql,'ROLLBACK');
+});
+
+test('a gift covered by a prepared or issued annual receipt cannot be receipted individually: prepare, issue and reissue all refuse before drawing a number',async()=>{
+  const {db,service}=setup();
+  const first=await prepare(service);
+  const issued=await service.issueReceipt(issueInput(first));
+  const voided=await service.voidReceipt({...base(),receiptId:issued.receiptId,expectedVersion:issued.version,reason:'Test'});
+  const second=await prepare(service,{});
+  const annualReceiptId=randomUUID();
+  for(const status of ['prepared','issued']){
+    db.state.annualCover=[{annualReceiptId,giftId:GIFT,status}];
+    const mark=db.mark();
+    await assert.rejects(()=>prepare(service),code(PERSISTENCE_CODES.CONFLICT));
+    assert.equal(db.since(mark).some(c=>c.tag==='receipt:insert'),false,`prepare refuses before inserting (${status})`);
+    const mark2=db.mark();
+    await assert.rejects(()=>service.issueReceipt(issueInput(second)),code(PERSISTENCE_CODES.CONFLICT));
+    assert.equal(db.since(mark2).some(c=>c.tag==='counter:next'||c.tag==='receipt:issue'),false,`issue refuses before a number is drawn (${status})`);
+    const mark3=db.mark();
+    await assert.rejects(()=>service.reissueReceipt({...base(),receiptId:voided.receiptId,reason:'Test',profileVersion:1,...cashExtras}),code(PERSISTENCE_CODES.CONFLICT));
+    assert.equal(db.since(mark3).some(c=>c.tag==='receipt:insert'),false,`reissue refuses before inserting (${status})`);
+  }
+  db.state.annualCover=[{annualReceiptId,giftId:GIFT,status:'voided'}];
+  await prepare(service);
+  const check=db.calls.find(c=>c.tag==='receipt:annual-for-gift');
+  assert.deepEqual(check.values,[T,GIFT]);
+  assert.match(check.sql,/status IN \('prepared','issued'\)/);
+  assert.doesNotMatch(check.sql,/\bJOIN\b/);
 });

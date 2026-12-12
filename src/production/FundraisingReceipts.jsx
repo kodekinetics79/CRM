@@ -1,4 +1,5 @@
 import React,{useMemo,useState} from 'react';
+import FundraisingAnnualReceipts,{AnnualReceiptDetail} from './FundraisingAnnualReceipts.jsx';
 import {ReceiptIssueDialog,ReceiptPrepareDialog,ReceiptVoidDialog} from './FundraisingReceiptDialogs.jsx';
 import {selectField} from './FundraisingFields.jsx';
 import ReceiptPrintView from './ReceiptPrintView.jsx';
@@ -10,13 +11,14 @@ import {formatMoney} from './fundraisingMoney.js';
 // Receipt register plus the print view. Prepared receipts are reviewed here, then issued (printed and hand-signed) or voided.
 export default function FundraisingReceipts({client,access,currency,locale,seed=null,today}){
   const api=useMemo(()=>createFundraisingApi(client),[client]);
-  const [status,setStatus]=useState(''),[selectedId,setSelectedId]=useState(null),[dialog,setDialog]=useState(null);
+  const [status,setStatus]=useState(''),[selectedId,setSelectedId]=useState(null),[dialog,setDialog]=useState(null),[annualId,setAnnualId]=useState(null);
   const resource=useResource(signal=>api.listReceipts({status,limit:100},{signal}),[client,status],seed?.receipts);
   const profile=useResource(signal=>api.getReceiptProfile({signal}),[client],seed&&'profile' in seed?seed.profile:undefined);
   const gate=resourceGate(resource,{loading:'Opening receipts…'}),receipts=resource.data||[],selected=receipts.find(item=>item.receiptId===selectedId)||null,money=cents=>formatMoney(cents,currency,locale);
   const close=()=>setDialog(null),reload=()=>{setDialog(null);resource.reload();};
   const done=updated=>{setDialog(null);if(updated?.receiptId)setSelectedId(updated.receiptId);resource.reload();};
   const writable=access.canWrite;
+  if(annualId)return <AnnualReceiptDetail client={client} access={access} locale={locale} today={today} annualReceiptId={annualId} seed={seed?.annualDetail} onBack={()=>setAnnualId(null)} onOpen={setAnnualId}/>;
   if(selected)return <section className="fr-receipts" aria-label="Receipt">
     <div className="fr-actions fr-no-print"><button type="button" className="prod-secondary" onClick={()=>setSelectedId(null)}>Back to receipts</button>
       {writable&&selected.status==='prepared'?<button type="button" onClick={()=>setDialog('issue')}>Issue receipt</button>:null}
@@ -49,5 +51,6 @@ export default function FundraisingReceipts({client,access,currency,locale,seed=
           <td><button type="button" className="prod-secondary" aria-label={`View receipt ${item.receiptNumber||'prepared '+item.createdAt?.slice(0,10)}`}
              onClick={()=>setSelectedId(item.receiptId)}>View receipt</button></td></tr>)}</tbody>
       </table></div>)}
+    <FundraisingAnnualReceipts client={client} access={access} locale={locale} today={today} seed={seed} hasProfile={profile.status==='ready'&&Boolean(profile.data)} onOpen={setAnnualId}/>
   </section>;
 }

@@ -240,7 +240,7 @@ function buildSystem({role='staff',modules=modulesFor()}={}){
     ['fr-gift:insert',[gift]],['fr-allocation:insert',[]],['fr-event:insert',[]],['fr-gift:allocations',[{gift_id:giftId,designation_id:designationId,amount_cents:'10000',currency:'USD'}]],['fr-gift:active-receipts',[]],
     ['fr-gift:list',[gift]],['fr-gift:get',[gift]],['fr-gift:events',[]],['fr-gift:receipts',[]],['fr-pledge:open',[]],
     ['fr-summary:donor',[{lifetime_cents:'0',gift_count:0,first_gift_date:null,last_gift_date:null,largest_gift_cents:'0',current_cents:'0',previous_cents:'0'}]],
-    ['fr-gift:lock',[gift]],['fr-receipt:issued',[]],['fr-gift:status',[{...gift,status:'voided',status_reason:'duplicate',version:2}]]
+    ['fr-gift:lock',[gift]],['fr-receipt:issued',[]],['fr-annual-receipt:issued',[]],['fr-gift:status',[{...gift,status:'voided',status_reason:'duplicate',version:2}]]
   ];
   const session={async query(sql,values=[]){
     const text=String(sql).trim();calls.push({sql:text,values});

@@ -67,9 +67,21 @@ The full rule set is section 2 of the plan. The items marked (code) were checked
 - Acknowledgement job: the task id equals the job id, so a retry finds its own task and reports `replayed: true` (code: `fundraisingJobs.js`). Suppressed, with no task, when the gift is missing, not posted, already acknowledged, or the recorder is no longer an active member.
 - Tenant isolation: forced row-level security on all ten tables plus an explicit `tenant_id` predicate in every statement (code: `fundraisingRepository.js` header comment and migration 22).
 
+## Annual employee receipts (migration 24)
+
+One receipt per employee (party), calendar year and currency, covering that person's posted payroll gifts (`giftType` `employee_giving`, payment method `payroll`) dated inside the year. Code: `server/production/fundraisingAnnualReceipts.js`, routes in `fundraisingReceiptRoutes.js`, tables `fundraising_annual_receipts` and `fundraising_annual_receipt_gifts`.
+
+- Lifecycle is the individual receipt lifecycle: prepare (frozen snapshot plus SHA-256, gift list stored in `fundraising_annual_receipt_gifts`), issue (print and hand-sign both confirmed, issue date nonfuture and on or after the last gift date), void, reissue. A prepared receipt may also be voided (it keeps a null number), which is how a stale draft is discarded.
+- Numbers come from the same per-tenant counter and series as individual receipts (`R-00000001`), so the series stays gapless across both kinds.
+- A gift can be in at most one prepared or issued receipt of either kind. The individual flow refuses a gift in a prepared or issued annual receipt, annual preview reports blockers (and prepare refuses) for gifts already in an individual or annual receipt, and gift correction, void and refund are refused while the gift is in an issued annual receipt (void the annual receipt first). The database backs this with an issue-time trigger (overlap and totals checks) and a partial unique index on issued receipts per party, year and currency.
+- Limits: one currency per receipt, at most 10,000 gifts, snapshot at most 1 MB. The preparation digest sent on issue is the receipt's `snapshotSha256`; issue re-derives the gift set and refuses with a conflict if it changed.
+- Routes under `/api/fundraising`, read for any fundraising reader and write for owner, admin and staff: `GET /annual-receipts/preview`, `GET /annual-receipts`, `GET /annual-receipts/:annualReceiptId`, `POST /annual-receipts`, `POST /annual-receipts/:annualReceiptId/issue`, `.../void`, `.../reissue`.
+- Deviation from the plan: there is no Employee category rule; eligibility is the gift type and payment method above, because the gift model has no employee category.
+- Verification status: unit tests cover the service, routes and migration text. `tests/integration/production-fundraising-annual-receipts-postgres.test.js` is wired into `verify:postgres-boundaries` but has never been run against a real PostgreSQL server, so the migration, its triggers and the upgrade from version 23 are unproven there.
+
 ## Deferred (not in v1)
 
-Annual employee receipts, recurring gifts and recurring-gift processing, hosted checkout and any payment provider, peer-to-peer fundraising, soft credits, tributes, matching-gift tracking, partial refunds, gift import (including from the legacy evaluator), receipt email and PDF, multi-currency and exchange rates, and a dedicated fundraising CSV export. The user interface is outside this document; a test file for it exists (`tests/production-fundraising-ui.test.js`) but the UI was not examined here.
+Recurring gifts and recurring-gift processing, hosted checkout and any payment provider, peer-to-peer fundraising, soft credits, tributes, matching-gift tracking, partial refunds, gift import (including from the legacy evaluator), receipt email and PDF, multi-currency and exchange rates, and a dedicated fundraising CSV export. The user interface is outside this document; a test file for it exists (`tests/production-fundraising-ui.test.js`) but the UI was not examined here.
 
 ## Verification status
 

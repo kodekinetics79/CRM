@@ -22,6 +22,7 @@ import {installFundraisingRoutes} from './fundraisingRoutes.js';
 import {createFundraisingSummary} from './fundraisingSummary.js';
 import {createFundraisingReceiptService} from './fundraisingReceipts.js';
 import {installFundraisingReceiptRoutes} from './fundraisingReceiptRoutes.js';
+import {createAnnualReceiptService} from './fundraisingAnnualReceipts.js';
 import {createGrantsRepository} from './grantsRepository.js';
 import {createGrantsService,giftReaderFor} from './grantsService.js';
 import {installGrantsRoutes} from './grantsRoutes.js';
@@ -64,7 +65,7 @@ function defaultServices({config,controlPool,tenantPool,clock}){
   grantsRepository,
   // Grants reads gifts only through the fundraising service (which authorizes fundraising itself); without it, links are forbidden and reconciliation is unavailable.
   grantsService:createGrantsService({repository:grantsRepository,moduleService,giftReader:giftReaderFor(fundraisingService),summary:createGrantsSummary({tenantPool,moduleService,clock:()=>new Date(nowMs(clock))}),clock:()=>new Date(nowMs(clock))}),
-  fundraisingReceiptInstaller:(router,{guards})=>installFundraisingReceiptRoutes(router,{receiptService:createFundraisingReceiptService({tenantPool,moduleService,clock:()=>new Date(nowMs(clock))}),guards}),
+  fundraisingReceiptInstaller:(router,{guards})=>installFundraisingReceiptRoutes(router,{receiptService:createFundraisingReceiptService({tenantPool,moduleService,clock:()=>new Date(nowMs(clock))}),annualReceiptService:createAnnualReceiptService({tenantPool,moduleService,clock:()=>new Date(nowMs(clock))}),guards}),
   crmService:createCrmService({repository:crmRepository,moduleService,memberDirectory:identityService}),
   crmReportingService:createCrmReportingService({tenantPool,moduleService,clock:()=>new Date(nowMs(clock))}),
   crmImportService:createCrmImportService({tenantPool,moduleService,reconciliationSecret:derivedSecret(config.sessionSecret,'crm-import-reconciliation'),clock:()=>new Date(nowMs(clock))})

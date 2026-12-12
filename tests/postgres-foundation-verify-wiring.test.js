@@ -58,3 +58,9 @@ test('the step group asserts the behaviours it is titled for',()=>{
  assert.match(source,/'fundraising'/,'the fundraising module must be enabled for the test tenant');
  assert.match(source,/getGift\(tenantB,/,'tenant B must try to read the first tenant gift');
 });
+
+test('the verifier follows SCHEMA_VERSION instead of a hardcoded migration number (a stale literal fails the real-database run for the wrong reason)',()=>{
+ assert.doesNotMatch(source,/currentVersion===\d+/,'compare currentVersion with SCHEMA_VERSION');
+ assert.doesNotMatch(source,/SCHEMA_VERSION===\d+/,'do not pin SCHEMA_VERSION to a literal');
+ assert.doesNotMatch(source,/versions 1 through \d+/,'name the step from SCHEMA_VERSION');
+});

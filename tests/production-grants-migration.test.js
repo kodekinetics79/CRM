@@ -68,17 +68,18 @@ const functionBody=name=>statements().find(sql=>sql.startsWith(`CREATE FUNCTION 
 const checkNames=name=>describe(name).keys.filter(key=>key.name).map(key=>key.name);
 
 test('the grants migration is appended as version 23, history 1-22 is checksum-pinned except migration 20, and SCHEMA_VERSION follows',()=>{
- assert.equal(SCHEMA_VERSION,VERSION);
- assert.deepEqual(MIGRATIONS.map(entry=>entry.version),Array.from({length:VERSION},(_,index)=>index+1));
- assert.equal(MIGRATIONS.at(-1).name,NAME);
+ assert.equal(SCHEMA_VERSION,24);
+ assert.deepEqual(MIGRATIONS.map(entry=>entry.version),Array.from({length:24},(_,index)=>index+1));
+ assert.equal(MIGRATIONS[VERSION-1].name,NAME);
+ assert.equal(MIGRATIONS.at(-1).name,'fundraising-annual-receipts');
  assert.equal(MIGRATIONS.filter(entry=>entry.name===NAME).length,1);
  assert.equal(migration().version,VERSION);
  // Migration 20 comes from another change set that may still be edited, so it is deliberately left out of the pin.
  const history=MIGRATIONS.filter(entry=>entry.version<=22&&entry.version!==20).map(entry=>entry.checksum);
  assert.equal(history.length,21);
  assert.equal(createHash('sha256').update(history.join('\n')).digest('hex'),'f98406f2889dd788e657aafaaad6bc104380ab00094eb02eaaefb837e351c775');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,22))).pending.map(entry=>entry.version),[VERSION],'a v22 database upgrades by applying exactly this migration');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,20))).pending.map(entry=>entry.version),[21,22,VERSION]);
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,22))).pending.map(entry=>entry.version),[VERSION,24],'a v22 database upgrades by applying this migration and then the annual receipts migration');
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,20))).pending.map(entry=>entry.version),[21,22,VERSION,24]);
 });
 
 test('exactly five grants tables are created, in dependency order, with the contracted column names',()=>{
@@ -276,7 +277,7 @@ const constraintIndexesOf=()=>NAMES.flatMap(name=>describe(name).keys.filter(key
 test('no index duplicates, prefix-shadows or is shadowed by another index or key, and names are unique and short',()=>{
  const created=indexesOf(migration().statements);
  assert.deepEqual(overlaps(created,constraintIndexesOf()),[]);
- const earlier=new Set(MIGRATIONS.slice(0,-1).flatMap(entry=>entry.statements).map(squash).map(sql=>sql.match(/^CREATE (?:UNIQUE )?INDEX (\w+) /)?.[1]).filter(Boolean));
+ const earlier=new Set(MIGRATIONS.slice(0,VERSION-1).flatMap(entry=>entry.statements).map(squash).map(sql=>sql.match(/^CREATE (?:UNIQUE )?INDEX (\w+) /)?.[1]).filter(Boolean));
  const names=created.map(index=>index.name);
  assert.equal(new Set(names).size,names.length);
  for(const name of names){assert.equal(earlier.has(name),false,`${name} reuses an earlier index name`);assert.ok(name.length<=63,`${name} exceeds the identifier limit`);}
@@ -429,7 +430,7 @@ test('applying it runs after a bounded lock wait in one transaction, requires a 
   if(sql.startsWith('SELECT version'))return {rows:recorded(MIGRATIONS.slice(0,22))};
   return {rows:[],rowCount:0};
  }};
- const result=await applyMigrations(session);
+ const result=await applyMigrations(session,{list:MIGRATIONS.slice(0,VERSION)});
  assert.deepEqual(result.applied.map(entry=>entry.version),[VERSION]);
  const begin=log.indexOf('BEGIN');
  assert.equal(log[begin+1],"SET LOCAL lock_timeout = '3s'");
@@ -448,7 +449,7 @@ test('a failure part-way rolls the whole migration back and records nothing',asy
   if(sql.startsWith('CREATE TABLE grant_milestones('))throw Object.assign(new Error('canceling statement due to lock timeout'),{code:'55P03'});
   return {rows:[],rowCount:0};
  }};
- await assert.rejects(()=>applyMigrations(session),/Migration 23 \(grants-pack-v1\) failed and was rolled back/);
+ await assert.rejects(()=>applyMigrations(session,{list:MIGRATIONS.slice(0,VERSION)}),/Migration 23 \(grants-pack-v1\) failed and was rolled back/);
  assert.ok(log.includes('ROLLBACK'));
  assert.equal(log.some(sql=>sql.startsWith(`INSERT INTO ${MIGRATION_LEDGER_TABLE}`)),false);
 });

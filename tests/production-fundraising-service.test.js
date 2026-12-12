@@ -236,7 +236,7 @@ const lockedGift=(over={})=>giftRow({...over});
 function correctionHandlers(extra={}){
   return {
     'fr-gift:lock':[lockedGift()],'fr-gift:allocations':[{gift_id:giftId,designation_id:d1,amount_cents:'6000',currency:'USD'},{gift_id:giftId,designation_id:d2,amount_cents:'4000',currency:'USD'}],
-    'fr-receipt:issued':[],'fr-party:exists':[{ok:1}],'fr-designation:usable':[{designation_id:d1,status:'active'},{designation_id:d2,status:'active'}],
+    'fr-receipt:issued':[],'fr-annual-receipt:issued':[],'fr-party:exists':[{ok:1}],'fr-designation:usable':[{designation_id:d1,status:'active'},{designation_id:d2,status:'active'}],
     'fr-gift:update':[giftRow({version:2,gift_date:'2026-06-02'})],'fr-allocation:delete':{rows:[],rowCount:2},'fr-allocation:insert':{rows:[],rowCount:2},'fr-event:insert':{rows:[],rowCount:1},'fr-gift:active-receipts':[],...extra
   };
 }
@@ -271,6 +271,24 @@ test('a correction locks the gift, refuses an issued receipt, records before and
   assert.ok(!refused.f.names().includes('fr-gift:update')&&!refused.f.names().includes('fr-event:insert'));
 });
 
+test('a gift inside an issued annual receipt cannot be corrected, voided or refunded until the annual receipt is voided',async()=>{
+  const corrected=correct({'fr-annual-receipt:issued':[{ok:1}]},{giftDate:'2026-06-02',reason:'x'});
+  await assert.rejects(corrected.run(),error=>{assert.equal(error.code,PERSISTENCE_CODES.CONFLICT);assert.match(error.message,/annual receipt/i);return true;});
+  const names=corrected.f.names();
+  assert.ok(names.indexOf('fr-receipt:issued')<names.indexOf('fr-annual-receipt:issued'),'checked right after the individual receipt check');
+  assert.ok(!names.includes('fr-gift:update')&&!names.includes('fr-event:insert'));
+  const check=corrected.f.calls.find(call=>call.sql.includes('/*fr-annual-receipt:issued*/'));
+  assert.match(check.sql,/fundraising_annual_receipts[\s\S]*status='issued'[\s\S]*fundraising_annual_receipt_gifts/);assert.doesNotMatch(check.sql,/\bJOIN\b/);assert.deepEqual(check.values,[tenantId,giftId]);
+  for(const [method,patch] of [['voidGift',{reason:'dup'}],['refundGift',{reason:'donor request',refundDate:'2026-06-10'}]]){
+    const refused=stateChange(method,patch,{'fr-annual-receipt:issued':[{ok:1}]});
+    await assert.rejects(refused.run(),error=>{assert.equal(error.code,PERSISTENCE_CODES.CONFLICT);assert.match(error.message,/annual receipt/i);return true;});
+    const order=refused.f.names();
+    assert.ok(order.indexOf('fr-gift:lock')<order.indexOf('fr-annual-receipt:issued'));
+    assert.ok(!order.includes('fr-gift:status')&&!order.includes('fr-event:insert'),`${method} stops before changing the gift`);
+  }
+  const clear=stateChange('voidGift',{reason:'dup'});await clear.run();assert.ok(clear.f.names().includes('fr-annual-receipt:issued')&&clear.f.names().includes('fr-gift:status'));assertScoped(clear.f.calls);
+});
+
 test('correcting amount or pledge re-checks pledge capacity under a lock that excludes the gift itself',async()=>{
   const handlers={'fr-gift:lock':[lockedGift({pledge_id:pledgeId,amount_cents:'10000'})],'fr-gift:allocations':[{gift_id:giftId,designation_id:d1,amount_cents:'10000',currency:'USD'}],'fr-pledge:lock':[pledgeRow()],'fr-pledge:received':[{received_cents:'85000'}]};
   const fits=correct({...handlers,'fr-gift:update':[giftRow({version:2,amount_cents:'15000',pledge_id:pledgeId})]},{amountCents:15000,allocations:[{designationId:d1,amountCents:15000}],reason:'larger'});
@@ -280,7 +298,7 @@ test('correcting amount or pledge re-checks pledge capacity under a lock that ex
   await assert.rejects(over.run(),CONFLICT);assert.ok(!over.f.names().includes('fr-gift:update'));
 });
 
-const stateChange=(method,patch,handlers={})=>{const f=scripted({'fr-gift:lock':[lockedGift()],'fr-gift:status':[giftRow({version:2,status:'voided',status_reason:'dup'})],'fr-event:insert':{rows:[],rowCount:1},'fr-gift:allocations':allocationRows,'fr-gift:active-receipts':[],...handlers});return {f,run:()=>createFundraisingRepository({tenantPool:f.pool,clock})[method]({...base,giftId,expectedVersion:1,...patch})};};
+const stateChange=(method,patch,handlers={})=>{const f=scripted({'fr-gift:lock':[lockedGift()],'fr-gift:status':[giftRow({version:2,status:'voided',status_reason:'dup'})],'fr-event:insert':{rows:[],rowCount:1},'fr-gift:allocations':allocationRows,'fr-gift:active-receipts':[],'fr-annual-receipt:issued':[],...handlers});return {f,run:()=>createFundraisingRepository({tenantPool:f.pool,clock})[method]({...base,giftId,expectedVersion:1,...patch})};};
 
 test('void and refund move a posted gift to a terminal state with a reason, a version guard and an event',async()=>{
   const voided=stateChange('voidGift',{reason:' duplicate entry '});
