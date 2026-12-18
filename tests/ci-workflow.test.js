@@ -76,10 +76,23 @@ test('the backup/restore verifier gets the PostgreSQL and MinIO endpoints it rea
  assert.ok(endpoint&&accessKey&&secretKey,'could not read the verifier defaults');
  assert.match(workflow,new RegExp(`MINIO_ROOT_USER=${accessKey}\\b`));
  assert.match(workflow,new RegExp(`MINIO_ROOT_PASSWORD=${secretKey}\\b`));
- assert.match(workflow,new RegExp(`127\\.0\\.0\\.1:${endpoint}:9000`));
+ assert.match(workflow,new RegExp(`--address ["']?127\\.0\\.0\\.1:${endpoint}\\b`));
  assert.match(workflow,/WIMBLO_VERIFY_PG_URL:\s*postgres:\/\/wimblo_admin:wimblo-foundation@127\.0\.0\.1:57733\//,'verify:postgres must be pointed at the CI PostgreSQL service');
  const minio=workflow.indexOf('MINIO_ROOT_USER'),verify=workflow.indexOf('npm run verify:postgres\n');
  assert.ok(minio>=0&&verify>minio,'MinIO must be started before verify:postgres runs');
+});
+
+test('the real MinIO verification service comes from a checksum-pinned official release, not a removed mutable Docker image',()=>{
+ const digest='7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f';
+ const release='https://github.com/minio/minio/releases/download/RELEASE.2025-09-07T16-13-09Z/minio.linux-amd64.RELEASE.2025-09-07T16-13-09Z';
+ const verifier=read('scripts/postgres-verify.mjs');
+ assert.ok(workflow.includes(release)&&verifier.includes(release),'CI and local instructions use the same official release asset');
+ assert.ok(workflow.includes(digest)&&verifier.includes(digest),'CI and local instructions pin the published SHA-256 digest');
+ const check=workflow.indexOf('sha256sum --check -'),server=workflow.indexOf('"$dir/minio" server');
+ assert.ok(workflow.indexOf(release)<check&&check<server,'check downloaded bytes before starting the service');
+ assert.doesNotMatch(workflow,/minio\/minio:latest/);
+ assert.match(workflow,/127\.0\.0\.1:57734\/minio\/health\/ready/);
+ assert.match(workflow,/^      - run: npm run verify:postgres\s*$/m,'the live verifier remains an unconditional step');
 });
 
 test('the job timeout leaves room for the added PostgreSQL steps',()=>{

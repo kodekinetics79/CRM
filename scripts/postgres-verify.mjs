@@ -11,10 +11,18 @@
 //   docker run -d --name wimblo-verify-pg -e POSTGRES_PASSWORD=wimblo-verify \
 //     -e POSTGRES_USER=wimblo -e POSTGRES_DB=wimblo_verify \
 //     -p 127.0.0.1:57733:5432 postgres:17-alpine
-//   docker run -d --name wimblo-verify-minio -e MINIO_ROOT_USER=wimbloverify \
-//     -e MINIO_ROOT_PASSWORD=wimblo-verify-secret \
-//     -p 127.0.0.1:57734:9000 -p 127.0.0.1:57735:9001 \
-//     minio/minio:latest server /data --console-address ":9001"
+// The MinIO community container registry is no longer publicly pullable.
+// Use the same verified official Linux/amd64 binary as CI, in a separate shell.
+// This frozen release is only for disposable loopback tests with synthetic data.
+//   dir=$(mktemp -d)
+//   mkdir "$dir/data"
+//   curl --fail --silent --show-error --location --retry 3 \
+//     https://github.com/minio/minio/releases/download/RELEASE.2025-09-07T16-13-09Z/minio.linux-amd64.RELEASE.2025-09-07T16-13-09Z \
+//     --output "$dir/minio"
+//   printf '%s  %s\n' '7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f' "$dir/minio" | sha256sum --check - && chmod 700 "$dir/minio" && \
+//     MINIO_ROOT_USER=wimbloverify MINIO_ROOT_PASSWORD=wimblo-verify-secret \
+//     "$dir/minio" server "$dir/data" --address "127.0.0.1:57734" --console-address "127.0.0.1:57735"
+// After verification stop the server and remove the temporary directory.
 //
 // Then: npm run verify:postgres
 //
@@ -97,7 +105,7 @@ async function main(){
  const bucket=`wimblo-verify-${STAMP}`;
  try{await s3.send(new CreateBucketCommand({Bucket:bucket}));await s3.send(new HeadBucketCommand({Bucket:bucket}));}
  catch(e){
-  line(`\nFATAL: no S3-compatible object store at the configured target. Start the dedicated MinIO container documented at the top of this file.\n  ${e.message}\n`);
+  line(`\nFATAL: no S3-compatible object store at the configured target. Start the dedicated loopback MinIO server documented at the top of this file.\n  ${e.message}\n`);
   await admin.end().catch(()=>{});
   process.exit(2);
  }

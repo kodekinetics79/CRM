@@ -60,24 +60,42 @@ jobs:
       - run: npm run verify:postgres-foundation
       # The 60+ tests under tests/postgres/ are outside every tests/*.test.js glob, so this is the only place they run.
       - run: npm run test:postgres
-      # A service container cannot pass `server /data` to MinIO, so it is started here with the exact
-      # credentials and loopback port scripts/postgres-verify.mjs defaults to.
-      # TODO: pin minio/minio to an image digest like the actions above; `latest` is only the verifier header's value.
-      - name: Start MinIO for the backup/restore verifier
+      # The community Docker image was removed from its public registry. Use the
+      # official archived release asset, checksum-pinned, for disposable loopback
+      # verification only. This is not a deployed or generally supported S3 provider.
+      - name: Start pinned MinIO for the backup/restore verifier
         run: |
-          docker run -d --name wimblo-verify-minio \
-            -e MINIO_ROOT_USER=wimbloverify \
-            -e MINIO_ROOT_PASSWORD=wimblo-verify-secret \
-            -p 127.0.0.1:57734:9000 \
-            minio/minio:latest server /data
+          umask 077
+          dir="$RUNNER_TEMP/wimblo-verify-minio"
+          mkdir -p "$dir/data"
+          curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+            https://github.com/minio/minio/releases/download/RELEASE.2025-09-07T16-13-09Z/minio.linux-amd64.RELEASE.2025-09-07T16-13-09Z \
+            --output "$dir/minio"
+          printf '%s  %s\n' '7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f' "$dir/minio" | sha256sum --check -
+          chmod 700 "$dir/minio"
+          MINIO_ROOT_USER=wimbloverify MINIO_ROOT_PASSWORD=wimblo-verify-secret \
+            "$dir/minio" server "$dir/data" --address "127.0.0.1:57734" \
+            --console-address "127.0.0.1:57735" > "$dir/server.log" 2>&1 &
+          pid=$!
+          printf '%s\n' "$pid" > "$dir/server.pid"
           for attempt in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:57734/minio/health/ready >/dev/null; then exit 0; fi
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            if curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:57734/minio/health/ready >/dev/null; then exit 0; fi
             sleep 2
           done
-          docker logs wimblo-verify-minio
+          sed -e 's/wimblo-verify-secret/[redacted]/g' -e 's/wimbloverify/[redacted]/g' "$dir/server.log" >&2
           echo "MinIO did not become ready" >&2
           exit 1
       # Real tenant backup, restore into a second database, and reconciliation. It never skips: absent servers fail the job.
       - run: npm run verify:postgres
         env:
           WIMBLO_VERIFY_PG_URL: postgres://wimblo_admin:wimblo-foundation@127.0.0.1:57733/wimblo_foundation
+      - name: Stop disposable MinIO
+        if: always()
+        run: |
+          dir="$RUNNER_TEMP/wimblo-verify-minio"
+          if [ -s "$dir/server.pid" ]; then
+            pid="$(cat "$dir/server.pid")"
+            if ps -p "$pid" -o args= | grep -Fq "$dir/minio"; then kill "$pid" || true; fi
+          fi
+          rm -rf -- "$dir"
