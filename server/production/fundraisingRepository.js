@@ -52,6 +52,9 @@ const mapGift=(row,allocations=[],activeReceipt=null)=>({
   activeReceipt:activeReceipt?{receiptId:activeReceipt.receipt_id,receiptNumber:activeReceipt.receipt_number??null}:null,
   recordedByIdentityId:row.recorded_by_identity_id,version:Number(row.version),createdAt:row.created_at,updatedAt:row.updated_at
 });
+const mapFiscalAssignment=row=>row?{assignmentId:row.assignment_id,giftId:row.gift_id,assignmentVersion:Number(row.assignment_version),fiscalStartYear:Number(row.fiscal_start_year),
+  fiscalStartMonth:Number(row.fiscal_start_month),fiscalYearLabel:rules.fiscalYearRange(`${String(row.fiscal_start_year).padStart(4,'0')}-${String(row.fiscal_start_month).padStart(2,'0')}-01`,Number(row.fiscal_start_month)).label,
+  previousAssignmentId:row.previous_assignment_id??null,reason:row.reason,assignedByIdentityId:row.assigned_by_identity_id,assignedAt:row.assigned_at}:null;
 const mapEvent=row=>({eventId:row.event_id,targetType:row.target_type,targetId:row.target_id,action:row.action,actorIdentityId:row.actor_identity_id??null,details:row.details??{},at:row.at});
 const mapReceipt=row=>({receiptId:row.receipt_id,giftId:row.gift_id,partyId:row.party_id,status:row.status,receiptNumber:row.receipt_number??null,profileVersion:Number(row.profile_version),
   snapshot:row.snapshot??null,snapshotSha256:row.snapshot_sha256??null,monetaryCents:safe(row.monetary_cents??0,'Receipt amount'),currency:row.currency,issueDate:row.issue_date??null,
@@ -119,7 +122,8 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
     const giftIds=rows.map(row=>row.gift_id),allocations=await loadAllocations(session,tenant,giftIds);
     const {rows:receipts}=await session.query(
       `/*fr-gift:active-receipts*/ SELECT gift_id,receipt_id,receipt_number FROM fundraising_receipts WHERE tenant_id=$1 AND gift_id=ANY($2::uuid[]) AND status='issued'`,[tenant,giftIds]);
-    return rows.map(row=>mapGift(row,allocations.filter(item=>item.gift_id===row.gift_id),receipts.find(item=>item.gift_id===row.gift_id)??null));
+    const fiscal=await latestFiscalAssignments(session,tenant,giftIds);
+    return rows.map(row=>withFiscal(mapGift(row,allocations.filter(item=>item.gift_id===row.gift_id),receipts.find(item=>item.gift_id===row.gift_id)??null),fiscal.get(row.gift_id)));
   }
   async function lockGift(session,tenant,giftId,expected){
     const {rows:[row]}=await session.query(`/*fr-gift:lock*/ SELECT ${GIFT_COLUMNS} FROM fundraising_gifts WHERE tenant_id=$1 AND gift_id=$2 FOR UPDATE`,[tenant,giftId]);
@@ -302,6 +306,13 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
       return parsed;
     }catch{fail('Gift cursor is invalid.');}
   }
+  async function latestFiscalAssignments(session,tenant,giftIds){
+    if(!giftIds.length)return new Map();
+    const {rows}=await session.query(`/*fr-fiscal:latest*/ SELECT DISTINCT ON (gift_id) assignment_id,gift_id,assignment_version,fiscal_start_year,fiscal_start_month,previous_assignment_id,reason,assigned_by_identity_id,assigned_at
+      FROM fundraising_fiscal_assignments WHERE tenant_id=$1 AND gift_id=ANY($2::uuid[]) ORDER BY gift_id,assignment_version DESC`,[tenant,giftIds]);
+    return new Map(rows.map(row=>[row.gift_id,mapFiscalAssignment(row)]));
+  }
+  function withFiscal(gift,fiscal){return gift&&fiscal?{...gift,fiscalAssignment:fiscal}:gift;}
   async function listGifts(tenantId,options={}){
     const tenant=assertUuid(tenantId,'Tenant ID'),take=count(options.limit??50,'Limit',100);
     const filter={partyId:optionalUuid(options.partyId,'Donor'),campaignId:optionalUuid(options.campaignId,'Campaign ID'),status:enumOrNull(options.status,rules.GIFT_STATUSES,'Gift status'),
@@ -558,6 +569,34 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
     });
   }
 
+  async function assignGiftFiscalYear(input){
+    const {tenant,actor}=ids(input),giftId=assertUuid(input.giftId,'Gift ID'),expected=rules.expectedVersion(input.expectedVersion);
+    const fiscalStartYear=input.fiscalStartYear;
+    if(!Number.isInteger(fiscalStartYear)||fiscalStartYear<1900||fiscalStartYear>9998)fail('Fiscal start year must be between 1900 and 9998.');
+    let fiscalStartMonth=null;
+    const reason=rules.requireReason(input.reason);
+    return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
+      const settings=await readSettings(session,tenant,'share');
+      fiscalStartMonth=settings?.fiscalYearStartMonth??7;
+      const row=await lockGift(session,tenant,giftId,expected);
+      const {rows:[previous]}=await session.query(`/*fr-fiscal:previous*/ SELECT assignment_id,gift_id,assignment_version,fiscal_start_year,fiscal_start_month,previous_assignment_id,reason,assigned_by_identity_id,assigned_at
+        FROM fundraising_fiscal_assignments WHERE tenant_id=$1 AND gift_id=$2 ORDER BY assignment_version DESC LIMIT 1`,[tenant,giftId]);
+      if(previous&&Number(previous.fiscal_start_year)===fiscalStartYear&&Number(previous.fiscal_start_month)===fiscalStartMonth)conflict('The gift already has this fiscal assignment.');
+      const assignmentId=randomUUID(),version=(previous?Number(previous.assignment_version):0)+1,stamp=now();
+      const {rows:[created]}=await session.query(`/*fr-fiscal:insert*/ INSERT INTO fundraising_fiscal_assignments(tenant_id,assignment_id,gift_id,assignment_version,fiscal_start_year,fiscal_start_month,previous_assignment_id,reason,assigned_by_identity_id,assigned_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::timestamptz) RETURNING assignment_id,gift_id,assignment_version,fiscal_start_year,fiscal_start_month,previous_assignment_id,reason,assigned_by_identity_id,assigned_at`,
+        [tenant,assignmentId,giftId,version,fiscalStartYear,fiscalStartMonth,previous?.assignment_id??null,reason,actor,stamp]);
+      const {rows:[updated]}=await session.query(`/*fr-gift:fiscal-version*/ UPDATE fundraising_gifts SET version=version+1,updated_at=$3::timestamptz WHERE tenant_id=$1 AND gift_id=$2 AND version=$4 RETURNING ${GIFT_COLUMNS}`,[tenant,giftId,stamp,expected]);
+      if(!updated)conflict('Gift version conflict. Reload before retrying.');
+      const assignment=mapFiscalAssignment(created);
+      await appendEvent(session,{tenant,targetType:'gift',targetId:giftId,action:'gift.fiscal_year_reassigned',actor,
+        details:{assignmentId,assignedFiscalYear:assignment.fiscalYearLabel,fromFiscalAssignment:previous?mapFiscalAssignment(previous):null,toFiscalAssignment:assignment,reason,fromVersion:expected,toVersion:Number(updated.version)}});
+      const [gift]=await hydrate(session,tenant,[updated]);
+      return {gift,assignment};
+    });
+  }
+
   // ---- donor summary ------------------------------------------------------
 
   async function getDonorSummary(tenantId,partyId,{asOf=null}={}){
@@ -569,10 +608,18 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
       const {rows:[row]}=await session.query(
         `/*fr-summary:donor*/ SELECT COALESCE(SUM(amount_cents),0)::text AS lifetime_cents,COUNT(*)::int AS gift_count,MIN(gift_date)::text AS first_gift_date,MAX(gift_date)::text AS last_gift_date,
            COALESCE(MAX(amount_cents),0)::text AS largest_gift_cents,
-           COALESCE(SUM(amount_cents) FILTER (WHERE gift_date>=$4::date AND gift_date<=$5::date),0)::text AS current_cents,
-           COALESCE(SUM(amount_cents) FILTER (WHERE gift_date>=$6::date AND gift_date<=$7::date),0)::text AS previous_cents
-         FROM fundraising_gifts WHERE tenant_id=$1 AND party_id=$2 AND status='posted' AND gift_type NOT IN ('fee_payment','in_kind') AND gift_date<=$3::date`,
-        [tenant,party,at,current.start,current.end,previous.start,previous.end]);
+           COALESCE(SUM(amount_cents) FILTER (WHERE effective.fiscal_start_year=$4::int),0)::text AS current_cents,
+           COALESCE(SUM(amount_cents) FILTER (WHERE effective.fiscal_start_year=$6::int),0)::text AS previous_cents
+         FROM fundraising_gifts gift
+         LEFT JOIN LATERAL (
+           SELECT COALESCE(
+             (SELECT fa.fiscal_start_year FROM fundraising_fiscal_assignments fa
+              WHERE fa.tenant_id=gift.tenant_id AND fa.gift_id=gift.gift_id ORDER BY fa.assignment_version DESC LIMIT 1),
+             EXTRACT(YEAR FROM gift.gift_date)::int - CASE WHEN EXTRACT(MONTH FROM gift.gift_date)::int>=$8::int THEN 1 ELSE 0 END
+           ) AS fiscal_start_year
+         ) effective ON true
+         WHERE gift.tenant_id=$1 AND gift.party_id=$2 AND gift.status='posted' AND gift.gift_type NOT IN ('fee_payment','in_kind') AND gift.gift_date<=$3::date`,
+        [tenant,party,at,Number(current.start.slice(0,4)),current.end,Number(previous.start.slice(0,4)),previous.end,startMonth]);
       const {rows:open}=await session.query(
         `/*fr-pledge:open*/ SELECT ${PLEDGE_COLUMNS} FROM fundraising_pledges WHERE tenant_id=$1 AND party_id=$2 AND status IN ('active','paused')`,[tenant,party]);
       const pledges=await pledgeViews(session,tenant,open,at);
@@ -587,6 +634,6 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
 
   return Object.freeze({
     getSettings,updateSettings,listCampaigns,createCampaign,updateCampaign,listDesignations,createDesignation,updateDesignation,
-    listGifts,getGift,createGift,correctGift,voidGift,refundGift,acknowledgeGift,listPledges,getPledge,createPledge,updatePledge,getDonorSummary,getGiftForJob
+    listGifts,getGift,createGift,correctGift,voidGift,refundGift,acknowledgeGift,assignGiftFiscalYear,listPledges,getPledge,createPledge,updatePledge,getDonorSummary,getGiftForJob
   });
 }

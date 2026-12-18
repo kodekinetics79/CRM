@@ -36,6 +36,7 @@ export function createFundraisingService({repository,moduleService,summary=null}
     voidGift:write(input=>repository.voidGift(input)),
     refundGift:write(input=>repository.refundGift(input),ADMIN_ROLES),
     acknowledgeGift:write(input=>repository.acknowledgeGift(input)),
+    assignGiftFiscalYear:write(input=>repository.assignGiftFiscalYear(input),ADMIN_ROLES),
     listPledges:read(input=>repository.listPledges(input.tenantId,input)),
     getPledge:read(input=>repository.getPledge(input.tenantId,input.pledgeId,input)),
     createPledge:write(input=>repository.createPledge(input)),

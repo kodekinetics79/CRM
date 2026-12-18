@@ -1815,9 +1815,88 @@ export const MIGRATIONS=Object.freeze([
    `ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`,
    `CREATE POLICY ${table}_tenant_isolation ON ${table} USING (tenant_id = wimblo_current_tenant()) WITH CHECK (tenant_id = wimblo_current_tenant())`
   ])
+ ]),
+ // Migration 25: fiscal attribution is an effective fact separate from the immutable transaction date. A gift can be
+ // reassigned for reporting only by an owner/admin with a reason; prior assignments stay append-only.
+ migration(25,'fundraising-fiscal-assignments',[
+  `CREATE TABLE fundraising_fiscal_assignments(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    assignment_id uuid NOT NULL,
+    gift_id uuid NOT NULL,
+    assignment_version integer NOT NULL CHECK (assignment_version >= 1),
+    fiscal_start_year integer NOT NULL CHECK (fiscal_start_year BETWEEN 1900 AND 9998),
+    fiscal_start_month smallint NOT NULL CHECK (fiscal_start_month BETWEEN 1 AND 12),
+    previous_assignment_id uuid,
+    reason text NOT NULL CHECK (char_length(reason) BETWEEN 3 AND 2000),
+    assigned_by_identity_id uuid NOT NULL,
+    assigned_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, assignment_id),
+    UNIQUE (tenant_id, gift_id, assignment_version),
+    UNIQUE (tenant_id, assignment_id, gift_id),
+    FOREIGN KEY (tenant_id, gift_id) REFERENCES fundraising_gifts(tenant_id, gift_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, previous_assignment_id, gift_id) REFERENCES fundraising_fiscal_assignments(tenant_id, assignment_id, gift_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, assigned_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT,
+    CONSTRAINT fundraising_fiscal_previous_not_self CHECK (previous_assignment_id IS NULL OR previous_assignment_id <> assignment_id),
+    CONSTRAINT fundraising_fiscal_version_matches_previous CHECK ((previous_assignment_id IS NULL AND assignment_version = 1) OR (previous_assignment_id IS NOT NULL AND assignment_version > 1))
+   )`,
+  `CREATE INDEX fundraising_fiscal_assignments_gift ON fundraising_fiscal_assignments(tenant_id, gift_id, assignment_version DESC)`,
+  `CREATE FUNCTION wimblo_fundraising_fiscal_assignments_append_only() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    BEGIN
+     RAISE EXCEPTION 'Fiscal reassignment facts are append-only' USING ERRCODE = '55000', CONSTRAINT = 'fundraising_fiscal_assignments_append_only';
+    END
+   $fn$`,
+  `CREATE TRIGGER fundraising_fiscal_assignments_append_only BEFORE UPDATE OR DELETE ON fundraising_fiscal_assignments FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_fiscal_assignments_append_only()`,
+  `CREATE TRIGGER fundraising_fiscal_assignments_no_truncate BEFORE TRUNCATE ON fundraising_fiscal_assignments FOR EACH STATEMENT EXECUTE FUNCTION wimblo_fundraising_fiscal_assignments_append_only()`,
+  `ALTER TABLE fundraising_fiscal_assignments ENABLE ROW LEVEL SECURITY`,
+  `ALTER TABLE fundraising_fiscal_assignments FORCE ROW LEVEL SECURITY`,
+  `CREATE POLICY fundraising_fiscal_assignments_tenant_isolation ON fundraising_fiscal_assignments USING (tenant_id = wimblo_current_tenant()) WITH CHECK (tenant_id = wimblo_current_tenant())`
+ ]),
+  // Migration 26: replace quadratic row-trigger rescans with a deferred set validation. The database keeps the
+ // guarantee; callers still validate before writing for a precise error.
+ migration(26,'fundraising-set-based-allocation-balance',[
+  `DROP TRIGGER IF EXISTS fundraising_allocations_sum ON fundraising_gift_allocations`,
+  `DROP TRIGGER IF EXISTS fundraising_gifts_allocation_sum ON fundraising_gifts`,
+  `DROP TRIGGER IF EXISTS fundraising_gifts_allocation_sum_delete ON fundraising_gifts`,
+  `CREATE OR REPLACE FUNCTION wimblo_fundraising_allocations_balance() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    DECLARE
+     v_bad record;
+    BEGIN
+     WITH totals AS (
+      SELECT a.tenant_id,a.gift_id,g.amount_cents,COALESCE(sum(a.amount_cents),0) AS allocated_cents,count(*) AS allocation_count
+      FROM public.fundraising_gift_allocations a
+      JOIN public.fundraising_gifts g ON g.tenant_id=a.tenant_id AND g.gift_id=a.gift_id
+      GROUP BY a.tenant_id,a.gift_id,g.amount_cents
+     )
+     SELECT * INTO v_bad FROM totals WHERE allocation_count > 100 OR allocated_cents <> amount_cents LIMIT 1;
+     IF FOUND THEN
+      RAISE EXCEPTION 'Gift allocations must be 1 to 100 lines that add up to the gift amount' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_gift_allocations_balance';
+     END IF;
+     IF TG_OP = 'DELETE' THEN
+      IF EXISTS (SELECT 1 FROM public.fundraising_gifts g WHERE g.tenant_id=OLD.tenant_id AND g.gift_id=OLD.gift_id
+                 AND NOT EXISTS (SELECT 1 FROM public.fundraising_gift_allocations a WHERE a.tenant_id=OLD.tenant_id AND a.gift_id=OLD.gift_id)) THEN
+       RAISE EXCEPTION 'Gift allocations must be 1 to 100 lines that add up to the gift amount' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_gift_allocations_balance';
+      END IF;
+     END IF;
+     RETURN NULL;
+    END
+   $fn$`,
+  `CREATE OR REPLACE FUNCTION wimblo_fundraising_gift_requires_allocation() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    DECLARE
+     v_allocated bigint;
+     v_count integer;
+    BEGIN
+     SELECT COALESCE(sum(a.amount_cents),0),count(*) INTO v_allocated,v_count
+      FROM public.fundraising_gift_allocations a WHERE a.tenant_id=NEW.tenant_id AND a.gift_id=NEW.gift_id;
+     IF v_count < 1 OR v_count > 100 OR v_allocated <> NEW.amount_cents THEN
+      RAISE EXCEPTION 'Gift allocations must be 1 to 100 lines that add up to the gift amount' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_gift_allocations_balance';
+     END IF;
+     RETURN NULL;
+    END
+   $fn$`,
+  `CREATE CONSTRAINT TRIGGER fundraising_gifts_allocation_sum AFTER INSERT OR UPDATE OR DELETE ON fundraising_gifts DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_gift_requires_allocation()`,
+  `CREATE CONSTRAINT TRIGGER fundraising_allocations_sum AFTER INSERT OR UPDATE OR DELETE ON fundraising_gift_allocations DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_allocations_balance()`
  ])
 ]);
-
 export const SCHEMA_VERSION=MIGRATIONS[MIGRATIONS.length-1].version;
 
 export function validateMigrations(list=MIGRATIONS){

@@ -20,3 +20,12 @@ test('neighbouring failure classes keep their meaning',()=>{
  assert.equal(classifyError({code:'57P01',message:'admin shutdown'}).code,PERSISTENCE_CODES.UNAVAILABLE);
  assert.equal(classifyError({code:'XX000',message:'internal error'}).code,PERSISTENCE_CODES.UNAVAILABLE);
 });
+
+
+test('constraint failures preserve their PostgreSQL SQLSTATE for diagnosis',()=>{
+ for(const code of ['23514','23503','23502','22P02','22007']){
+  const failure=classifyError({code,message:`constraint ${code}`});
+  assert.equal(failure.code,PERSISTENCE_CODES.INVALID,code);
+  assert.equal(failure.detail.pgCode,code,code);
+ }
+});

@@ -45,22 +45,25 @@ const SERIALIZATION_CODES=new Set(['40P01','40001']);
 export function classifyError(error){
  if(error instanceof PersistenceError)return error;
  const code=error?.code;
+ // Database drivers may wrap a PostgreSQL error while retaining its SQLSTATE. Preserve the wire-level code
+ // separately so a constraint refusal is not reported as a missing database object or an availability outage.
+ const pgCode=error?.detail?.pgCode??error?.cause?.code??(typeof error?.code==='string'&&!Object.values(PERSISTENCE_CODES).includes(error.code)?error.code:undefined);
  // A boundary error raised by caller code inside a session keeps its meaning
  // instead of being flattened into an availability failure.
- if(typeof code==='string'&&Object.values(PERSISTENCE_CODES).includes(code))return new PersistenceError(code,error.message,error.detail||{});
- if(TIMEOUT_CODES.has(code)||/query read timeout/i.test(error?.message||''))return new PersistenceError(PERSISTENCE_CODES.TIMEOUT,`Database statement exceeded its timeout and was cancelled: ${error.message}`,{pgCode:code});
- if(code==='42501'||/wimblo\.tenant_id/.test(error?.message||''))return new PersistenceError(PERSISTENCE_CODES.ISOLATION,`Tenant scope was missing or refused: ${error.message}`,{pgCode:code});
- if(code==='23505')return new PersistenceError(PERSISTENCE_CODES.CONFLICT,error.message,{pgCode:code});
+ if(typeof code==='string'&&Object.values(PERSISTENCE_CODES).includes(code))return new PersistenceError(code,error.message,{...error.detail,pgCode:pgCode??error.detail?.pgCode});
+ if(TIMEOUT_CODES.has(pgCode)||/query read timeout/i.test(error?.message||''))return new PersistenceError(PERSISTENCE_CODES.TIMEOUT,`Database statement exceeded its timeout and was cancelled: ${error.message}`,{pgCode});
+ if(pgCode==='42501'||/wimblo\.tenant_id/.test(error?.message||''))return new PersistenceError(PERSISTENCE_CODES.ISOLATION,`Tenant scope was missing or refused: ${error.message}`,{pgCode});
+ if(pgCode==='23505')return new PersistenceError(PERSISTENCE_CODES.CONFLICT,error.message,{pgCode});
  // 40P01 deadlock_detected and 40001 serialization_failure: PostgreSQL has already rolled the whole
  // transaction back, so the caller may replay it. This is a conflict, not an outage; the pool itself
  // never replays a transaction, hence transactionRetryable rather than the connection-level retryable flag.
- if(SERIALIZATION_CODES.has(code))return new PersistenceError(PERSISTENCE_CODES.CONFLICT,`Transaction conflicted and was rolled back by the database; it may be replayed: ${error.message}`,{pgCode:code,transactionRetryable:true});
- if(code==='23514'||code==='23503'||code==='23502'||code==='22P02'||code==='22007')return new PersistenceError(PERSISTENCE_CODES.INVALID,error.message,{pgCode:code});
- if(RETRYABLE_CODES.has(code)||RETRYABLE_SYSCALL.has(code)||/timeout exceeded when trying to connect/i.test(error?.message||''))return new PersistenceError(PERSISTENCE_CODES.UNAVAILABLE,`Database is unavailable: ${error.message}`,{pgCode:code,retryable:true});
+ if(SERIALIZATION_CODES.has(pgCode))return new PersistenceError(PERSISTENCE_CODES.CONFLICT,`Transaction conflicted and was rolled back by the database; it may be replayed: ${error.message}`,{pgCode,transactionRetryable:true});
+ if(pgCode==='23514'||pgCode==='23503'||pgCode==='23502'||pgCode==='22P02'||pgCode==='22007')return new PersistenceError(PERSISTENCE_CODES.INVALID,error.message,{pgCode});
+ if(RETRYABLE_CODES.has(pgCode)||RETRYABLE_SYSCALL.has(error?.code)||/timeout exceeded when trying to connect/i.test(error?.message||''))return new PersistenceError(PERSISTENCE_CODES.UNAVAILABLE,`Database is unavailable: ${error.message}`,{pgCode,retryable:true});
  // A connection that dropped while a statement was in flight is unavailable and
  // is deliberately NOT marked retryable: the statement may have reached the server.
- if(/connection terminated|server closed the connection/i.test(error?.message||''))return new PersistenceError(PERSISTENCE_CODES.UNAVAILABLE,`Database connection was lost mid-statement; nothing is replayed: ${error.message}`,{pgCode:code});
- return new PersistenceError(PERSISTENCE_CODES.UNAVAILABLE,`Database call failed: ${error?.message||error}`,{pgCode:code});
+ if(/connection terminated|server closed the connection/i.test(error?.message||''))return new PersistenceError(PERSISTENCE_CODES.UNAVAILABLE,`Database connection was lost mid-statement; nothing is replayed: ${error.message}`,{pgCode});
+ return new PersistenceError(PERSISTENCE_CODES.UNAVAILABLE,`Database call failed: ${error?.message||error}`,{pgCode});
 }
 const retryable=error=>classifyError(error).detail?.retryable===true;
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));

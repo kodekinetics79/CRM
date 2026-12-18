@@ -538,6 +538,22 @@ test('refund collects a reason and a refund date bounded by the gift date and to
   assert.equal(dialog.props.title,'Refund gift');assert.deepEqual([date.type,date.required,date.min,date.max],['date',true,gift.giftDate,'2026-12-01']);
 });
 
+test('an owner can reassign the reporting fiscal year with a reason while the transaction date stays visible',async()=>{
+  const response={gift:{...gift,fiscalAssignment:{assignmentId:ID(80),giftId:gift.giftId,assignmentVersion:1,fiscalStartYear:2027,fiscalStartMonth:7,fiscalYearLabel:'2027–2028',reason:'Board-approved reporting reassignment',assignedByIdentityId:ID(2),assignedAt:'2026-11-03T10:00:00.000Z'},version:4},assignment:{fiscalYearLabel:'2027–2028'}};
+  const client=stubClient({[`POST /fundraising/gifts/${gift.giftId}/fiscal-assignment`]:response}),h=hookHarness('src/production/GiftDetail.jsx');
+  const props=detailProps({client,access:fundraisingAccess(packs.enabled,'owner')});
+  let tree=h.render(props);buttonLabelled(tree,'Reassign fiscal year').props.onClick();tree=h.render(props);
+  const dialog=find(tree,node=>node.type?.name==='FundraisingActionDialog');
+  assert.equal(dialog.props.title,'Reassign reporting fiscal year');
+  assert.deepEqual(dialog.props.fields.map(spec=>[spec.name,spec.type,spec.required]),[['fiscalStartYear','number',true],['reason','textarea',true]]);
+  await dialog.props.onSubmit({fiscalStartYear:2027,reason:'Board-approved reporting reassignment'});
+  assert.deepEqual(client.calls[0].body,{expectedVersion:3,fiscalStartYear:2027,reason:'Board-approved reporting reassignment'});
+  const staffH=hookHarness('src/production/GiftDetail.jsx');
+  assert.equal(buttonLabelled(staffH.render(detailProps({access:fundraisingAccess(packs.enabled,'staff')})),'Reassign fiscal year'),null,'staff do not receive the admin control');
+  const fiscalView=renderToStaticMarkup(React.createElement(bundle('src/production/GiftDetail.jsx').default,detailProps({access:fundraisingAccess(packs.enabled,'owner'),seed:{detail:{gift:{...gift,fiscalAssignment:response.gift.fiscalAssignment},events:[],receipts:[]}}})));
+  assert.match(fiscalView,/Transaction date[\s\S]*2026-11-02[\s\S]*Reporting fiscal year[\s\S]*2027–2028/);
+});
+
 test('the action dialog blocks empty reasons, focuses the first error, and turns a 409 into a Reload prompt',async()=>{
   const reloads=[],seen=[],h=hookHarness('src/production/FundraisingActionDialog.jsx');
   const props={title:'Void gift',fields:[{name:'reason',label:'Reason',type:'textarea',required:true,maxLength:2000}],submitLabel:'Void gift',onClose:()=>{},onReload:()=>reloads.push(1),

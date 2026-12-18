@@ -24,7 +24,7 @@ const modulesFor=(states={})=>{
     return {allowed,state,code,action};
   }};
 };
-const SERVICE_METHODS=['getSettings','updateSettings','listCampaigns','createCampaign','updateCampaign','listDesignations','createDesignation','updateDesignation','listGifts','getGift','createGift','correctGift','voidGift','refundGift','acknowledgeGift','listPledges','getPledge','createPledge','updatePledge','getDonorSummary','givingSummary'];
+const SERVICE_METHODS=['getSettings','updateSettings','listCampaigns','createCampaign','updateCampaign','listDesignations','createDesignation','updateDesignation','listGifts','getGift','createGift','correctGift','voidGift','refundGift','acknowledgeGift','assignGiftFiscalYear','listPledges','getPledge','createPledge','updatePledge','getDonorSummary','givingSummary'];
 function stubService(){
   const calls=[],service=Object.fromEntries(SERVICE_METHODS.map(name=>[name,async input=>{calls.push([name,input]);return name==='createGift'?{gift:{giftId},created:input.idempotencyKey!=='replay'}:{name};}]));
   return {calls,service};
@@ -63,6 +63,7 @@ const ROUTES=[
   ['POST',`/gifts/${giftId}/void`,{expectedVersion:1,reason:'duplicate'},'staff'],
   ['POST',`/gifts/${giftId}/refund`,{expectedVersion:1,reason:'donor request',refundDate:'2026-06-10'},'admin'],
   ['POST',`/gifts/${giftId}/acknowledgement`,{expectedVersion:1,acknowledgedOn:'2026-06-10',channel:'email'},'staff'],
+  ['POST',`/gifts/${giftId}/fiscal-assignment`,{expectedVersion:1,fiscalStartYear:2027,reason:'Board-approved reporting reassignment'},'admin'],
   ['GET','/pledges',undefined,'viewer'],['POST','/pledges',{partyId,name:'Annual',amountCents:1000,startDate:'2026-01-31',installments:4,frequency:'monthly'},'staff'],
   ['GET',`/pledges/${pledgeId}?asOf=2026-06-15`,undefined,'viewer'],['PATCH',`/pledges/${pledgeId}`,{expectedVersion:1,amountCents:2000},'staff'],
   ['GET',`/parties/${partyId}/summary?asOf=2026-06-15`,undefined,'viewer'],['GET','/summary?groupBy=campaign','','viewer']
@@ -237,7 +238,7 @@ function buildSystem({role='staff',modules=modulesFor()}={}){
     refund_date:null,campaign_id:null,pledge_id:null,external_ref:null,notes:null,acknowledged_on:null,acknowledgement_channel:null,acknowledgement_notes:null,recorded_by_identity_id:identityId,version:1,created_at:'2026-06-15T12:00:00.000Z',updated_at:'2026-06-15T12:00:00.000Z'};
   const answers=[
     ['membership:active',[{active:true}]],['fr-settings:share',[settings]],['fr-settings:get',[settings]],['fr-gift:idempotent',[]],['fr-party:exists',[{ok:1}]],['fr-designation:usable',[{designation_id:designationId,status:'active'}]],
-    ['fr-gift:insert',[gift]],['fr-allocation:insert',[]],['fr-event:insert',[]],['fr-gift:allocations',[{gift_id:giftId,designation_id:designationId,amount_cents:'10000',currency:'USD'}]],['fr-gift:active-receipts',[]],
+    ['fr-gift:insert',[gift]],['fr-allocation:insert',[]],['fr-event:insert',[]],['fr-gift:allocations',[{gift_id:giftId,designation_id:designationId,amount_cents:'10000',currency:'USD'}]],['fr-gift:active-receipts',[]],['fr-fiscal:latest',[]],
     ['fr-gift:list',[gift]],['fr-gift:get',[gift]],['fr-gift:events',[]],['fr-gift:receipts',[]],['fr-pledge:open',[]],
     ['fr-summary:donor',[{lifetime_cents:'0',gift_count:0,first_gift_date:null,last_gift_date:null,largest_gift_cents:'0',current_cents:'0',previous_cents:'0'}]],
     ['fr-gift:lock',[gift]],['fr-receipt:issued',[]],['fr-annual-receipt:issued',[]],['fr-gift:status',[{...gift,status:'voided',status_reason:'duplicate',version:2}]]

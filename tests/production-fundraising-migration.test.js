@@ -8,7 +8,7 @@ import {CAPABILITY_CATALOG} from '../server/production/moduleService.js';
 
 const NAME='fundraising-pack-v1';
 const VERSION=22;
-const LATEST=24;
+const LATEST=26;
 const squash=sql=>sql.replace(/\s+/g,' ').trim();
 const migration=()=>MIGRATIONS.find(entry=>entry.name===NAME);
 const statements=()=>migration().statements.map(squash);
@@ -76,15 +76,15 @@ test('the fundraising migration is version 22, history is checksum-pinned except
  assert.deepEqual(MIGRATIONS.map(entry=>entry.version),Array.from({length:LATEST},(_,index)=>index+1));
  assert.equal(MIGRATIONS[VERSION-1].name,NAME);
  assert.equal(MIGRATIONS[22].name,'grants-pack-v1');
- assert.equal(MIGRATIONS.at(-1).name,'fundraising-annual-receipts');
+ assert.equal(MIGRATIONS.at(-1).name,'fundraising-set-based-allocation-balance');
  assert.equal(MIGRATIONS.filter(entry=>entry.name===NAME).length,1);
  assert.equal(migration().version,VERSION);
  // Migration 20 comes from another change set that may still be edited, so it is deliberately left out of the pin.
  const history=MIGRATIONS.filter(entry=>entry.version<=21&&entry.version!==20).map(entry=>entry.checksum);
  assert.equal(history.length,20);
  assert.equal(createHash('sha256').update(history.join('\n')).digest('hex'),'fdcc83485339042c7e7ea015f6bcd726fee4246e31fb047ca29f05539153b952');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,21))).pending.map(entry=>entry.version),[VERSION,23,LATEST],'a v21 database upgrades by applying this migration, then the grants and annual receipt migrations');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,19))).pending.map(entry=>entry.version),[20,21,VERSION,23,LATEST]);
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,21))).pending.map(entry=>entry.version),[VERSION,23,24,25,LATEST],'a v21 database upgrades by applying this migration, then the grants, annual receipt and fiscal assignment migrations');
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,19))).pending.map(entry=>entry.version),[20,21,VERSION,23,24,25,LATEST]);
 });
 
 test('exactly ten fundraising tables are created, in dependency order, with the contracted column names',()=>{
@@ -428,4 +428,47 @@ test('the real-Postgres schema test exists, covers the schema risks, and fails (
  assert.doesNotMatch(text,/if\s*\([^)]*process\.env[^)]*\)\s*\{?\s*return/,'an absent database must fail, not pass');
  for(const name of NAMES)assert.ok(text.includes(name),`${name} is exercised`);
  for(const needle of ['relforcerowsecurity','SET CONSTRAINTS ALL IMMEDIATE','23514','23503','23505','fundraising_events','receipt_number','MIGRATIONS.slice(0,21)'])assert.ok(text.includes(needle),`integration test covers ${needle}`);
+});
+
+
+test('migration 25 adds append-only fiscal reassignment facts without changing the gift transaction date',()=>{
+ const entry=MIGRATIONS.find(item=>item.name==='fundraising-fiscal-assignments');
+ assert.ok(entry,'fiscal assignment migration exists');
+ assert.equal(entry.version,25);
+ const sql=squash(entry.statements.join('\n'));
+ assert.match(sql,/CREATE TABLE fundraising_fiscal_assignments\(/);
+ for(const fragment of [
+  'tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT',
+  'assignment_id uuid NOT NULL',
+  'gift_id uuid NOT NULL',
+  'assignment_version integer NOT NULL CHECK (assignment_version >= 1)',
+  'fiscal_start_year integer NOT NULL CHECK (fiscal_start_year BETWEEN 1900 AND 9998)',
+  'fiscal_start_month smallint NOT NULL CHECK (fiscal_start_month BETWEEN 1 AND 12)',
+  'previous_assignment_id uuid',
+  'reason text NOT NULL CHECK (char_length(reason) BETWEEN 3 AND 2000)',
+  'assigned_by_identity_id uuid NOT NULL',
+  'PRIMARY KEY (tenant_id, assignment_id)',
+  'UNIQUE (tenant_id, gift_id, assignment_version)',
+  'FOREIGN KEY (tenant_id, gift_id) REFERENCES fundraising_gifts(tenant_id, gift_id) ON DELETE RESTRICT',
+  'FOREIGN KEY (tenant_id, assigned_by_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT',
+  'ALTER TABLE fundraising_fiscal_assignments ENABLE ROW LEVEL SECURITY',
+  'ALTER TABLE fundraising_fiscal_assignments FORCE ROW LEVEL SECURITY',
+  'CREATE POLICY fundraising_fiscal_assignments_tenant_isolation ON fundraising_fiscal_assignments',
+  'BEFORE UPDATE OR DELETE ON fundraising_fiscal_assignments',
+  'BEFORE TRUNCATE ON fundraising_fiscal_assignments'
+ ])assert.ok(sql.includes(fragment),`missing ${fragment}`);
+ assert.match(sql,/CREATE INDEX fundraising_fiscal_assignments_gift ON fundraising_fiscal_assignments\(tenant_id, gift_id, assignment_version DESC\)/);
+});
+
+
+test('migration 26 replaces per-row allocation rescans with statement-scoped validation and a deferred empty-gift guard',()=>{
+ const entry=MIGRATIONS.find(item=>item.version===26);
+ assert.equal(entry.name,'fundraising-set-based-allocation-balance');
+ const sql=squash(entry.statements.join('\n'));
+ assert.match(sql,/DROP TRIGGER IF EXISTS fundraising_allocations_sum/);
+ assert.match(sql,/DROP TRIGGER IF EXISTS fundraising_gifts_allocation_sum/);
+ assert.match(sql,/CREATE OR REPLACE FUNCTION wimblo_fundraising_allocations_balance/);
+ assert.match(sql,/CREATE OR REPLACE FUNCTION wimblo_fundraising_gift_requires_allocation/);
+ assert.match(sql,/CREATE CONSTRAINT TRIGGER fundraising_gifts_allocation_sum AFTER INSERT OR UPDATE OR DELETE ON fundraising_gifts DEFERRABLE INITIALLY DEFERRED/);
+ assert.match(sql,/CREATE CONSTRAINT TRIGGER fundraising_allocations_sum AFTER INSERT OR UPDATE OR DELETE ON fundraising_gift_allocations DEFERRABLE INITIALLY DEFERRED/);
 });

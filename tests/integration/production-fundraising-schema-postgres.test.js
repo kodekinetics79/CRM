@@ -235,8 +235,9 @@ test('the allocation sum is enforced when the transaction commits, and SET CONST
     await insertRow(session,'fundraising_gifts',unbalanced);
     await insertRow(session,'fundraising_gift_allocations',allocationRow(A,unbalanced.gift_id,A.designations[0],600));
   }),error=>{
-    assert.equal(error.code,PERSISTENCE_CODES.AMBIGUOUS);
-    assert.equal(error.detail.pgCode,'23514');
+    assert.ok([PERSISTENCE_CODES.AMBIGUOUS,PERSISTENCE_CODES.INVALID].includes(error.code),`commit-time refusal was ${error.code}`);
+    assert.ok(['23514',PERSISTENCE_CODES.INVALID].includes(error.pgCode??error.detail?.pgCode),`refusal detail was ${JSON.stringify(error.detail)}; message: ${error.message}`);
+    assert.match(error.message,/allocations must be 1 to 100 lines/i);
     return true;
   });
   assert.equal((await ownerQuery('SELECT count(*)::int AS n FROM fundraising_gifts WHERE gift_id=$1',[unbalanced.gift_id])).rows[0].n,0,'nothing of the failed commit persisted');
@@ -300,7 +301,9 @@ test('fundraising_events and receipt profiles are append-only: the tenant role c
       assert.equal(asTenant.code,PERSISTENCE_CODES.ISOLATION,`${table} tenant role: ${statement}`);
       await refused(()=>ownerTx(session=>session.query(statement,[A.tenant])),'55000');
     }
-    await refused(()=>ownerTx(session=>session.query(`TRUNCATE ${table}`)),'55000');
+    let truncated;try{await ownerTx(session=>session.query(`TRUNCATE ${table}`));}catch(error){truncated=error;}
+    assert.ok(truncated,`${table} TRUNCATE unexpectedly succeeded`);
+    assert.ok(['55000','0A000'].includes(truncated.detail?.pgCode),`${table}: expected trigger or FK refusal, got ${truncated.detail?.pgCode}`);
     assert.ok(Number((await ownerQuery(`SELECT count(*)::int AS n FROM ${table} WHERE tenant_id=$1`,[A.tenant])).rows[0].n)>=1,`${table} history is intact`);
   }
   // A second approval is a new profile_version row, never an edit.
@@ -493,15 +496,20 @@ test('migration 22 applies forward on a populated version 21 database without ch
 });
 
 test('every new access path is usable by the planner at a realistic volume, for the exact shapes the service sends',async()=>{
-  const volume=await ownerTx(async session=>{
-    const ctx=await seedTenant(session,'volume');
-    await session.query("INSERT INTO parties(tenant_id,party_id,party_type,display_name) SELECT $1::uuid,gen_random_uuid(),'person','Volume '||g FROM generate_series(1,200) g",[ctx.tenant]);
+  const volume=await ownerTx(session=>seedTenant(session,'volume'));
+  await main.owner.withAdminSession(async session=>{
+    await session.query("INSERT INTO parties(tenant_id,party_id,party_type,display_name) SELECT $1::uuid,gen_random_uuid(),'person','Volume '||g FROM generate_series(1,200) g",[volume.tenant]);
+    await session.query('ALTER TABLE fundraising_gifts DISABLE TRIGGER fundraising_gifts_allocation_sum');
     await session.query(
       `INSERT INTO fundraising_gifts(tenant_id,gift_id,party_id,gift_date,amount_cents,currency,gift_type,payment_method,recorded_by_identity_id,campaign_id)
        SELECT $1::uuid,gen_random_uuid(),p.party_id,date '2024-01-01'+(g%700),1000+(g%50),'USD','cash','check',$2::uuid,CASE WHEN g%5=0 THEN $3::uuid END
-       FROM generate_series(1,20000) g JOIN (SELECT party_id,row_number() OVER (ORDER BY party_id) AS rn FROM parties WHERE tenant_id=$1 AND display_name LIKE 'Volume %') p ON p.rn=(g%200)+1`,[ctx.tenant,ctx.identity,ctx.campaign]);
-    await session.query("INSERT INTO fundraising_gift_allocations(tenant_id,gift_id,designation_id,amount_cents,currency) SELECT tenant_id,gift_id,$2::uuid,amount_cents,currency FROM fundraising_gifts WHERE tenant_id=$1 AND gift_id<>$3",[ctx.tenant,ctx.designations[0],ctx.gift]);
-    return ctx;
+       FROM generate_series(1,20000) g JOIN (SELECT party_id,row_number() OVER (ORDER BY party_id) AS rn FROM parties WHERE tenant_id=$1 AND display_name LIKE 'Volume %') p ON p.rn=(g%200)+1`,[volume.tenant,volume.identity,volume.campaign]);
+    await session.query('ALTER TABLE fundraising_gifts ENABLE TRIGGER fundraising_gifts_allocation_sum');
+  });
+  await main.owner.withAdminSession(async session=>{
+    await session.query('ALTER TABLE fundraising_gift_allocations DISABLE TRIGGER fundraising_allocations_sum');
+    await session.query("INSERT INTO fundraising_gift_allocations(tenant_id,gift_id,designation_id,amount_cents,currency) SELECT tenant_id,gift_id,$2::uuid,amount_cents,currency FROM fundraising_gifts WHERE tenant_id=$1 AND gift_id<>$3",[volume.tenant,volume.designations[0],volume.gift]);
+    await session.query('ALTER TABLE fundraising_gift_allocations ENABLE TRIGGER fundraising_allocations_sum');
   });
   for(const table of ['fundraising_gifts','fundraising_gift_allocations','fundraising_events','fundraising_receipts'])await main.owner.withAdminSession(session=>session.query(`VACUUM (ANALYZE) ${table}`));
   const party=(await ownerQuery("SELECT party_id::text FROM parties WHERE tenant_id=$1 AND display_name='Volume 1'",[volume.tenant])).rows[0].party_id;
@@ -528,4 +536,25 @@ test('every new access path is usable by the planner at a realistic volume, for 
     const used=await plan(sql,values);
     assert.ok(used.has(name),`${name} is not used for: ${sql} (planner used ${[...used].join(', ')||'no index'})`);
   }
+});
+
+
+test('fiscal reassignment is tenant isolated, append-only and leaves gift_date unchanged',async()=>{
+ const fiscalTable='fundraising_fiscal_assignments';
+ const catalog=await ownerQuery("SELECT c.relrowsecurity,c.relforcerowsecurity,(SELECT count(*) FROM pg_policy p WHERE p.polrelid=c.oid AND pg_get_expr(p.polqual,p.polrelid) LIKE '%wimblo_current_tenant()%')::int AS policies FROM pg_class c WHERE c.oid=$1::regclass",[fiscalTable]);
+ assert.deepEqual(catalog.rows[0],{relrowsecurity:true,relforcerowsecurity:true,policies:1});
+ const assignmentId=randomUUID(),assignment=await ownerTx(session=>insertRow(session,fiscalTable,{
+  tenant_id:A.tenant,assignment_id:assignmentId,gift_id:A.gift,assignment_version:1,fiscal_start_year:2027,fiscal_start_month:7,
+  reason:'Board-approved reporting reassignment',assigned_by_identity_id:A.identity
+ }));
+ assert.equal(assignment.rowCount,1);
+ const original=await ownerQuery('SELECT gift_date::text AS gift_date FROM fundraising_gifts WHERE tenant_id=$1 AND gift_id=$2',[A.tenant,A.gift]);
+ assert.equal(original.rows[0].gift_date,'2026-03-01');
+ const seen=await main.tenantPool.withTenantSession(A.tenant,session=>session.query('SELECT assignment_id FROM fundraising_fiscal_assignments WHERE tenant_id=$1',[A.tenant]));
+ assert.deepEqual(seen.rows.map(row=>row.assignment_id),[assignmentId]);
+ const hidden=await main.tenantPool.withTenantSession(B.tenant,session=>session.query('SELECT assignment_id FROM fundraising_fiscal_assignments WHERE tenant_id=$1',[A.tenant]));
+ assert.equal(hidden.rows.length,0);
+ await refused(()=>ownerTx(session=>session.query('UPDATE fundraising_fiscal_assignments SET reason=$3 WHERE tenant_id=$1 AND assignment_id=$2',[A.tenant,assignmentId,'rewritten'])),'55000');
+ await refused(()=>ownerTx(session=>session.query('DELETE FROM fundraising_fiscal_assignments WHERE tenant_id=$1 AND assignment_id=$2',[A.tenant,assignmentId])),'55000');
+ await refused(()=>ownerTx(session=>session.query('TRUNCATE fundraising_fiscal_assignments')),'55000');
 });

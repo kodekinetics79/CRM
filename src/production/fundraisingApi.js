@@ -81,6 +81,7 @@ export function createFundraisingApi(client){
     voidGift:async(id,body,options)=>(await send('POST',`/gifts/${id}/void`,body,options)).gift,
     refundGift:async(id,body,options)=>(await send('POST',`/gifts/${id}/refund`,body,options)).gift,
     acknowledgeGift:async(id,body,options)=>(await send('POST',`/gifts/${id}/acknowledgement`,body,options)).gift,
+    assignGiftFiscalYear:async(id,body,options)=>(await send('POST',`/gifts/${id}/fiscal-assignment`,body,options)),
 
     listPledges:async(values,options)=>(await get('/pledges',values,options)).pledges||[],
     getPledge:async(id,values,options)=>(await get(`/pledges/${id}`,values,options)).pledge,

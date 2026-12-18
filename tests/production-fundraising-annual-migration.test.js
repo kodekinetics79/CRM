@@ -58,17 +58,17 @@ function indexesOf(list){
 const functionBody=name=>statements().find(sql=>sql.startsWith(`CREATE FUNCTION ${name}(`));
 
 test('migration 24 is appended after 23, history 1-23 is checksum-pinned except migration 20, and SCHEMA_VERSION follows',()=>{
- assert.equal(SCHEMA_VERSION,VERSION);
- assert.deepEqual(MIGRATIONS.map(entry=>entry.version),Array.from({length:VERSION},(_,index)=>index+1));
- assert.equal(MIGRATIONS.at(-1).name,NAME);
+ assert.ok(SCHEMA_VERSION>=VERSION);
+ assert.deepEqual(MIGRATIONS.map(entry=>entry.version),Array.from({length:SCHEMA_VERSION},(_,index)=>index+1));
+ assert.equal(MIGRATIONS.find(entry=>entry.version===VERSION).name,NAME);
  assert.equal(MIGRATIONS.filter(entry=>entry.name===NAME).length,1);
  assert.equal(migration().version,VERSION);
  assert.equal(MIGRATIONS[22].name,'grants-pack-v1');
  const history=MIGRATIONS.filter(entry=>entry.version<=23&&entry.version!==20).map(entry=>entry.checksum);
  assert.equal(history.length,22);
  assert.equal(createHash('sha256').update(history.join('\n')).digest('hex'),'c6e888e68888f689f95b7fe629cc7c36eea8b3b7b2a457194f12301d6d8ef112');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,23))).pending.map(entry=>entry.version),[VERSION],'a v23 database upgrades by applying exactly this migration');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,21))).pending.map(entry=>entry.version),[22,23,VERSION]);
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,23))).pending.map(entry=>entry.version),[VERSION,25,26],'a v23 database upgrades by applying this migration and later forward migrations');
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,21))).pending.map(entry=>entry.version),[22,23,VERSION,25,26]);
 });
 
 test('exactly two tables are created with the contracted column names, tenant_id first, referencing tenants',()=>{
@@ -169,7 +169,7 @@ test('indexes: one issued receipt per party, year and currency; gift lookup; lis
  expect('fundraising_annual_receipts_created','fundraising_annual_receipts',['tenant_id','created_at DESC','annual_receipt_id DESC']);
  expect('fundraising_annual_receipt_gifts_gift','fundraising_annual_receipt_gifts',['tenant_id','gift_id']);
  assert.equal(indexes.length,4,'no index beyond the planned ones');
- const earlier=new Set(MIGRATIONS.slice(0,-1).flatMap(entry=>entry.statements).map(squash).map(sql=>sql.match(/^CREATE (?:UNIQUE )?INDEX (\w+) /)?.[1]).filter(Boolean));
+ const earlier=new Set(MIGRATIONS.filter(entry=>entry.version<24).flatMap(entry=>entry.statements).map(squash).map(sql=>sql.match(/^CREATE (?:UNIQUE )?INDEX (\w+) /)?.[1]).filter(Boolean));
  for(const index of indexes){assert.equal(earlier.has(index.name),false,`${index.name} reuses an earlier index name`);assert.ok(index.name.length<=63);}
  const source=read('../server/persistence/migrations.js'),block=source.slice(source.indexOf("migration(24,'fundraising-annual-receipts'"));
  for(const index of indexes){
@@ -267,12 +267,12 @@ test('applying it runs after a bounded lock wait in one transaction, requires a 
   return {rows:[],rowCount:0};
  }};
  const result=await applyMigrations(session);
- assert.deepEqual(result.applied.map(entry=>entry.version),[VERSION]);
+ assert.deepEqual(result.applied.map(entry=>entry.version),[VERSION,25,26]);
  const begin=log.indexOf('BEGIN');
  assert.equal(log[begin+1],"SET LOCAL lock_timeout = '3s'");
  assert.deepEqual(log.slice(begin+2,begin+2+migration().statements.length),migration().statements);
  assert.ok(log.some(sql=>sql.includes('FROM pg_roles')));
- assert.equal(log.filter(sql=>sql.startsWith(`INSERT INTO ${MIGRATION_LEDGER_TABLE}`)).length,1);
+ assert.equal(log.filter(sql=>sql.startsWith(`INSERT INTO ${MIGRATION_LEDGER_TABLE}`)).length,3);
  assert.equal(log.at(-1),'COMMIT');
 });
 

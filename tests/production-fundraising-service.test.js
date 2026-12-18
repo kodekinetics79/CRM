@@ -14,7 +14,7 @@ const INVALID=code(PERSISTENCE_CODES.INVALID),CONFLICT=code(PERSISTENCE_CODES.CO
 
 // A scripted pool: every statement carries a /*marker*/, and the test supplies the rows for the markers it expects.
 function scripted(handlers={}){
-  const calls=[],all={'membership:active':[{active:true}],...handlers};
+  const calls=[],all={'membership:active':[{active:true}],'fr-fiscal:latest':[],'fr-gift:fiscal-version':[],...handlers};
   const session={async query(sql,values=[]){
     const text=String(sql).trim();calls.push({sql:text,values});
     if(['BEGIN','COMMIT','ROLLBACK'].includes(text)||text.includes('/*fr-constraints:immediate*/'))return {rows:[],rowCount:0};
@@ -455,7 +455,7 @@ test('donor summary combines posted monetary gifts, fiscal-year buckets and open
   assert.deepEqual(summary,{partyId,currency:'USD',lifetimeCents:150000,giftCount:4,firstGiftDate:'2023-08-01',lastGiftDate:'2026-05-01',largestGiftCents:100000,
     currentFiscalYear:{label:'2025–2026',totalCents:60000},previousFiscalYear:{label:'2024–2025',totalCents:40000},openPledgeBalanceCents:50000,overduePledgeCents:30000});
   assertScoped(f.calls);
-  const query=f.calls.find(call=>call.sql.includes('/*fr-summary:donor*/'));assert.match(query.sql,/status='posted'/);assert.match(query.sql,/fee_payment/);assert.ok(query.values.includes('2025-07-01')&&query.values.includes('2026-06-30')&&query.values.includes('2024-07-01')&&query.values.includes('2025-06-30'));
+  const query=f.calls.find(call=>call.sql.includes('/*fr-summary:donor*/'));assert.match(query.sql,/status='posted'/);assert.match(query.sql,/fee_payment/);assert.match(query.sql,/fundraising_fiscal_assignments/);assert.ok(query.values.includes(2025)&&query.values.includes(2024)&&query.values.includes(7),'effective fiscal start years and configured start month are bound');
   const empty=await createFundraisingRepository({tenantPool:scripted({'fr-party:exists':[{ok:1}],'fr-settings:get':[settingsRow({fiscal_year_start_month:1})],'fr-summary:donor':[{lifetime_cents:'0',gift_count:0,first_gift_date:null,last_gift_date:null,largest_gift_cents:'0',current_cents:'0',previous_cents:'0'}],'fr-pledge:open':[]}).pool,clock}).getDonorSummary(tenantId,partyId,{asOf:'2026-06-15'});
   assert.equal(empty.firstGiftDate,null);assert.equal(empty.currentFiscalYear.label,'2026');assert.equal(empty.previousFiscalYear.label,'2025');assert.equal(empty.openPledgeBalanceCents,0);
   await assert.rejects(createFundraisingRepository({tenantPool:scripted({'fr-party:exists':[]}).pool,clock}).getDonorSummary(tenantId,partyId),NOT_FOUND);
@@ -467,4 +467,31 @@ test('service wires the repository end to end and takes the actor from its input
   assert.equal(result.created,true);assert.deepEqual(modules.calls.map(call=>call.pack),['fundraising','core']);
   const insert=f.calls.find(call=>call.sql.includes('/*fr-gift:insert*/'));assert.ok(insert.values.includes(actorIdentityId)&&!insert.values.includes(otherActor));
   await assert.rejects(service.createGift({...base,actorRole:'viewer',idempotencyKey:'abc',...input()}),ISOLATION);
+});
+
+
+test('fiscal reassignment is an owner/admin fact that preserves the original gift date and supersedes the previous assignment',async()=>{
+ const fiscal={assignmentId:randomUUID(),assignmentVersion:1,giftId,previousAssignmentId:null,fiscalStartYear:2027,fiscalStartMonth:7,fiscalYearLabel:'2027–2028',reason:'Board-approved reporting reassignment',assignedByIdentityId:actorIdentityId,assignedAt:NOW};
+ const calls=[],updated={...giftRow({gift_date:'2027-06-30',amount_cents:'10000',version:2})};
+ const f=scripted({
+  'fr-settings:get':[settingsRow()],
+  'fr-settings:share':[settingsRow()],
+  'fr-gift:lock':[giftRow({gift_date:'2027-06-30',version:1})],
+  'fr-gift:fiscal-version':[giftRow({gift_date:'2027-06-30',version:2})],
+  'fr-fiscal:insert':[{assignment_id:fiscal.assignmentId,gift_id:giftId,assignment_version:'1',fiscal_start_year:'2027',fiscal_start_month:'7',previous_assignment_id:null,reason:fiscal.reason,assigned_by_identity_id:actorIdentityId,assigned_at:NOW}],
+  'fr-event:insert':{rows:[],rowCount:1},
+  'fr-gift:allocations':allocationRows,
+  'fr-gift:active-receipts':[],
+  'fr-fiscal:previous':[],
+  'fr-fiscal:latest':[{assignment_id:fiscal.assignmentId,gift_id:giftId,assignment_version:'1',fiscal_start_year:'2027',fiscal_start_month:'7',previous_assignment_id:null,reason:fiscal.reason,assigned_by_identity_id:actorIdentityId,assigned_at:NOW}],
+  'fr-gift:fiscal-assignments':[{assignment_id:fiscal.assignmentId,gift_id:giftId,assignment_version:'1',fiscal_start_year:'2027',fiscal_start_month:'7',previous_assignment_id:null,reason:fiscal.reason,assigned_by_identity_id:actorIdentityId,assigned_at:NOW}]
+ });
+ const repository=createFundraisingRepository({tenantPool:f.pool,clock});
+ const service=createFundraisingService({repository,moduleService:moduleServiceFor()});
+ const result=await service.assignGiftFiscalYear({...base,actorRole:'admin',giftId,expectedVersion:1,fiscalStartYear:2027,reason:fiscal.reason});
+ assert.equal(result.gift.giftDate,'2027-06-30');
+ assert.equal(result.gift.fiscalAssignment.fiscalStartYear,2027);
+ assert.equal(result.gift.fiscalAssignment.reason,fiscal.reason);
+ assert.equal(result.gift.version,2);
+ await assert.rejects(service.assignGiftFiscalYear({...base,actorRole:'staff',giftId,expectedVersion:1,fiscalStartYear:2027,reason:fiscal.reason}),ISOLATION);
 });

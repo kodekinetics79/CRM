@@ -125,7 +125,7 @@ test('the application role receives only the grants it needs, and its name is va
  for(const table of TENANT_TABLES.filter(name=>!['tenants','object_metadata'].includes(name))){
   const expected=['party_events','opportunity_stage_events','crm_activities','crm_task_events','crm_note_revisions','crm_attachment_links','crm_ownership_events','fundraising_events','fundraising_receipt_profiles','grant_events','fundraising_annual_receipt_gifts'].includes(table)
    ?`GRANT SELECT, INSERT ON ${table} TO wimblo_app`
-   :['crm_subjects','crm_tasks','crm_notes','crm_saved_reports','crm_import_batches','crm_import_source_mappings','fundraising_settings','fundraising_receipt_counters','fundraising_campaigns','fundraising_designations','fundraising_pledges','fundraising_gifts','fundraising_receipts','grant_applications','grant_documents','grant_milestones','grant_gift_links','fundraising_annual_receipts'].includes(table)
+   :['crm_subjects','crm_tasks','crm_notes','crm_saved_reports','crm_import_batches','crm_import_source_mappings','fundraising_settings','fundraising_receipt_counters','fundraising_campaigns','fundraising_designations','fundraising_pledges','fundraising_gifts','fundraising_receipts','grant_applications','grant_documents','grant_milestones','grant_gift_links','fundraising_annual_receipts','fundraising_fiscal_assignments'].includes(table)
     ?`GRANT SELECT, INSERT, UPDATE ON ${table} TO wimblo_app`
     :`GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO wimblo_app`;
   assert.ok(grants.includes(expected),table);

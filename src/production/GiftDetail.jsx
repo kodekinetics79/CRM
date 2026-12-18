@@ -11,8 +11,9 @@ import {ACK_CHANNELS,GIFT_KINDS,GIFT_STATUSES,GIFT_TYPES,PAYMENT_METHODS,designa
 import {formatMoney} from './fundraisingMoney.js';
 
 const EVENT_LABELS={'gift.created':'Gift recorded','gift.corrected':'Gift corrected','gift.voided':'Gift voided','gift.refunded':'Gift refunded','gift.acknowledged':'Gift acknowledged',
-  'receipt.prepared':'Receipt prepared','receipt.issued':'Receipt issued','receipt.voided':'Receipt voided','receipt.reissue_prepared':'Replacement receipt prepared'};
+  'gift.fiscal_year_reassigned':'Fiscal year reassigned','receipt.prepared':'Receipt prepared','receipt.issued':'Receipt issued','receipt.voided':'Receipt voided','receipt.reissue_prepared':'Replacement receipt prepared'};
 const REASON={name:'reason',label:'Reason',type:'textarea',required:true,maxLength:2000,help:'Recorded in the gift history.'};
+function fiscalStartYear(gift){const label=gift.fiscalAssignment?.fiscalYearLabel,start=label?.split('–')[0]??gift.giftDate.slice(0,4);return String(Number(start));}
 
 // One gift: facts, allocations, history and the actions the signed-in role may take. Every change carries the saved version;
 // a 409 from the server becomes a Reload prompt rather than a silent overwrite.
@@ -42,6 +43,14 @@ export default function GiftDetail({client,access,giftId,reference,donors,locale
     correct:<FundraisingDialog title="Correct gift" onClose={close} idPrefix="fr-correct">
       <GiftEntryForm client={client} gift={gift} donor={{partyId:gift.partyId,displayName:donorName}} designations={designations} campaigns={campaigns} locale={locale} today={today} heading={false}
         onSaved={updated=>{resource.reload();onChanged?.(updated);}} onCancel={close} onReload={reload}/></FundraisingDialog>,
+    fiscal:<FundraisingActionDialog title="Reassign reporting fiscal year" idPrefix="fr-fiscal"
+      description="The transaction date stays unchanged. This changes only the fiscal year used by reports and preserves the previous assignment in history."
+      submitLabel="Reassign fiscal year" onClose={close} onReload={reload}
+      fields={[
+        {name:'fiscalStartYear',label:'Fiscal start year',type:'number',required:true,min:1900,max:9998,value:fiscalStartYear(gift),help:'The year in which the fiscal period starts. The server uses the saved start month.'},
+        {...REASON,help:'Recorded with the assignment and retained in gift history.'}
+      ]}
+      onSubmit={async values=>done((await api.assignGiftFiscalYear(gift.giftId,{expectedVersion:gift.version,fiscalStartYear:values.fiscalStartYear,reason:values.reason})).gift)}/>,
     receipt:<ReceiptPrepareDialog client={client} gift={gift} locale={locale} onClose={close} onReload={reload} onDone={done}/>
   };
   return <article className="fr-detail" aria-labelledby="fr-gift-title">
@@ -49,7 +58,7 @@ export default function GiftDetail({client,access,giftId,reference,donors,locale
       <h2 id="fr-gift-title">Gift of {money(gift.amountCents)}</h2></div>{statusBadge(gift.status,GIFT_STATUSES)}</header>
     {gift.status!=='posted'?<p className="fr-note">This gift is {gift.status}{gift.statusReason?`: ${gift.statusReason}`:''}{gift.refundDate?` (refunded ${gift.refundDate})`:''}. It no longer counts toward totals.</p>:null}
     <dl className="fr-facts">
-      <div><dt>Donor</dt><dd>{donorName}</dd></div><div><dt>Gift date</dt><dd>{gift.giftDate}</dd></div>
+      <div><dt>Donor</dt><dd>{donorName}</dd></div><div><dt>Transaction date</dt><dd>{gift.giftDate}</dd></div><div><dt>Reporting fiscal year</dt><dd>{gift.fiscalAssignment?.fiscalYearLabel||'From transaction date'}</dd></div>
       <div><dt>Type</dt><dd>{labelOf(GIFT_TYPES,gift.giftType)}</dd></div><div><dt>Payment method</dt><dd>{labelOf(PAYMENT_METHODS,gift.paymentMethod)}</dd></div>
       <div><dt>Kind</dt><dd>{labelOf(GIFT_KINDS,gift.giftKind)}</dd></div><div><dt>Campaign</dt><dd>{campaigns.find(item=>item.campaignId===gift.campaignId)?.name||'No campaign'}</dd></div>
       <div><dt>External reference</dt><dd>{gift.externalRef||'None'}</dd></div><div><dt>Notes</dt><dd>{gift.notes||'None'}</dd></div>
@@ -61,6 +70,7 @@ export default function GiftDetail({client,access,giftId,reference,donors,locale
       {access.canWrite&&posted&&!gift.acknowledgement&&!isFee?<button type="button" onClick={()=>setDialog('ack')}>Acknowledge gift</button>:null}
       {access.canWrite&&posted&&!hasReceipt&&!isFee?<button type="button" onClick={()=>setDialog('receipt')}>Prepare receipt</button>:null}
       {access.canWrite&&posted?<button type="button" className="prod-danger" onClick={()=>setDialog('void')}>Void gift</button>:null}
+      {access.canAdmin&&posted?<button type="button" onClick={()=>setDialog('fiscal')}>Reassign fiscal year</button>:null}
       {access.canAdmin&&posted?<button type="button" className="prod-danger" onClick={()=>setDialog('refund')}>Refund gift</button>:null}
     </div>:null}
     {access.canWrite&&posted&&hasReceipt?<p className="fr-note">A receipt has been issued for this gift. Void the receipt before correcting it.</p>:null}

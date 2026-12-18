@@ -50,6 +50,7 @@ const correctionSchema=z.object({
 const voidSchema=z.object({expectedVersion:version,reason}).strict();
 const refundSchema=z.object({expectedVersion:version,reason,refundDate:date}).strict();
 const acknowledgementSchema=z.object({expectedVersion:version,acknowledgedOn:date,channel:z.enum(ACKNOWLEDGEMENT_CHANNELS),notes:note(2000)}).strict();
+const fiscalAssignmentSchema=z.object({expectedVersion:version,fiscalStartYear:z.number().int().min(1900).max(9998),reason:reason}).strict();
 const pledgeSchema=z.object({
   pledgeId:uuid.optional(),partyId:uuid,name:z.string().trim().min(1).max(250),amountCents:cents,currency:z.string().trim().length(3).optional(),startDate:date,
   installments:z.number().int().min(1).max(120),frequency:z.enum(PLEDGE_FREQUENCIES),designationId:uuid.nullable().optional(),campaignId:uuid.nullable().optional(),
@@ -132,6 +133,7 @@ export function installFundraisingRoutes(app,{fundraisingService,requireTenantSe
   const giftAction=(path,schema,method)=>router.post(`/gifts/:id/${path}`,...(path==='refund'?admin:write),async(req,res)=>
     res.json(await service[method]({...parse(schema,req.body),giftId:parse(uuid,req.params.id,'Gift ID'),...context(req)})));
   giftAction('corrections',correctionSchema,'correctGift');giftAction('void',voidSchema,'voidGift');giftAction('refund',refundSchema,'refundGift');giftAction('acknowledgement',acknowledgementSchema,'acknowledgeGift');
+  router.post('/gifts/:id/fiscal-assignment',...admin,async(req,res)=>res.json(await service.assignGiftFiscalYear({...parse(fiscalAssignmentSchema,req.body),giftId:parse(uuid,req.params.id,'Gift ID'),...context(req)})));
 
   router.get('/pledges',...read,async(req,res)=>res.json({pledges:await service.listPledges({...definedOnly(parse(pledgesQuery,req.query,'Query')),...context(req)})}));
   router.post('/pledges',...write,async(req,res)=>res.status(201).json({pledge:await service.createPledge({...parse(pledgeSchema,req.body),...context(req)})}));
