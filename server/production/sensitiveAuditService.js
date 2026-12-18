@@ -5,7 +5,7 @@ import {currentAuditSession} from './auditContext.js';
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SECRET_KEY=/password|passwd|secret|token|authorization|cookie|csrf|private[_-]?key|ciphertext/i;
 const fail=message=>persistenceFail(PERSISTENCE_CODES.INVALID,message);
-const refuse=message=>persistenceFail(PERSISTENCE_CODES.ISOLATION,message);
+const refuse=message=>persistenceFail(PERSISTENCE_CODES.ISOLATION,message,{reason:'audit_context'});
 const uuid=(value,label)=>{if(typeof value!=='string'||!UUID.test(value))fail(`${label} must be a UUID.`);return value.toLowerCase();};
 const text=(value,label,max=200)=>{const out=typeof value==='string'?value.trim():'';if(!out||out.length>max)fail(`${label} must contain between 1 and ${max} characters.`);return out;};
 

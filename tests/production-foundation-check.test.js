@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {TENANT_TABLES,TENANT_FOUNDATION_TABLES} from '../server/persistence/roles.js';
+const forcedTableCount=TENANT_TABLES.length+TENANT_FOUNDATION_TABLES.length;
 import {evaluateProductionFoundation,redactedReadinessJson,describeUnprobedGates,objectStorageEvidence,ACCEPTED_STORAGE_PROVIDERS,ATTESTED_GATE_IDS} from '../scripts/production-foundation-check.mjs';
 
 // `probed:true` is what an independent probe (not an env string or an operator-written file) would set.
 // Nothing in collectProductionFoundationEvidence sets it today, so real runs can only reach Attested.
 const passEvidence=({probed=true}={})=>({
  runtimeProfile:{valid:true,probed},runtimeRoles:{valid:true,distinct:true},schema:{valid:true,currentVersion:16,targetVersion:16,ledgerValid:true},
- rowLevelSecurity:{valid:true,forcedTables:53,expectedTables:53},controlPrivileges:{valid:true},objectStorage:{valid:true,privateConfirmed:true,probed},
+ rowLevelSecurity:{valid:true,forcedTables:forcedTableCount,expectedTables:forcedTableCount},controlPrivileges:{valid:true},objectStorage:{valid:true,privateConfirmed:true,probed},
  mfaKey:{valid:true,distinctFromBackup:true,probed},processes:{valid:true,webHealthy:true,workerHealthy:true,ageSeconds:30,probed},
  deadLetters:{valid:true,count:0},backup:{valid:true,configured:true,privateConfirmed:true,ageSeconds:3600,probed}
 });
@@ -38,6 +40,7 @@ test('every missing or unsafe production gate blocks with a fixed reason code',(
 test('schema, process freshness, dead letters and key separation fail closed',()=>{
  for(const mutate of [
   evidence=>{evidence.schema.currentVersion=10;},
+  evidence=>{evidence.rowLevelSecurity.forcedTables--;},
   evidence=>{evidence.processes.ageSeconds=301;},
   evidence=>{evidence.deadLetters.count=1;},
   evidence=>{evidence.mfaKey.distinctFromBackup=false;}

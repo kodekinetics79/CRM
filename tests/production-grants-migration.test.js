@@ -466,7 +466,7 @@ test('the real-Postgres tests exist, cover the schema risks, and fail (never sil
  assert.doesNotMatch(api,/\bskip\b/i);
  for(const needle of ['createGrantsRepository','grants.milestone_reminder','fundraising_gifts'])assert.ok(api.includes(needle),`api test covers ${needle}`);
  const pkg=JSON.parse(read('../package.json')).scripts['verify:postgres-boundaries'];
- assert.ok(pkg.includes('tests/integration/production-grants-schema-postgres.test.js')&&pkg.includes('tests/integration/production-grants-api-postgres.test.js'),'both files run in verify:postgres-boundaries');
+ assert.ok(pkg.split(/\s+/).includes('tests/integration/*.test.js'),'all shipped integration files run in verify:postgres-boundaries');
 });
 
 test('no explicitly named CHECK collides with the automatic name of an inline column CHECK (PostgreSQL would refuse the whole migration)',()=>{

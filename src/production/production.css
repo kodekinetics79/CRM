@@ -150,3 +150,11 @@
 @media (max-width:700px){.fr-annual-form{max-width:none}}
 @media (forced-colors:active){.fr-annual{border-top-color:CanvasText}.fr-annual-gifts tfoot th,.fr-annual-gifts tfoot td{border-top-color:CanvasText}}
 @media print{.fr-annual-receipt{border:0;padding:0;max-width:none}.fr-annual-gifts{break-inside:auto}.fr-annual-gifts tr{break-inside:avoid}}
+
+/* Core relationship layout follows the space left by the navigation rail. */
+.party-workspace{container-type:inline-size}
+.relationship-workspace{min-width:0;container-type:inline-size;overflow-wrap:anywhere}
+.relationship-workflows form,.relationship-workflows input,.relationship-workflows select,.relationship-workflows textarea{min-width:0}
+.party-list button{min-width:0;overflow-wrap:anywhere}
+@container (max-width:850px){.party-layout{grid-template-columns:minmax(0,1fr)}}
+@container (max-width:600px){.relationship-workflows{grid-template-columns:minmax(0,1fr)}}

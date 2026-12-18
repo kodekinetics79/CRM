@@ -84,7 +84,7 @@ test('missing, unposted, acknowledged and recorderless gifts are suppressed with
 });
 
 test('a recorder who is no longer an active member, or a vanished donor, suppresses instead of failing forever',async()=>{
- const inactive=fixture({createTask:async()=>{throw new PersistenceError(PERSISTENCE_CODES.ISOLATION,'Active tenant membership is required.');}});
+ const inactive=fixture({createTask:async()=>{throw new PersistenceError(PERSISTENCE_CODES.ISOLATION,'Active tenant membership is required.',{reason:'inactive_membership'});}});
  assert.deepEqual(await run(inactive),{outcome:'suppressed',reason:'recorder_inactive',giftId});
  const gone=fixture({createTask:async()=>{throw new PersistenceError(PERSISTENCE_CODES.NOT_FOUND,'CRM subject was not found.');}});
  assert.deepEqual(await run(gone),{outcome:'suppressed',reason:'missing_party',giftId});
@@ -189,4 +189,11 @@ test('loadFundraisingRepository tolerates only an absent repository module and l
  await assert.rejects(()=>loadFundraisingRepository({tenantPool:{},jobRepository:{},importModule:async()=>{throw other;}}),/pg-nope/);
  await assert.rejects(()=>loadFundraisingRepository({tenantPool:{},jobRepository:{},importModule:async()=>{throw new SyntaxError('broken');}}),/broken/);
  await assert.rejects(()=>loadFundraisingRepository({tenantPool:{},jobRepository:{},importModule:async()=>({})}),/createFundraisingRepository/);
+});
+
+test('unclassified isolation and database audit permission failures propagate for retry',async()=>{
+ for(const detail of [{},{pgCode:'42501'},{reason:'audit_context'}]){
+  const failure=new PersistenceError(PERSISTENCE_CODES.ISOLATION,'audit unavailable',detail);
+  await assert.rejects(()=>run(fixture({createTask:async()=>{throw failure;}})),error=>error===failure);
+ }
 });

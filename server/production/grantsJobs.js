@@ -57,8 +57,8 @@ export function createGrantsJobHandlers({grantsRepository,crmRepository,moduleSe
     // dueAt stays null: a date-only value would shift across time zones, so the due date lives in the title.
     await crmRepository.createTask({tenantId,taskId:jobId,subjectId:milestone.funderPartyId,ownerIdentityId:milestone.ownerIdentityId,actorIdentityId:milestone.ownerIdentityId,title});
    }catch(error){
-    // createTask checks active membership (ISOLATION) and the funder subject (NOT_FOUND); neither can succeed on retry.
-    if(error?.code===PERSISTENCE_CODES.ISOLATION)return suppressed('owner_ineligible');
+    // Suppress only confirmed business ineligibility; database/audit failures must retry.
+    if(error?.code===PERSISTENCE_CODES.ISOLATION&&['inactive_membership','worker_actor_ineligible'].includes(error.detail?.reason))return suppressed('owner_ineligible');
     if(error?.code===PERSISTENCE_CODES.NOT_FOUND)return suppressed('missing_party');
     // Lost a race with another attempt of the same job: the task now exists, which is a replay.
     if(error?.code===PERSISTENCE_CODES.CONFLICT&&error.detail?.pgCode==='23505'){const task=await existingTask(tenantId,jobId);if(task)return replayed(task,jobId,milestoneId);}

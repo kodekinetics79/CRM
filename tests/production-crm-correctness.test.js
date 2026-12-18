@@ -72,7 +72,11 @@ test('party directory offers bounded paging and appends the next page',async()=>
  const first=Array.from({length:100},(_,index)=>({partyId:`party-${index}`,displayName:`Party ${String(index).padStart(3,'0')}`,partyType:'person',status:'active',version:1})),second={partyId:'party-100',displayName:'Party 100',partyType:'person',status:'active',version:1},calls=[];
  const client={request:async path=>{calls.push(path);const query=new URLSearchParams(path.split('?')[1]),offset=Number(query.get('offset')||0);return {parties:offset===0?first:offset===100?[second]:[]};}};
  const modules=[{code:'core',capabilities:{read:true,write:true,export:true}}],session={identity:{identityId:'identity',displayName:'Staff'},membership:{membershipId:'membership',role:'staff'}};
- const h=harness('src/production/CrmWorkspace.jsx'),props={client,session,memberships:[],modules,initialRoute:'people'};h.render(props);h.effects()[0]();await flush();await flush();let tree=h.render(props),more=find(tree,node=>node.type==='button'&&React.Children.toArray(node.props.children).includes('Load more relationships'));
+ const h=harness('src/production/CrmWorkspace.jsx'),props={client,session,memberships:[],modules,initialRoute:'people'};h.render(props);
+ // Mount all effects: directory loading must not depend on its position relative to navigation effects.
+ for(const effect of h.effects())effect();
+ await flush();await flush();assert.equal(calls[0],'/crm/parties?limit=100&offset=0');
+ let tree=h.render(props),more=find(tree,node=>node.type==='button'&&React.Children.toArray(node.props.children).includes('Load more relationships'));
  assert.ok(more);await more.props.onClick();await flush();tree=h.render(props);assert.match(renderToStaticMarkup(tree),/Party 100/);assert.ok(calls.includes('/crm/parties?limit=100&offset=100'));
 });
 

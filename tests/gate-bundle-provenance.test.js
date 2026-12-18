@@ -26,6 +26,15 @@ test('a bundle built from the legacy evaluator is rejected',async t=>{
  assert.match(result.problems.join('\n'),/legacy evaluator/i);
 });
 
+test('synthetic business datasets in a separate production chunk are rejected',async t=>{
+ for(const marker of ['Northstar Synthetic Foundation','Literacy programme 2027 (Synthetic)','Riverbend Community Fund (Synthetic)']){
+  const dist=await distWith(t,{'index-a.js':'x="Sign-out not confirmed"','unexpected-data.js':JSON.stringify(marker)});
+  const result=await checkBundleProvenance(dist);
+  assert.equal(result.ok,false,marker);
+  assert.match(result.problems.join('\n'),/synthetic business data/i);
+ }
+});
+
 test('a bundle without the SaaS client marker is rejected, and an empty dist is not vacuously fine',async t=>{
  const missing=await checkBundleProvenance(await distWith(t,{'index-a.js':'x=1'}));
  assert.equal(missing.ok,false);

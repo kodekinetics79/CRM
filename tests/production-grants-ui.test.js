@@ -1017,7 +1017,9 @@ test('grants source stays inside the house rules: no network, storage, dialogs, 
     assert.doesNotMatch(source,/\bfetch\(|localStorage|sessionStorage|dangerouslySetInnerHTML|\bconfirm\(|\balert\(|parseFloat|toFixed|Math\.round/,`${name} uses a forbidden API`);
     assert.ok(source.split('\n').every(line=>line.length<=240),`${name} has an over-long line`);
   }
-  const css=readFileSync(new URL('production.css',dir),'utf8'),grants=css.slice(css.indexOf('/* grants pack'));
+  const css=readFileSync(new URL('production.css',dir),'utf8'),start=css.indexOf('/* grants pack'),end=css.indexOf('/* fundraising annual employee receipts:',start);
+  assert.ok(start>=0&&end>start,'grants CSS has explicit section boundaries');
+  const grants=css.slice(start,end);
   assert.ok(grants.length>100,'grants CSS block exists');
   assert.doesNotMatch(grants,/#[0-9a-fA-F]{3,8}\b|rgba?\(|gradient|box-shadow/);
   assert.deepEqual([...new Set([...grants.matchAll(/max-width:(\d+)px/g)].map(match=>match[1]))].sort(),['700','900']);

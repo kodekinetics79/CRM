@@ -223,13 +223,13 @@ export function createCrmRepository({tenantPool,jobRepository=null,auditService=
     return tenantPool.withTenantSession(tenant,async session=>mapSubject(await getSubjectWithSession(session,tenant,subject)));
   }
 
-  async function requireActiveMembership(session,tenant,identity){
-    if(auditService)await auditService.assertActor(session,tenant,identity);
+  async function requireActiveMembership(session,tenant,identity,{actor=true}={}){
+    if(actor&&auditService)await auditService.assertActor(session,tenant,identity);
     const {rows:[row]}=await session.query(
       `/*membership:active*/ SELECT wimblo_platform.active_membership($1,$2) AS active`,
       [tenant,identity]
     );
-    if(!row?.active)persistenceFail(PERSISTENCE_CODES.ISOLATION,'Active tenant membership is required.');
+    if(!row?.active)persistenceFail(PERSISTENCE_CODES.ISOLATION,'Active tenant membership is required.',{reason:'inactive_membership'});
   }
 
   async function appendEvent(session,{tenantId,eventId=randomUUID(),targetType,targetId,action,actorIdentityId=null,details={}}){
@@ -674,6 +674,7 @@ export function createCrmRepository({tenantPool,jobRepository=null,auditService=
   }
 
   async function appendTaskEvent(session,{tenant,taskId,subjectId,action,actor,details={}}){
+    if(auditService)await auditService.recordInTransaction(session,{tenantId:tenant,actorIdentityId:actor,action:`crm.task.${action}`,targetType:'task',targetId:taskId,details});
     await session.query(
       `/*task-event:insert*/ INSERT INTO crm_task_events(tenant_id,event_id,task_id,subject_id,action,actor_identity_id,details,occurred_at)
        VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::timestamptz)`,
@@ -691,7 +692,7 @@ export function createCrmRepository({tenantPool,jobRepository=null,auditService=
     const tenant=uuid(input.tenantId,'Tenant ID'),taskId=uuid(input.taskId??randomUUID(),'Task ID'),subjectId=uuid(input.subjectId,'Subject ID'),owner=uuid(input.ownerIdentityId,'Owner identity ID'),actor=uuid(input.actorIdentityId,'Actor identity ID');
     const title=text(input.title,'Task title',300),details=optionalText(input.details,'Task details',4000),dueAt=input.dueAt==null?null:instant(input.dueAt,'Task due time'),reminderAt=input.reminderAt==null?null:instant(input.reminderAt,'Task reminder time');
     return tenantPool.withTransaction(tenant,async session=>{
-      await getSubjectWithSession(session,tenant,subjectId);await requireActiveMembership(session,tenant,owner);await requireActiveMembership(session,tenant,actor);
+      await getSubjectWithSession(session,tenant,subjectId);await requireActiveMembership(session,tenant,owner,{actor:false});await requireActiveMembership(session,tenant,actor);
       const created=now();
       const {rows:[row]}=await session.query(
         `/*task:insert*/ INSERT INTO crm_tasks(tenant_id,task_id,subject_id,title,details,status,owner_identity_id,due_at,reminder_at,created_at,updated_at)
@@ -712,7 +713,7 @@ export function createCrmRepository({tenantPool,jobRepository=null,auditService=
       if(!current)persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'Task was not found.');
       if(Number(current.version)!==expected)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Task version conflict. Reload before retrying.');
       await requireActiveMembership(session,tenant,actor);
-      const owner=input.ownerIdentityId===undefined?current.owner_identity_id:uuid(input.ownerIdentityId,'Owner identity ID');if(owner!==current.owner_identity_id)await requireActiveMembership(session,tenant,owner);
+      const owner=input.ownerIdentityId===undefined?current.owner_identity_id:uuid(input.ownerIdentityId,'Owner identity ID');if(owner!==current.owner_identity_id)await requireActiveMembership(session,tenant,owner,{actor:false});
       const status=input.status===undefined?current.status:oneOf(input.status,TASK_STATUSES,'Task status');
       const completedAt=status==='completed'?(current.completed_at??now()):null;
       const reminderAt=input.reminderAt===undefined?current.reminder_at:input.reminderAt===null?null:instant(input.reminderAt,'Task reminder time');
@@ -811,7 +812,7 @@ export function createCrmRepository({tenantPool,jobRepository=null,auditService=
     return tenantPool.withTransaction(tenant,async session=>{
       const current=await getSubjectWithSession(session,tenant,subjectId,{lock:true});
       if(Number(current.version)!==expected)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Subject version conflict. Reload before retrying.');
-      await requireActiveMembership(session,tenant,actor);if(owner)await requireActiveMembership(session,tenant,owner);
+      await requireActiveMembership(session,tenant,actor);if(owner)await requireActiveMembership(session,tenant,owner,{actor:false});
       if((current.owner_identity_id??null)===owner)fail('Subject owner must change.');
       const {rows:[updated]}=await session.query(`/*subject:owner-update*/ UPDATE crm_subjects SET owner_identity_id=$3,version=version+1,updated_at=$4::timestamptz WHERE tenant_id=$1 AND subject_id=$2 AND version=$5 RETURNING *`,[tenant,subjectId,owner,now(),expected]);
       if(current.subject_type==='lead'||current.subject_type==='opportunity'){

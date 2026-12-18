@@ -26,6 +26,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {verifyPopulatedHistoryRecovery} from '../tests/fixtures/postgres-history-recovery.mjs';
 import {redactCertificationDiagnostic} from './certification-redaction.mjs';
 import {S3Client,PutObjectCommand,GetObjectCommand,DeleteObjectCommand,CreateBucketCommand,HeadBucketCommand} from '@aws-sdk/client-s3';
 import {
@@ -111,13 +112,24 @@ async function main(){
   await s.query(`CREATE DATABASE ${RESTORE_DB}`);
  });
 
- // Owner connections: migrations and grants only.
+ // Owner connections: migrations, tenant bootstrap and explicit offline recovery only.
  const ownerMain=createPostgresPool({connectionString:url(MAIN_DB),max:2,applicationName:'wimblo-verify-owner'});
  const ownerRestore=createPostgresPool({connectionString:url(RESTORE_DB),max:2,applicationName:'wimblo-verify-owner'});
- // Application connections: everything the boundary does.
+ // Application connections: normal tenant operations and backup export.
  const pool=createPostgresPool({connectionString:appUrl(MAIN_DB),max:8,applicationName:'wimblo-verify'});
  const restorePool=createPostgresPool({connectionString:appUrl(RESTORE_DB),max:4,applicationName:'wimblo-verify-restore'});
  const workspaceDir=await mkdtemp(join(tmpdir(),'wimblo-verify-'));
+ const registerTenant=(owner,tenantId,tenant={})=>owner.withTransaction(tenantId,s=>s.query(
+  "INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,$2,'us-ca','us-east-1','us-east-1') ON CONFLICT (tenant_id) DO NOTHING",
+  [tenantId,tenant.name||'Verification tenant']));
+ const runtimeRepository=async({tenantId,tenant={},pool:runtimePool=pool,owner=ownerMain})=>{
+  await registerTenant(owner,tenantId,tenant);
+  return createPostgresRepository({pool:runtimePool,tenantId,tenant,ensureTenant:false});
+ };
+ const recoveryRepository=async(tenantId,owner=ownerRestore)=>{
+  await registerTenant(owner,tenantId);
+  return createPostgresRepository({pool:owner,tenantId,ensureTenant:false,requireRowLevelSecurity:false,allowOwnerRestore:true});
+ };
 
  try{
   // ------------------------------------------------ 1. explicit migrations
@@ -166,8 +178,8 @@ async function main(){
   });
   await step('PostgreSQL implementation passes the identical suite',async()=>{
    const run=await runRepositoryConformance({
-    createRepository:()=>createPostgresRepository({pool,tenantId:randomUUID()}),
-    createEmptyRepository:()=>createPostgresRepository({pool,tenantId:randomUUID()}),
+    createRepository:()=>runtimeRepository({tenantId:randomUUID()}),
+    createEmptyRepository:()=>recoveryRepository(randomUUID(),ownerMain),
     label:'postgres'});
    postgresChecks=run.passed;
    return {checks:run.passed,failed:run.failed};
@@ -186,8 +198,8 @@ async function main(){
    return {refusedRole:'owner/superuser',acceptedRole:effective.role,forcedTables:effective.tables};
   });
   const tenantA=randomUUID(),tenantB=randomUUID();
-  const repoA=await createPostgresRepository({pool,tenantId:tenantA,tenant:{name:'Tenant A'}});
-  const repoB=await createPostgresRepository({pool,tenantId:tenantB,tenant:{name:'Tenant B'}});
+  const repoA=await runtimeRepository({tenantId:tenantA,tenant:{name:'Tenant A'}});
+  const repoB=await runtimeRepository({tenantId:tenantB,tenant:{name:'Tenant B'}});
   await step('two tenants hold same-identity records without collision',async()=>{
    await repoA.createRecord('constituents',{id:'shared-id',name:'Tenant A donor',version:1});
    await repoB.createRecord('constituents',{id:'shared-id',name:'Tenant B donor',version:1});
@@ -268,8 +280,8 @@ async function main(){
   // ----------------------------------------------- 5. access-path indexes
   line('\n5. Search and reporting access paths');
   const tenantC=randomUUID(),tenantD=randomUUID();
-  const repoC=await createPostgresRepository({pool,tenantId:tenantC,tenant:{name:'Volume tenant C'}});
-  const repoD=await createPostgresRepository({pool,tenantId:tenantD,tenant:{name:'Volume tenant D'}});
+  const repoC=await runtimeRepository({tenantId:tenantC,tenant:{name:'Volume tenant C'}});
+  const repoD=await runtimeRepository({tenantId:tenantD,tenant:{name:'Volume tenant D'}});
   await step('volume seeded for planner-realistic index checks',async()=>{
    // tenantA carries a moderate, repository-written workload; it is the tenant
    // the backup and restore verification later operates on.
@@ -383,6 +395,7 @@ async function main(){
   line('\n7. Backup, restore into a fresh database, and restore verification');
   await ownerRestore.withAdminSession(s=>applyMigrations(s));
   for(const grant of applicationRoleGrants(APP_ROLE))await ownerRestore.withAdminSession(s=>s.query(grant));
+  await step('populated adjustment and sensitive-audit histories survive exact owner recovery with runtime guards',()=>verifyPopulatedHistoryRecovery({owner:ownerMain,restoreOwner:ownerRestore,tenantPool:pool,restoreTenantPool:restorePool}));
   let archive=null,manifest=null;
   await step('an encrypted logical backup records counts, checksums and cent totals',async()=>{
    const backup=await createTenantBackup({repository:repoA,encryptionKey:KEY});
@@ -392,28 +405,28 @@ async function main(){
   });
   await step('a tampered archive fails authentication instead of restoring',async()=>{
    const tampered=Buffer.from(archive);tampered[tampered.length-1]^=0xff;
-   const error=await throws(()=>restoreTenantBackup({archive:tampered,encryptionKey:KEY,createTargetRepository:()=>createPostgresRepository({pool:restorePool,tenantId:tenantA})}),PERSISTENCE_CODES.VERIFICATION,'tampered archive');
+   const error=await throws(()=>restoreTenantBackup({archive:tampered,encryptionKey:KEY,createTargetRepository:()=>recoveryRepository(tenantA)}),PERSISTENCE_CODES.VERIFICATION,'tampered archive');
    return error.message.slice(0,70);
   });
   await step('a wrong key fails authentication instead of restoring',async()=>{
-   const error=await throws(()=>restoreTenantBackup({archive,encryptionKey:'c'.repeat(64),createTargetRepository:()=>createPostgresRepository({pool:restorePool,tenantId:tenantA})}),PERSISTENCE_CODES.VERIFICATION,'wrong key');
+   const error=await throws(()=>restoreTenantBackup({archive,encryptionKey:'c'.repeat(64),createTargetRepository:()=>recoveryRepository(tenantA)}),PERSISTENCE_CODES.VERIFICATION,'wrong key');
    return error.message.slice(0,70);
   });
   await step('restore into a FRESH database proves row and checksum equality',async()=>{
-   const restored=await restoreTenantBackup({archive,encryptionKey:KEY,createTargetRepository:()=>createPostgresRepository({pool:restorePool,tenantId:tenantA}),expectedTenantId:tenantA});
+   const restored=await restoreTenantBackup({archive,encryptionKey:KEY,createTargetRepository:()=>recoveryRepository(tenantA),expectedTenantId:tenantA});
    assert(restored.verification.verified,'restore verification did not pass');
-   const target=await createPostgresRepository({pool:restorePool,tenantId:tenantA});
+   const target=await createPostgresRepository({pool:restorePool,tenantId:tenantA,ensureTenant:false});
    const evidence=await verifyRestore({manifest,source:repoA,restored:target});
    await target.close();
    return {database:RESTORE_DB,rows:evidence.rowCounts,collections:evidence.collections,financial:evidence.financial,verifiedAgainst:evidence.comparisons.map(c=>c.against)};
   });
   await step('a restore into a non-empty tenant is refused rather than merged',async()=>{
-   const error=await throws(()=>restoreTenantBackup({archive,encryptionKey:KEY,createTargetRepository:()=>createPostgresRepository({pool:restorePool,tenantId:tenantA})}),PERSISTENCE_CODES.CONFLICT,'non-empty restore');
+   const error=await throws(()=>restoreTenantBackup({archive,encryptionKey:KEY,createTargetRepository:()=>recoveryRepository(tenantA)}),PERSISTENCE_CODES.CONFLICT,'non-empty restore');
    return error.message.slice(0,80);
   });
   await step('an independent server-side digest agrees with the process-side digest',async()=>{
    const source=await repoA.serverSideDigest();
-   const target=await createPostgresRepository({pool:restorePool,tenantId:tenantA});
+   const target=await createPostgresRepository({pool:restorePool,tenantId:tenantA,ensureTenant:false});
    const restored=await target.serverSideDigest();
    await target.close();
    equal(restored,source,'server-side md5 digests');
@@ -446,6 +459,7 @@ async function main(){
    return {unconverted:inventory.unconverted,refused:true};
   });
   await step('the acknowledged copy verifies row counts, ids, checksums and integer-cent totals',async()=>{
+   await registerTenant(ownerMain,legacyTenant,{name:'Legacy workspace'});
    const evidence=await migrateSqliteWorkspaceToPostgres({sqlitePath:workspacePath,pool,tenantId:legacyTenant,acknowledgeUnconvertedTables:['mfa_settings'],tenant:{name:'Legacy workspace'}});
    assert(evidence.verified,'copy was not verified');
    equal(evidence.idDifferences,[],'record id differences');
@@ -532,21 +546,26 @@ async function main(){
    const blocked=await throws(()=>store.requestDeletion({tenantId:tenantA,objectId:'grant-agreement',revision:1}),PERSISTENCE_CODES.CONFLICT,'retained deletion');
    return {retainUntil:extended.retainUntil,deletionBlocked:blocked.message.slice(0,60)};
   });
+  let deletionObject=null;
+  const deletionRef={tenantId:tenantA,objectId:'expired-deletion-fixture',revision:1};
   await step('legal hold blocks deletion even once retention has passed',async()=>{
-   const past=createPrivateObjectStore({backend:createS3ObjectBackend({client:s3,bucket}),catalog:createPostgresObjectCatalog({pool,tenantId:tenantA}),residency,encryptionKey:OBJECT_KEY,namespace:'verify',commands:COMMANDS,clock:()=>new Date('2041-01-01T00:00:00.000Z')});
-   await past.setLegalHold({tenantId:tenantA,objectId:'grant-agreement',revision:1},true);
-   const held=await throws(()=>past.requestDeletion({tenantId:tenantA,objectId:'grant-agreement',revision:1}),PERSISTENCE_CODES.CONFLICT,'legal hold');
-   await past.setLegalHold({tenantId:tenantA,objectId:'grant-agreement',revision:1},false);
+   // Both application and database enforce retention. A future JS clock cannot advance
+   // PostgreSQL current_date; use a separate expired fixture without shortening any hold.
+   const {rows:[date]}=await pool.withTenantSession(tenantA,s=>s.query("SELECT (current_date-1)::text AS expired"));
+   deletionObject=await store.put({...deletionRef,bytes:document,contentType:'application/pdf',retainUntil:date.expired});
+   await store.setLegalHold(deletionRef,true);
+   const held=await throws(()=>store.requestDeletion(deletionRef),PERSISTENCE_CODES.CONFLICT,'legal hold');
+   await store.setLegalHold(deletionRef,false);
    return held.message.slice(0,60);
   });
   await step('deletion is a two-step state machine and leaves a metadata tombstone',async()=>{
-   const past=createPrivateObjectStore({backend:createS3ObjectBackend({client:s3,bucket}),catalog:createPostgresObjectCatalog({pool,tenantId:tenantA}),residency,encryptionKey:OBJECT_KEY,namespace:'verify',commands:COMMANDS,clock:()=>new Date('2041-01-01T00:00:00.000Z')});
-   await throws(()=>past.confirmDeletion({tenantId:tenantA,objectId:'grant-agreement',revision:1}),PERSISTENCE_CODES.CONFLICT,'confirm before request');
-   const requested=await past.requestDeletion({tenantId:tenantA,objectId:'grant-agreement',revision:1},{reason:'synthetic verification'});
-   const deleted=await past.confirmDeletion({tenantId:tenantA,objectId:'grant-agreement',revision:1});
-   await throws(()=>past.get({tenantId:tenantA,objectId:'grant-agreement',revision:1}),PERSISTENCE_CODES.NOT_FOUND,'read after deletion');
-   const gone=await (async()=>{try{await s3.send(new GetObjectCommand({Bucket:bucket,Key:stored.objectKey}));return false;}catch{return true;}})();
+   await throws(()=>store.confirmDeletion(deletionRef),PERSISTENCE_CODES.CONFLICT,'confirm before request');
+   const requested=await store.requestDeletion(deletionRef,{reason:'synthetic verification'});
+   const deleted=await store.confirmDeletion(deletionRef);
+   await throws(()=>store.get(deletionRef),PERSISTENCE_CODES.NOT_FOUND,'read after deletion');
+   const gone=await (async()=>{try{await s3.send(new GetObjectCommand({Bucket:bucket,Key:deletionObject.objectKey}));return false;}catch{return true;}})();
    assert(gone,'the object bytes are still present in the store after a confirmed deletion');
+   assert((await store.get({tenantId:tenantA,objectId:'grant-agreement',revision:1})).bytes.equals(document),'the retained original must survive the deletion check');
    return {states:['active',requested.state,deleted.state],deletedAt:deleted.deletedAt,bytesRemoved:gone,tombstoneRetained:true};
   });
 

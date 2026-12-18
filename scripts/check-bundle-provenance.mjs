@@ -9,6 +9,9 @@ import {pathToFileURL} from 'node:url';
 
 const REQUIRED='Sign-out not confirmed';
 const FORBIDDEN='About 1,622 representative designations';
+// Sentinels from each separate evaluation dataset. Inspect every emitted chunk;
+// a production entrypoint alone does not prove evaluation data was excluded.
+const SYNTHETIC_DATA=['Northstar Synthetic Foundation','Literacy programme 2027 (Synthetic)','Riverbend Community Fund (Synthetic)'];
 
 export async function checkBundleProvenance(distDir='dist'){
  const assets=join(resolve(distDir),'assets');
@@ -19,6 +22,7 @@ export async function checkBundleProvenance(distDir='dist'){
  const problems=[];
  if(!code.includes(REQUIRED))problems.push(`bundle does not contain the SaaS client marker "${REQUIRED}"`);
  if(code.includes(FORBIDDEN))problems.push('bundle contains the legacy evaluator marker; the production build emitted the legacy evaluator');
+ if(SYNTHETIC_DATA.some(marker=>code.includes(marker)))problems.push('bundle contains synthetic business data reserved for evaluation');
  return {ok:problems.length===0,problems};
 }
 

@@ -54,8 +54,8 @@ export function createFundraisingJobHandlers({fundraisingRepository,crmRepositor
    try{
     await crmRepository.createTask({tenantId,taskId:jobId,subjectId:gift.partyId,ownerIdentityId:gift.recordedByIdentityId,actorIdentityId:gift.recordedByIdentityId,title});
    }catch(error){
-    // createTask checks active membership (ISOLATION) and the donor subject (NOT_FOUND); neither can succeed on retry.
-    if(error?.code===PERSISTENCE_CODES.ISOLATION)return suppressed('recorder_inactive');
+    // Suppress only confirmed business ineligibility; database/audit failures must retry.
+    if(error?.code===PERSISTENCE_CODES.ISOLATION&&['inactive_membership','worker_actor_ineligible'].includes(error.detail?.reason))return suppressed('recorder_inactive');
     if(error?.code===PERSISTENCE_CODES.NOT_FOUND)return suppressed('missing_party');
     // Lost a race with another attempt of the same job: the task now exists, which is a replay.
     if(error?.code===PERSISTENCE_CODES.CONFLICT&&error.detail?.pgCode==='23505'){const task=await existingTask(tenantId,jobId);if(task)return replayed(task,jobId,giftId);}

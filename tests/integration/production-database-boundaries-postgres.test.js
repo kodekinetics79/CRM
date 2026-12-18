@@ -255,7 +255,7 @@ test('tenant logical backup restores and verifies every production CRM and found
   });
   await target.owner.withAdminSession(session=>session.query("INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'CRM recovery target','north-america','us-east-1','us-east-1')",[tenantId]));
   const sourceRepository=await createPostgresRepository({pool:sourcePool,tenantId,tenant:{name:'CRM recovery source'},ensureTenant:false});
-  const targetRepository=await createPostgresRepository({pool:targetPool,tenantId,tenant:{name:'CRM recovery target'},ensureTenant:false});
+  const targetRepository=await createPostgresRepository({pool:target.owner,tenantId,tenant:{name:'CRM recovery target'},ensureTenant:false,requireRowLevelSecurity:false,allowOwnerRestore:true});
   await sourcePool.withTransaction(tenantId,async session=>{
    await session.query("INSERT INTO parties(tenant_id,party_id,party_type,display_name) VALUES($1,$2,'person','Recovered customer')",[tenantId,partyId]);
    await session.query("INSERT INTO people(tenant_id,party_id,first_name,last_name) VALUES($1,$2,'Recovered','Customer')",[tenantId,partyId]);

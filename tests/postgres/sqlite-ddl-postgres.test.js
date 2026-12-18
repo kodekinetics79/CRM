@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import pg from 'pg';
 import {createApp} from '../../server/app.js';
+import {setDatabaseFactory,databaseFactoryInstalled} from '../../server/persistence/openDatabase.js';
+import {openPostgresDatabase,postgresDatabaseExists} from '../../server/persistence/postgresDatabase.js';
 import {translateDdl,preludeStatements} from '../../server/persistence/sqliteDdl.js';
 import {readFileSync,readdirSync} from 'node:fs';
 import {translateQuery,SUPPORT_SQL} from '../../server/persistence/sqliteQuery.js';
@@ -25,10 +27,17 @@ assert.match(URL,/^postgres(ql)?:\/\/[^@]*@(127\.0\.0\.1|localhost|\[::1\])[:/]/
 // It also keeps the finished SQLite database open, as the reference to compare with.
 let reference;
 function realDdl(){
- const original=DatabaseSync.prototype.exec,captured=[];
+ const original=DatabaseSync.prototype.exec,captured=[],harness=globalThis.__wimbloPostgresHarness;
+ assert.ok(!databaseFactoryInstalled()||harness?.pool,'Only the known PostgreSQL harness factory may be temporarily replaced.');
+ // The comparison reference must remain SQLite even under test-postgres.mjs.
+ setDatabaseFactory(null);
  DatabaseSync.prototype.exec=function(sql){captured.push(sql);return original.call(this,sql);};
  try{reference=createApp({dbPath:':memory:',seed:true,reminderWorker:false,workflowWorker:false}).locals;}
- finally{DatabaseSync.prototype.exec=original;}
+ finally{
+  DatabaseSync.prototype.exec=original;
+  if(harness?.pool)setDatabaseFactory((path,options)=>openPostgresDatabase(harness.pool,path,options),{exists:path=>postgresDatabaseExists(harness.pool,path)});
+ }
+ assert.ok(reference.db instanceof DatabaseSync,'DDL and column metadata must come from the real SQLite reference.');
  return captured.join(';\n');
 }
 
@@ -295,19 +304,21 @@ test('the rowid surrogate reproduces SQLite insertion order',async t=>{
  assert.deepEqual((await client.query(`SELECT id FROM records WHERE collection='constituents' ORDER BY __rowid DESC`)).rows.map(r=>r.id),['b','a','c']);
 });
 
-// Hazard 1. SQLite compares TEXT as bytes; this container is glibc, like Neon, so a
-// column without COLLATE "C" sorts by locale here. Both halves are asserted: the
-// translated schema matches SQLite, and the untranslated collation really differs.
+// Hazard 1. SQLite compares TEXT as bytes. The reference table explicitly uses
+// an ICU locale so this counterexample is independent of the database default.
+// Both halves are asserted: translated byte ordering matches SQLite, while
+// locale ordering demonstrably differs. Production translator defaults stay unchanged.
 const MIXED=['Zebra','apple','Banana','banana','10 Downing','9 Elms','_underscore','-dash','~tilde','(paren)','Émile','émile','Eve','zoë','Zoe','Ωmega','日本','😀','','a b','a-b','ab','A'];
-test('TEXT ordering on the glibc container matches SQLite byte order exactly',async t=>{
+test('translated TEXT matches SQLite byte order while explicit locale ordering differs',async t=>{
  const client=await connect();
  const name=await schema(client);
  t.after(async()=>{await client.query(`DROP SCHEMA ${name} CASCADE`);await client.end();});
- assert.deepEqual((await client.query("SELECT x FROM (VALUES ('apple'),('Banana'),('Zebra')) v(x) ORDER BY x")).rows.map(r=>r.x),['apple','Banana','Zebra'],'this container must sort by locale, or it cannot prove anything');
+ await client.query("CREATE COLLATION locale_order (provider=icu,locale='en-US',deterministic=true)");
+ assert.deepEqual((await client.query("SELECT x FROM (VALUES ('apple'),('Banana'),('Zebra')) v(x) ORDER BY x COLLATE locale_order")).rows.map(r=>r.x),['apple','Banana','Zebra'],'the explicit locale must demonstrate a different ordering');
  const ddl='CREATE TABLE people(id TEXT PRIMARY KEY,name TEXT NOT NULL,note TEXT)';
  const db=new DatabaseSync(':memory:');t.after(()=>db.close());db.exec(ddl);
  for(const sql of translateDdl(ddl,{strict:true}).statements)await client.query(sql);
- for(const sql of translateDdl(ddl.replace('people','people_locale'),{strict:true,textCollation:null}).statements)await client.query(sql);
+ for(const sql of translateDdl(ddl.replace('people','people_locale'),{strict:true,textCollation:'locale_order'}).statements)await client.query(sql);
  for(const [i,value] of MIXED.entries()){
   db.prepare('INSERT INTO people VALUES(?,?,?)').run(`p${String(i).padStart(2,'0')}`,value,i%3?value:null);
   for(const table of ['people','people_locale'])await client.query(`INSERT INTO ${table}(id,name,note) VALUES($1,$2,$3)`,[`p${String(i).padStart(2,'0')}`,value,i%3?value:null]);
@@ -320,7 +331,7 @@ test('TEXT ordering on the glibc container matches SQLite byte order exactly',as
  }
  const sqliteOrder=db.prepare('SELECT name FROM people ORDER BY name').all().map(r=>r.name);
  assert.deepEqual(sqliteOrder.slice(0,3),['','(paren)','-dash']);
- assert.notDeepEqual((await client.query('SELECT name FROM people_locale ORDER BY name')).rows.map(r=>r.name),sqliteOrder,'without COLLATE "C" the glibc container reorders');
+ assert.notDeepEqual((await client.query('SELECT name FROM people_locale ORDER BY name')).rows.map(r=>r.name),sqliteOrder,'explicit locale ordering must differ from SQLite byte ordering');
 });
 
 test('COLLATE "C" leaves equality and UNIQUE exactly as SQLite has them',async t=>{

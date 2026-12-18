@@ -299,7 +299,7 @@ test('the real-Postgres test exists, covers the schema risks, fails without a da
  for(const needle of ['relforcerowsecurity','23514','23503','23505','55000','MIGRATIONS.slice(0,23)','fundraising_annual_receipts_gift_overlap_check','fundraising_annual_receipts_totals_check','fundraising_annual_receipt_gifts_eligible_check','fundraising_annual_receipt_frozen','createAnnualReceiptService','createFundraisingReceiptService','Promise.allSettled'])
   assert.ok(text.includes(needle),`integration test covers ${needle}`);
  const pkg=JSON.parse(read('../package.json')).scripts['verify:postgres-boundaries'];
- assert.ok(pkg.includes('tests/integration/production-fundraising-annual-receipts-postgres.test.js'));
+ assert.ok(pkg.split(/\s+/).includes('tests/integration/*.test.js'),'all shipped integration files run in verify:postgres-boundaries');
 });
 
 test('a receipt number can only be set by issuing, and the issue facts stay frozen on a voided once-issued annual receipt',()=>{

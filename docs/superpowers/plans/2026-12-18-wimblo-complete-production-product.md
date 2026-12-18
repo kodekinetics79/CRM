@@ -40,6 +40,12 @@
 
 ## Workstream A: financial truth and schema hardening
 
+### Release checkpoint — 2026-12-18
+
+The main-release candidate includes the reviewed schema report, compact project skills, staged-payload checks, a real PostgreSQL core browser harness, and repairs to migration privilege verification, task actor/assignee handling, financial audit capture and history recovery. The supplied JEF SQL remains a requirements reference; it was not executed against a product database or copied into the repository.
+
+This checkpoint does not complete the plan. Marketing and Volunteer remain unfinished in the shared checkout; Events, Membership/Service and Payments/Intelligence remain in their existing worktrees. They are excluded from this candidate and remain unavailable. Full browser acceptance for Sales, Fundraising and Grants, complete sensitive-action audit coverage, provider acceptance and live production verification are still outstanding. Keep those tasks open; passing core journeys and local recovery checks do not close them.
+
 ### Task 1: Fiscal attribution and reassignment history
 
 **Files:**

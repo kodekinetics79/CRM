@@ -20,7 +20,7 @@ import {
  validateFinancialBatch,FINANCIAL_COLLECTION,assertRepositoryContract
 } from './contract.js';
 import {readSchemaVersion} from './migrations.js';
-import {assertRowLevelSecurityEffective,TENANT_TABLES,TENANT_FOUNDATION_TABLES} from './roles.js';
+import {assertRowLevelSecurityEffective,TENANT_TABLES,TENANT_FOUNDATION_TABLES,SENSITIVE_AUDIT_TABLES} from './roles.js';
 
 const assertCollection=c=>{if(!isCollection(c))persistenceFail(PERSISTENCE_CODES.INVALID,`Collection name "${c}" is invalid.`);return c;};
 const assertId=id=>{if(!isRecordId(id))persistenceFail(PERSISTENCE_CODES.INVALID,`Record identity "${id}" is invalid.`);return id;};
@@ -34,8 +34,8 @@ const auditOf=row=>({id:toInt(row.audit_id,'Audit identity'),actor:row.actor,act
 const auditChecksum=entry=>sha256(canonicalJson({actor:entry.actor,action:entry.action,collection:entry.collection,recordId:entry.recordId,at:entry.at,details:entry.details}));
 // The legacy gift record is single-currency cents; naming it here keeps the USD assumption in one visible place.
 const LEGACY_GIFT_CURRENCY='USD';
-const LEGACY_DUMP_TABLES=new Set(['tenants','records','users','settings','audit_entries','gift_ledger','gift_allocations','wimblo_platform.sensitive_audit']);
-const TENANT_DATA_TABLES=Object.freeze([...TENANT_TABLES.filter(table=>!LEGACY_DUMP_TABLES.has(table)),...TENANT_FOUNDATION_TABLES.filter(table=>table!=='wimblo_platform.sensitive_audit')]);
+const LEGACY_DUMP_TABLES=new Set(['tenants','records','users','settings','audit_entries','gift_ledger','gift_allocations']);
+const TENANT_DATA_TABLES=Object.freeze([...TENANT_TABLES.filter(table=>!LEGACY_DUMP_TABLES.has(table)),...TENANT_FOUNDATION_TABLES,...SENSITIVE_AUDIT_TABLES]);
 const TENANT_JSONB_COLUMNS=Object.freeze({
  'wimblo_platform.tenant_modules':['config'],
  'wimblo_platform.module_events':['details'],
@@ -43,12 +43,21 @@ const TENANT_JSONB_COLUMNS=Object.freeze({
  party_events:['details'],
  opportunity_stage_events:['details'],
  crm_task_events:['details'],
- crm_saved_reports:['definition']
+ crm_saved_reports:['definition'],
+ fundraising_gift_adjustments:['before_facts','after_facts'],
+ 'wimblo_platform.sensitive_audit':['details']
 });
+// Disable only mirror inserts, never append-only, FK, financial or RLS guards. ALTER TABLE
+// is transactional and holds its lock until commit/rollback, excluding concurrent writes.
+const RESTORE_MIRRORS=Object.freeze([
+ ['party_events','party_events_sensitive_audit'],
+ ['fundraising_events','fundraising_events_sensitive_audit'],
+ ['grant_events','grant_events_sensitive_audit'],
+ ['wimblo_platform.module_events','module_events_sensitive_audit']
+]);
 const sqlIdentifier=value=>{if(!/^[a-z_][a-z0-9_]{0,62}$/.test(value))persistenceFail(PERSISTENCE_CODES.VERIFICATION,'Tenant backup contains an unsafe SQL identifier.');return `"${value}"`;};
 const sqlRelation=value=>String(value).split('.').map(sqlIdentifier).join('.');
 const restoreParameter=(table,column,value)=>TENANT_JSONB_COLUMNS[table]?.includes(column)?JSON.stringify(value):value;
-const backupValue=value=>value instanceof Date?value.toISOString():Array.isArray(value)?value.map(backupValue):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([key,item])=>[key,backupValue(item)])):value;
 const tenantDataDigest=data=>Object.fromEntries(TENANT_DATA_TABLES.map(table=>{
  const rows=data[table]||[];
  return [table,{count:rows.length,digest:digestOf(rows.map(row=>sha256(canonicalJson(row))))}];
@@ -60,10 +69,11 @@ const tenantDataDigest=data=>Object.fromEntries(TENANT_DATA_TABLES.map(table=>{
  * @param {string} options.tenantId
  * @param {object} [options.tenant]  {name, residency} used only when registering a new tenant
  * @param {boolean} [options.ensureTenant] register the tenant row if it is absent
+ * @param {boolean} [options.allowOwnerRestore] explicitly enable offline restore on a verified owner connection
  * @param {boolean} [options.requireRowLevelSecurity] refuse a connection on which
  *        tenant isolation would be present but ineffective (superuser/BYPASSRLS)
  */
-export async function createPostgresRepository({pool,tenantId,tenant={},ensureTenant=true,requireRowLevelSecurity=true,now=()=>new Date().toISOString()}={}){
+export async function createPostgresRepository({pool,tenantId,tenant={},ensureTenant=true,requireRowLevelSecurity=true,allowOwnerRestore=false,now=()=>new Date().toISOString()}={}){
  if(!pool||typeof pool.withTenantSession!=='function')persistenceFail(PERSISTENCE_CODES.INVALID,'A persistence pool is required.');
  const tenant_id=assertTenantId(tenantId);
 
@@ -80,14 +90,17 @@ export async function createPostgresRepository({pool,tenantId,tenant={},ensureTe
  async function readTenantData(session){
   const data={};
   for(const table of TENANT_DATA_TABLES){
-   const {rows}=await session.query(`SELECT * FROM ${sqlRelation(table)} WHERE tenant_id=$1`,[tenant_id]);
-   data[table]=rows.map(backupValue).sort((left,right)=>canonicalJson(left).localeCompare(canonicalJson(right)));
+   // JSON timestamps retain PostgreSQL microseconds. Project bigint columns as strings
+   // so identities and counters survive JSON.parse beyond Number.MAX_SAFE_INTEGER.
+   const {rows:bigints}=await session.query("SELECT attname FROM pg_attribute WHERE attrelid=$1::regclass AND atttypid='int8'::regtype AND attnum>0 AND NOT attisdropped",[table]);
+   const exact=bigints.length?` || jsonb_build_object(${bigints.flatMap(({attname})=>["'"+attname+"'",`saved.${sqlIdentifier(attname)}::text`]).join(',')})`:'';
+   const {rows}=await session.query(`SELECT (to_jsonb(saved)${exact})::text AS row FROM ${sqlRelation(table)} saved WHERE tenant_id=$1`,[tenant_id]);
+   data[table]=rows.map(({row})=>parseJson(row,'Tenant row')).sort((left,right)=>canonicalJson(left).localeCompare(canonicalJson(right)));
   }
   return data;
  }
 
  async function importTenantData(session,data={}){
-  await session.query("SELECT set_config('wimblo.restore_mode','true',true)");
   const counts={},convertedLeads=[];
   for(const table of TENANT_DATA_TABLES){
    const rows=data[table]||[];
@@ -100,7 +113,7 @@ export async function createPostgresRepository({pool,tenantId,tenant={},ensureTe
     if(insertRow!==row)convertedLeads.push({leadId:row.lead_id,opportunityId:row.converted_opportunity_id});
     const columns=Object.keys(insertRow).sort();
     if(!columns.length)persistenceFail(PERSISTENCE_CODES.INVALID,`Tenant backup table "${table}" contains an empty row.`);
-    await session.query(`INSERT INTO ${sqlRelation(table)}(${columns.map(sqlIdentifier).join(',')}) VALUES(${columns.map((_,index)=>`$${index+1}`).join(',')})`,columns.map(column=>restoreParameter(table,column,insertRow[column])));
+    await session.query(`INSERT INTO ${sqlRelation(table)}(${columns.map(sqlIdentifier).join(',')})${SENSITIVE_AUDIT_TABLES.includes(table)?' OVERRIDING SYSTEM VALUE':''} VALUES(${columns.map((_,index)=>`$${index+1}`).join(',')})`,columns.map(column=>restoreParameter(table,column,insertRow[column])));
    }
    counts[table]=rows.length;
   }
@@ -110,7 +123,43 @@ export async function createPostgresRepository({pool,tenantId,tenant={},ensureTe
   return counts;
  }
 
- if(ensureTenant){
+ async function beginHistoryRestore(session,dump){
+  if(!allowOwnerRestore)persistenceFail(PERSISTENCE_CODES.ISOLATION,'Tenant history restore requires an explicitly enabled owner connection.');
+  const {rows:[role]}=await session.query(`SELECT rolsuper,rolbypassrls,
+   NOT EXISTS (SELECT 1 FROM unnest($1::text[]) t(name) JOIN pg_class c ON c.oid=to_regclass(t.name)
+               WHERE c.relowner<>(SELECT oid FROM pg_roles WHERE rolname=current_user)) AS owns_tables
+   FROM pg_roles WHERE rolname=current_user`,[TENANT_DATA_TABLES]);
+  if(!role||(!role.rolsuper&&(!role.rolbypassrls||!role.owns_tables)))
+   persistenceFail(PERSISTENCE_CODES.ISOLATION,'Tenant history restore requires the table owner with BYPASSRLS, or a superuser.');
+  if(!dump.tenantData||typeof dump.tenantData!=='object'||Array.isArray(dump.tenantData))persistenceFail(PERSISTENCE_CODES.INVALID,'Tenant recovery inventory must be an object.');
+  for(const table of TENANT_DATA_TABLES)if(!Array.isArray(dump.tenantData[table]))
+    persistenceFail(PERSISTENCE_CODES.INVALID,`Tenant backup is missing recovery inventory table "${table}".`);
+  for(const table of Object.keys(dump.tenantData))if(!TENANT_DATA_TABLES.includes(table))
+    persistenceFail(PERSISTENCE_CODES.INVALID,`Tenant backup contains unknown recovery inventory table "${table}".`);
+  // All locks are acquired before occupancy is tested or any data is written. The sensitive
+  // table lock also serializes sequence repair against append_sensitive_audit on other tenants.
+  for(const [table,trigger] of RESTORE_MIRRORS){
+   // Lock before inspecting the guard, so its state cannot change between validation and DDL.
+   await session.query(`LOCK TABLE ${sqlRelation(table)} IN ACCESS EXCLUSIVE MODE`);
+   const {rows:[guard]}=await session.query('SELECT tgenabled FROM pg_trigger WHERE tgrelid=$1::regclass AND tgname=$2',[table,trigger]);
+   if(guard?.tgenabled!=='O')persistenceFail(PERSISTENCE_CODES.ISOLATION,`Restore requires the enabled audit mirror ${trigger}.`);
+   await session.query(`ALTER TABLE ${sqlRelation(table)} DISABLE TRIGGER ${sqlIdentifier(trigger)}`);
+  }
+  await session.query('LOCK TABLE wimblo_platform.sensitive_audit IN ACCESS EXCLUSIVE MODE');
+ }
+ async function finishHistoryRestore(session){
+  // ALTER SEQUENCE RESTART is transactional (setval is not). Never move below either
+  // existing rows or the allocated sequence value, even when restoring into another DB.
+  const {rows:[sequence]}=await session.query(`SELECT GREATEST(
+   (SELECT COALESCE(MAX(audit_id),0) FROM wimblo_platform.sensitive_audit),
+   (SELECT last_value FROM wimblo_platform.sensitive_audit_audit_id_seq))+1 AS next_id`);
+  if(!/^[1-9][0-9]*$/.test(String(sequence.next_id)))persistenceFail(PERSISTENCE_CODES.VERIFICATION,'Invalid restored audit sequence.');
+  await session.query(`ALTER SEQUENCE wimblo_platform.sensitive_audit_audit_id_seq RESTART WITH ${sequence.next_id}`);
+  for(const [table,trigger] of RESTORE_MIRRORS)
+   await session.query(`ALTER TABLE ${sqlRelation(table)} ENABLE TRIGGER ${sqlIdentifier(trigger)}`);
+ }
+
+ if(ensureTenant&&!(await pool.withTenantSession(tenant_id,session=>session.query('SELECT 1 FROM tenants WHERE tenant_id=$1',[tenant_id]))).rowCount){
   const residency=tenant.residency||null;
   await pool.withTransaction(tenant_id,session=>session.query(
    `INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region)
@@ -361,6 +410,9 @@ export async function createPostgresRepository({pool,tenantId,tenant={},ensureTe
    if(!dump||dump.format!=='wimblo-persistence-tenant-dump')persistenceFail(PERSISTENCE_CODES.INVALID,'An explicit Wimblo tenant dump is required.');
    return repository.transaction(async()=>{
     const session=active.getStore();
+    // Legacy SQLite dumps have no tenantData or domain mirrors to restore.
+    const restoresHistory=dump.tenantData!==undefined;
+    if(restoresHistory)await beginHistoryRestore(session,dump);
     const tenantOccupancy=TENANT_DATA_TABLES.map(table=>`(SELECT COUNT(*) FROM ${sqlRelation(table)} WHERE tenant_id=$1)`).join('+');
     const occupied=await session.query(
      `SELECT (SELECT COUNT(*) FROM records WHERE tenant_id=$1)+(SELECT COUNT(*) FROM users WHERE tenant_id=$1)+(SELECT COUNT(*) FROM audit_entries WHERE tenant_id=$1)+${tenantOccupancy} AS n`,[tenant_id]);
@@ -370,6 +422,7 @@ export async function createPostgresRepository({pool,tenantId,tenant={},ensureTe
     for(const row of dump.records||[])await writeRecordRow(session,row.collection,row.record,{create:true});
     const tenantData=await importTenantData(session,dump.tenantData);
     for(const entry of dump.audit||[])await appendAuditRow(session,entry);
+    if(restoresHistory)await finishHistoryRestore(session);
     return {records:(dump.records||[]).length,users:(dump.users||[]).length,audit:(dump.audit||[]).length,tenantData};
    });
   },

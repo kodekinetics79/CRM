@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {applicationRoleGrants,applyMigrations,createPostgresPool} from '../../server/persistence/index.js';
 import {createCrmReportingService} from '../../server/production/crmReportingService.js';
 import {createGrantsSummary} from '../../server/production/grantsSummary.js';
+import {runWithAuditSession} from '../../server/production/auditContext.js';
 
 // Real-Postgres proof for the grants and grant_milestones report datasets and the grants dashboard summary: tenant isolation, the
 // admin-only row filter, and plain-date semantics under a session time zone far from UTC. It needs the same local server as the other
@@ -27,6 +28,7 @@ const databaseUrl=(database,user,password,options)=>{
 
 let fixture;
 const tenantA=randomUUID(),tenantB=randomUUID(),identity=randomUUID();
+const exportActors={owner:identity,admin:randomUUID(),staff:randomUUID(),viewer:randomUUID()};
 const funderA=randomUUID(),funderB=randomUUID();
 const grant={prospect:randomUUID(),submitted:randomUUID(),awarded:randomUUID(),declinedOld:randomUUID(),declinedNew:randomUUID(),eur:randomUUID(),other:randomUUID()};
 const allow={authorize:async()=>({allowed:true})};
@@ -71,6 +73,10 @@ before(async()=>{
     await q("INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'Grant A','north-america','us-east-1','us-east-1'),($2,'Grant B','north-america','us-east-1','us-east-1')",[tenantA,tenantB]);
     await q("INSERT INTO wimblo_platform.global_identities(identity_id,normalized_email,display_name,password_hash) VALUES($1,'grantrpt@example.invalid','Grant','x')",[identity]);
     await q("INSERT INTO wimblo_platform.memberships(membership_id,tenant_id,identity_id,role,status) VALUES(gen_random_uuid(),$1,$3,'owner','active'),(gen_random_uuid(),$2,$3,'owner','active')",[tenantA,tenantB,identity]);
+    for(const role of ['admin','staff','viewer']){
+      await q("INSERT INTO wimblo_platform.global_identities(identity_id,normalized_email,display_name,password_hash) VALUES($1,$2,$3,'x')",[exportActors[role],`grantrpt-${role}@example.invalid`,role]);
+      await q("INSERT INTO wimblo_platform.memberships(membership_id,tenant_id,identity_id,role,status) VALUES(gen_random_uuid(),$1,$2,$3,'active')",[tenantA,exportActors[role],role]);
+    }
     for(const [tenant,party,name] of [[tenantA,funderA,'Community Foundation A'],[tenantB,funderB,'Community Foundation B']]){
       await q("INSERT INTO parties(tenant_id,party_id,party_type,display_name,status) VALUES($1,$2,'organization',$3,'active')",[tenant,party,name]);
       await q("INSERT INTO organizations(tenant_id,party_id,legal_name) VALUES($1,$2,$3)",[tenant,party,name]);
@@ -135,8 +141,9 @@ test('a grants report returns only the requesting tenant rows, whatever the filt
   assert.equal(byOtherName.rows.length,0);
   const other=await service.executeReport({tenantId:tenantB,actorRole:'owner',definition:{dataset:'grants',columns:['name','requestedCents','awardedCents']}});
   assert.deepEqual(other.rows,[{name:'B-ONLY fund',requestedCents:999999,awardedCents:888888}]);
-  const dashboard=await service.dashboard({tenantId:tenantA,actorRole:'owner',dataset:'grants',from:'2020-01-01',to:'2026-12-31'});
-  assert.equal(dashboard.total,6);
+  const dashboard=await service.dashboard({tenantId:tenantA,actorRole:'owner',dataset:'grants',from:'2026-01-01',to:'2026-12-31'});
+  assert.equal(dashboard.total,4,'the bounded window excludes both 2025 deadlines and the other tenant');
+  await assert.rejects(()=>service.dashboard({tenantId:tenantA,actorRole:'owner',dataset:'grants',from:'2020-01-01',to:'2026-12-31'}),{code:'PERSISTENCE_INVALID',message:/date range exceeds 366 days/});
 });
 
 test('grant dates are plain calendar dates, not shifted by the UTC+14 session time zone',async()=>{
@@ -192,10 +199,30 @@ test('milestone reports are tenant bound, including for the admin-only rows of t
 });
 
 test('exports include admin-only rows for owner and admin and are refused for everyone else',async()=>{
-  const service=reporting();
-  const exported=await service.exportReport({tenantId:tenantA,actorRole:'admin',definition:{dataset:'grant_milestones',columns:['name','dueDate']}});
-  assert.match(exported.csv,/M5 admin only/);assert.doesNotMatch(exported.csv,/B-ONLY/);
-  await assert.rejects(()=>service.exportReport({tenantId:tenantA,actorRole:'staff',definition:{dataset:'grant_milestones',columns:['name']}}),/export role/i);
+  const service=reporting(),definition={dataset:'grant_milestones',columns:['name','dueDate']};
+  const exportAs=async role=>{
+    // Build the trusted context from actual persisted membership, not a claimed owner role.
+    const {rows:[member]}=await fixture.owner.withAdminSession(session=>session.query(
+      `SELECT m.identity_id,m.role,m.status AS membership_status,t.status AS tenant_status
+       FROM wimblo_platform.memberships m JOIN tenants t USING(tenant_id)
+       WHERE m.tenant_id=$1 AND m.identity_id=$2`,[tenantA,exportActors[role]]));
+    assert.equal(member.role,role);
+    return runWithAuditSession({tenantId:tenantA,identityId:member.identity_id,tenant:{status:member.tenant_status},membership:{role:member.role,status:member.membership_status}},
+      ()=>service.exportReport({tenantId:tenantA,actorIdentityId:member.identity_id,actorRole:member.role,definition}));
+  };
+  for(const role of ['owner','admin']){
+    const exported=await exportAs(role);
+    assert.match(exported.result.csv,/M5 admin only/);assert.doesNotMatch(exported.result.csv,/B-ONLY/);
+    const {rows}=await fixture.tenantPool.withTenantSession(tenantA,session=>session.query(
+      `SELECT actor_identity_id,action,target_type,target_id,transaction_key,details
+       FROM wimblo_platform.sensitive_audit WHERE tenant_id=$1 AND audit_id=$2`,[tenantA,exported.audit.audit_id]));
+    assert.deepEqual(rows,[{actor_identity_id:exportActors[role],action:'export.report.generated',target_type:'report_dataset',target_id:'grant_milestones',transaction_key:exported.audit.transaction_key,details:{dataset:definition.dataset,columns:definition.columns}}]);
+    const hidden=await fixture.tenantPool.withTenantSession(tenantB,session=>session.query('SELECT audit_id FROM wimblo_platform.sensitive_audit WHERE audit_id=$1',[exported.audit.audit_id]));
+    assert.equal(hidden.rowCount,0,'export audit is isolated from the other tenant');
+  }
+  for(const role of ['staff','viewer'])await assert.rejects(()=>exportAs(role),/export role/i);
+  const {rows:[count]}=await fixture.tenantPool.withTenantSession(tenantA,session=>session.query("SELECT count(*)::int AS n FROM wimblo_platform.sensitive_audit WHERE action='export.report.generated' AND target_id='grant_milestones'"));
+  assert.equal(count.n,2,'one audit per successful export and none for refused roles');
 });
 
 test('the pipeline summary is per currency, tenant bound, and counts every stage once',async()=>{

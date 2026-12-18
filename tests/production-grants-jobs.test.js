@@ -93,7 +93,7 @@ test('a milestone whose payload version matches but was completed after enqueue 
 });
 
 test('a recorded owner who is no longer an active member, or a vanished funder, suppresses instead of failing forever',async()=>{
- const inactive=fixture({createTask:async()=>{throw new PersistenceError(PERSISTENCE_CODES.ISOLATION,'Active tenant membership is required.');}});
+ const inactive=fixture({createTask:async()=>{throw new PersistenceError(PERSISTENCE_CODES.ISOLATION,'Active tenant membership is required.',{reason:'inactive_membership'});}});
  assert.deepEqual(await run(inactive),{outcome:'suppressed',reason:'owner_ineligible',milestoneId});
  const gone=fixture({createTask:async()=>{throw new PersistenceError(PERSISTENCE_CODES.NOT_FOUND,'CRM subject was not found.');}});
  assert.deepEqual(await run(gone),{outcome:'suppressed',reason:'missing_party',milestoneId});
@@ -205,4 +205,11 @@ test('loadGrantsRepository tolerates only an absent repository module and logs w
  await assert.rejects(()=>loadGrantsRepository({tenantPool:{},jobRepository:{},importModule:async()=>{throw other;}}),/pg-nope/);
  await assert.rejects(()=>loadGrantsRepository({tenantPool:{},jobRepository:{},importModule:async()=>{throw new SyntaxError('broken');}}),/broken/);
  await assert.rejects(()=>loadGrantsRepository({tenantPool:{},jobRepository:{},importModule:async()=>({})}),/createGrantsRepository/);
+});
+
+test('unclassified isolation and database audit permission failures propagate for retry',async()=>{
+ for(const detail of [{},{pgCode:'42501'},{reason:'audit_context'}]){
+  const failure=new PersistenceError(PERSISTENCE_CODES.ISOLATION,'audit unavailable',detail);
+  await assert.rejects(()=>run(fixture({createTask:async()=>{throw failure;}})),error=>error===failure);
+ }
 });

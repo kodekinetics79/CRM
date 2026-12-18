@@ -5,6 +5,7 @@ import {resolveSaasRuntimeConfig} from './runtimeConfig.js';
 import {poolFromEnv,controlPoolFromEnv} from '../persistence/index.js';
 import {createJobRepository} from './jobRepository.js';
 import {createCrmRepository} from './crmRepository.js';
+import {createWorkerTaskRepository} from './workerTaskRepository.js';
 import {createModuleService} from './moduleService.js';
 import {createSensitiveAuditService} from './sensitiveAuditService.js';
 import {certifyProductionPools} from './startupChecks.js';
@@ -154,7 +155,7 @@ export async function main(env=process.env){
  const config=resolveSaasRuntimeConfig(env,process.cwd()),overrides={max:config.limits.dbPoolMax};
  const tenantPool=poolFromEnv(env,overrides),controlPool=controlPoolFromEnv(env,overrides),repository=createJobRepository({tenantPool,leaseMs:config.limits.jobLeaseMs});
  const auditService=createSensitiveAuditService({tenantPool});
- const crmRepository=createCrmRepository({tenantPool,jobRepository:repository,auditService});
+ const crmRepository=createWorkerTaskRepository({tenantPool,crmRepository:createCrmRepository({tenantPool,jobRepository:repository,auditService})});
  const tenantIds=async()=>controlPool.withAdminSession(async session=>(await session.query('SELECT tenant_id::text AS tenant_id FROM wimblo_platform.runnable_tenant_ids() ORDER BY tenant_id')).rows.map(row=>row.tenant_id));
  const fundraisingRepository=await loadFundraisingRepository({tenantPool,jobRepository:repository,auditService});
  const grantsRepository=await loadGrantsRepository({tenantPool,jobRepository:repository,auditService});

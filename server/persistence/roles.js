@@ -25,7 +25,7 @@ export const TENANT_TABLES=Object.freeze([
  ,'crm_subjects','crm_activities','crm_tasks','crm_task_events','crm_notes','crm_note_revisions','crm_attachment_links','crm_ownership_events'
  ,'crm_saved_reports','crm_import_batches','crm_import_source_mappings'
  ,'fundraising_settings','fundraising_receipt_profiles','fundraising_receipt_counters','fundraising_campaigns','fundraising_designations'
- ,'fundraising_pledges','fundraising_gifts','fundraising_gift_allocations','fundraising_receipts','fundraising_events'
+ ,'fundraising_pledges','fundraising_gifts','fundraising_gift_adjustments','fundraising_gift_allocations','fundraising_receipts','fundraising_events'
  ,'grant_applications','grant_documents','grant_milestones','grant_gift_links','grant_events'
  ,'fundraising_annual_receipts','fundraising_annual_receipt_gifts','fundraising_fiscal_assignments'
 ]);
@@ -95,6 +95,7 @@ export function applicationRoleGrants(role){
   `REVOKE ALL PRIVILEGES ON object_metadata FROM ${name}`,
   `GRANT SELECT, INSERT ON object_metadata TO ${name}`,
   `GRANT UPDATE (${OBJECT_METADATA_TENANT_UPDATABLE_COLUMNS.join(', ')}) ON object_metadata TO ${name}`,
+  `REVOKE ALL PRIVILEGES ON fundraising_gift_adjustments FROM ${name}`,
   ...APPEND_ONLY_TENANT_TABLES.map(table=>`GRANT SELECT, INSERT ON ${table} TO ${name}`),
   ...MUTABLE_NO_DELETE_TENANT_TABLES.map(table=>`GRANT SELECT, INSERT, UPDATE ON ${table} TO ${name}`),
   ...TENANT_FOUNDATION_TABLES.filter(table=>table!=='wimblo_platform.sensitive_audit').map(table=>`GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO ${name}`),

@@ -7,6 +7,8 @@
 - `fundraising`: campaigns, designations, gifts, allocations, pledges, corrections, receipts and donor summaries.
 - `grants`: applications, milestones, documents, reconciliation and linked grant gifts.
 
+Admission describes the current runtime catalog, not complete production acceptance. As of the 2026-12-18 release work, the real PostgreSQL browser journey covers core sign-in/MFA, people and organization creation, reload persistence, audit, restricted-role behavior and responsive navigation. Sales, fundraising and grants still require their own complete browser journeys. Provider execution, deployed revision verification and customer acceptance remain separate gates.
+
 ## Required before admitting another capability
 
 | Capability | Minimum production workflow | Required negative evidence |
