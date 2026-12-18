@@ -43,7 +43,7 @@ export const OBJECT_METADATA_TENANT_UPDATABLE_COLUMNS=Object.freeze([
  'object_key','provider','bucket','namespace','region','residency_profile','custody','content_type','size_bytes','sha256',
  'ciphertext_sha256','encryption_algorithm','encryption_key_id','provider_version','created_at','state_changed_at','deleted_at'
 ]);
-const PROTECTED_TABLE_GRANTS=Object.freeze(['tenants','object_metadata']);
+const PROTECTED_TABLE_GRANTS=Object.freeze(['tenants','wimblo_platform.sensitive_audit','object_metadata']);
 const APPEND_ONLY_TENANT_TABLES=Object.freeze(['party_events','opportunity_stage_events','crm_activities','crm_task_events','crm_note_revisions','crm_attachment_links','crm_ownership_events','fundraising_events','fundraising_receipt_profiles','grant_events','fundraising_annual_receipt_gifts','fundraising_gift_adjustments']);
 const MUTABLE_NO_DELETE_TENANT_TABLES=Object.freeze(['crm_subjects','crm_tasks','crm_notes','crm_saved_reports','crm_import_batches','crm_import_source_mappings',
  'fundraising_settings','fundraising_receipt_counters','fundraising_campaigns','fundraising_designations','fundraising_pledges','fundraising_gifts','fundraising_receipts',
@@ -71,7 +71,8 @@ export const CONTROL_PLANE_TABLES=Object.freeze([
 ]);
 const CONTROL_PLANE_SEQUENCE='wimblo_platform.control_audit_audit_id_seq';
 const CONTROL_PLANE_FUNCTIONS=Object.freeze(['wimblo_platform.tenant_state(uuid)','wimblo_platform.runnable_tenant_ids()','wimblo_platform.dead_letter_count()']);
-const TENANT_SECURITY_DEFINER_FUNCTIONS=Object.freeze(['wimblo_platform.active_membership(uuid,uuid)','wimblo_platform.membership_role(uuid,uuid)','wimblo_platform.object_lifecycle_update(uuid,text,integer,text,text,boolean,date,timestamptz)']);
+const TENANT_SECURITY_DEFINER_FUNCTIONS=Object.freeze(['wimblo_platform.active_membership(uuid,uuid)','wimblo_platform.append_sensitive_audit(uuid,text,text,text,jsonb)','wimblo_platform.membership_role(uuid,uuid)','wimblo_platform.object_lifecycle_update(uuid,text,integer,text,text,boolean,date,timestamptz)']);
+export const SENSITIVE_AUDIT_TABLES=Object.freeze(['wimblo_platform.sensitive_audit']);
 const TENANT_RUNTIME_FUNCTIONS=Object.freeze(['public.wimblo_current_tenant()',...TENANT_SECURITY_DEFINER_FUNCTIONS]);
 const SECURITY_DEFINER_FUNCTIONS=Object.freeze([...CONTROL_PLANE_FUNCTIONS,...TENANT_SECURITY_DEFINER_FUNCTIONS]);
 const TENANT_FORBIDDEN_CONTROL_TABLES=Object.freeze([...CONTROL_PLANE_TABLES,'wimblo_platform.control_audit']);
@@ -96,7 +97,9 @@ export function applicationRoleGrants(role){
   `GRANT UPDATE (${OBJECT_METADATA_TENANT_UPDATABLE_COLUMNS.join(', ')}) ON object_metadata TO ${name}`,
   ...APPEND_ONLY_TENANT_TABLES.map(table=>`GRANT SELECT, INSERT ON ${table} TO ${name}`),
   ...MUTABLE_NO_DELETE_TENANT_TABLES.map(table=>`GRANT SELECT, INSERT, UPDATE ON ${table} TO ${name}`),
-  ...TENANT_FOUNDATION_TABLES.map(table=>`GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO ${name}`),
+  ...TENANT_FOUNDATION_TABLES.filter(table=>table!=='wimblo_platform.sensitive_audit').map(table=>`GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO ${name}`),
+  `REVOKE ALL PRIVILEGES ON ${SENSITIVE_AUDIT_TABLES[0]} FROM ${name}`,
+  `GRANT SELECT ON ${SENSITIVE_AUDIT_TABLES[0]} TO ${name}`,
   ...TENANT_RUNTIME_FUNCTIONS.map(signature=>`GRANT EXECUTE ON FUNCTION ${signature} TO ${name}`),
   `GRANT SELECT ON ${MIGRATION_LEDGER_TABLE} TO ${name}`
  ];
@@ -129,6 +132,7 @@ export function controlPlaneRoleGrants(role){
   ...TENANT_FOUNDATION_TABLES.map(table=>`REVOKE ALL PRIVILEGES ON ${table} FROM ${name}`),
   ...CONTROL_PLANE_TABLES.map(table=>`GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO ${name}`),
   `GRANT SELECT, INSERT ON wimblo_platform.control_audit TO ${name}`,
+  `REVOKE ALL PRIVILEGES ON ${SENSITIVE_AUDIT_TABLES[0]} FROM ${name}`,
   `GRANT USAGE, SELECT ON SEQUENCE wimblo_platform.control_audit_audit_id_seq TO ${name}`,
   `GRANT EXECUTE ON FUNCTION wimblo_platform.tenant_state(uuid) TO ${name}`,
   `GRANT EXECUTE ON FUNCTION wimblo_platform.runnable_tenant_ids() TO ${name}`,
@@ -198,7 +202,8 @@ export async function assertRowLevelSecurityEffective(session){
  // Tables are matched by (schema, name): the business tables live in the connection's schema, the foundation
  // tables the tenant role also has CRUD on live in wimblo_platform. A policy must exist AND constrain by the
  // tenant scope function, otherwise "enabled and forced" would still pass for a USING (true) policy.
- const platformNames=TENANT_FOUNDATION_TABLES.map(table=>table.split('.')[1]);
+ const tenantPlatformTables=[...TENANT_FOUNDATION_TABLES,...SENSITIVE_AUDIT_TABLES];
+ const platformNames=tenantPlatformTables.map(table=>table.split('.')[1]);
  const {rows}=await session.query(
   `/*role:rls-tables*/ SELECT n.nspname, c.relname, c.relrowsecurity, c.relforcerowsecurity,
           (SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid AND pg_get_expr(p.polqual, p.polrelid) LIKE '%wimblo_current_tenant()%')::int AS isolating_policies
@@ -206,7 +211,7 @@ export async function assertRowLevelSecurityEffective(session){
    WHERE (n.nspname = current_schema() AND c.relname = ANY($1))
       OR (n.nspname = 'wimblo_platform' AND c.relname = ANY($2))`,[[...TENANT_TABLES],platformNames]);
  const found=new Map(rows.map(r=>[r.nspname==='wimblo_platform'?`wimblo_platform.${r.relname}`:r.relname,r]));
- const problems=[...TENANT_TABLES,...TENANT_FOUNDATION_TABLES].map(table=>{
+ const problems=[...TENANT_TABLES,...tenantPlatformTables].map(table=>{
   const row=found.get(table);
   if(!row)return `${table} (missing)`;
   if(!row.relrowsecurity)return `${table} (row-level security disabled)`;
@@ -219,6 +224,7 @@ export async function assertRowLevelSecurityEffective(session){
  const probes=[
   ...TENANT_READ_ONLY_TABLES.flatMap(target=>['INSERT','UPDATE','DELETE','TRUNCATE'].map(privilege=>({target,privilege}))),
   ...['DELETE','TRUNCATE'].map(privilege=>({target:'object_metadata',privilege})),
+  ...['INSERT','UPDATE','DELETE','TRUNCATE'].map(privilege=>({target:'wimblo_platform.sensitive_audit',privilege})),
   ...OBJECT_METADATA_PROTECTED_COLUMNS.map(column_name=>({target:'object_metadata',column_name,privilege:'UPDATE'}))
  ];
  const {rows:privileges}=await session.query(
@@ -252,5 +258,5 @@ export async function assertRowLevelSecurityEffective(session){
   const details=[...exposedTables,...exposedFunctions,...missingFunctions.map(signature=>`${signature} (required execute missing)`)];
   persistenceFail(PERSISTENCE_CODES.ISOLATION,`The application role "${role.name}" has unsafe or incomplete control-plane privileges: ${details.join(', ')}.`);
  }
- return {role:role.name,superuser:false,bypassRls:false,tables:TENANT_TABLES.length+TENANT_FOUNDATION_TABLES.length,forced:true,controlPlaneTables:0,tenantFunctions:TENANT_RUNTIME_FUNCTIONS.length};
+ return {role:role.name,superuser:false,bypassRls:false,tables:TENANT_TABLES.length+tenantPlatformTables.length,forced:true,controlPlaneTables:0,tenantFunctions:TENANT_RUNTIME_FUNCTIONS.length};
 }

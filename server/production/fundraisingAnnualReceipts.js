@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {PERSISTENCE_CODES,persistenceFail,sha256} from '../persistence/contract.js';
 import {formatReceiptNumber,receiptSnapshotSha256} from './fundraisingReceipts.js';
+import {createSensitiveAuditService} from './sensitiveAuditService.js';
 
 // Annual employee receipts (docs/superpowers/plans/2026-12-11-annual-employee-receipts.md): one receipt per party, calendar year and currency,
 // covering the posted payroll employee gifts of that year. Same lifecycle as the individual receipts of fundraisingReceipts.js (profile approval,
@@ -112,10 +113,11 @@ const mapReceipt=row=>{
 const mapEvent=row=>({eventId:row.event_id,targetType:row.target_type,targetId:row.target_id,action:row.action,actorIdentityId:row.actor_identity_id??null,details:row.details??{},at:instant(row.at)});
 const sameGifts=(left,right)=>left.length===right.length&&left.every((gift,index)=>gift.giftId===right[index].giftId&&gift.giftDate===right[index].giftDate&&gift.amountCents===right[index].amountCents);
 
-export function createAnnualReceiptService({tenantPool,moduleService,clock=()=>new Date()}={}){
+export function createAnnualReceiptService({tenantPool,moduleService,auditService=null,clock=()=>new Date()}={}){
   if(!tenantPool||typeof tenantPool.withTenantSession!=='function'||typeof tenantPool.withTransaction!=='function')persistenceFail(PERSISTENCE_CODES.INVALID,'A tenant PostgreSQL pool is required.');
   if(!moduleService||typeof moduleService.authorize!=='function')persistenceFail(PERSISTENCE_CODES.INVALID,'A module service is required.');
   if(typeof clock!=='function')persistenceFail(PERSISTENCE_CODES.INVALID,'A clock function is required.');
+  const audit=auditService??null;
   const now=()=>new Date(clock()).toISOString();
 
   async function authorize(input,{action,roles}){
@@ -135,7 +137,8 @@ export function createAnnualReceiptService({tenantPool,moduleService,clock=()=>n
   };
   const yearRange=year=>({from:`${String(year).padStart(4,'0')}-01-01`,to:`${String(year).padStart(4,'0')}-12-31`});
 
-  async function requireActiveMembership(session,tenant,identity){
+  async function requireActiveMembership(session,tenant,identity,auditSession=null){
+    if(audit)await audit.assertActor(session,tenant,identity,auditSession);
     const {rows:[row]}=await session.query('/*fr-annual:membership*/ SELECT wimblo_platform.active_membership($1,$2) AS active',[tenant,identity]);
     if(!row?.active)refused('Active tenant membership is required.');
   }
@@ -262,7 +265,7 @@ export function createAnnualReceiptService({tenantPool,moduleService,clock=()=>n
     const tenant=await authorize(input,{action:'write',roles:WRITE_ROLES}),actor=writeActor(input);
     const partyId=uuid(input.partyId,'Party ID'),year=calendarYear(input.calendarYear),currency=optionalCurrency(input.currency),profileVersion=positiveInt(input.profileVersion,'Profile version');
     return tenantPool.withTransaction(tenant,async session=>{
-      await requireActiveMembership(session,tenant,actor);
+      await requireActiveMembership(session,tenant,actor,input.auditSession);
       const profile=await requireCurrentProfile(session,tenant,profileVersion);
       return prepareInSession(session,tenant,actor,{partyId,year,currency,profile});
     });
@@ -273,7 +276,7 @@ export function createAnnualReceiptService({tenantPool,moduleService,clock=()=>n
     const receiptId=uuid(input.annualReceiptId,'Annual receipt ID'),expected=positiveInt(input.expectedVersion,'Expected version'),reason=reasonText(input.reason,'Reissue reason');
     const profileVersion=positiveInt(input.profileVersion,'Profile version');
     return tenantPool.withTransaction(tenant,async session=>{
-      await requireActiveMembership(session,tenant,actor);
+      await requireActiveMembership(session,tenant,actor,input.auditSession);
       const prior=await readReceiptRow(session,tenant,receiptId,{tag:'lock',lock:true});
       if(prior.status!=='voided')conflict('Void the annual receipt before preparing a replacement.');
       if(Number(prior.version)!==expected)conflict('Receipt changed. Refresh before reissuing.');
@@ -294,7 +297,7 @@ export function createAnnualReceiptService({tenantPool,moduleService,clock=()=>n
     if(input.channel!=='print')invalid('Receipts are issued by print only.');
     if(input.printed!==true||input.handSigned!==true)invalid('Printing and hand-signing must both be confirmed by staff.');
     return tenantPool.withTransaction(tenant,async session=>{
-      await requireActiveMembership(session,tenant,actor);
+      await requireActiveMembership(session,tenant,actor,input.auditSession);
       // Lock order: the receipt, then its gifts in gift_id order. Gift corrections lock the gift first and only read the receipt tables, so they cannot deadlock with this.
       const row=await readReceiptRow(session,tenant,receiptId,{tag:'lock',lock:true});
       if(row.status!=='prepared')conflict(row.status==='issued'?'Receipt was already issued. Repeated issue is not permitted.':'A voided receipt cannot be issued. Prepare a new one.');
@@ -362,7 +365,7 @@ export function createAnnualReceiptService({tenantPool,moduleService,clock=()=>n
     const tenant=await authorize(input,{action:'write',roles:WRITE_ROLES}),actor=writeActor(input);
     const receiptId=uuid(input.annualReceiptId,'Annual receipt ID'),expected=positiveInt(input.expectedVersion,'Expected version'),reason=reasonText(input.reason,'Void reason');
     return tenantPool.withTransaction(tenant,async session=>{
-      await requireActiveMembership(session,tenant,actor);
+      await requireActiveMembership(session,tenant,actor,input.auditSession);
       const row=await readReceiptRow(session,tenant,receiptId,{tag:'lock',lock:true});
       if(row.status!=='prepared'&&row.status!=='issued')conflict('Only a prepared or issued annual receipt can be voided.');
       if(Number(row.version)!==expected)conflict('Receipt changed. Refresh before voiding.');

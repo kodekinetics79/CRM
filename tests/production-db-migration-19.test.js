@@ -8,13 +8,13 @@ const squash=sql=>sql.replace(/\s+/g,' ').trim();
 const statements19=()=>migration19().statements.map(squash);
 
 test('migrations 19 and 20 are the only forward migrations after 18 and history 1-18 is untouched',()=>{
- assert.equal(SCHEMA_VERSION,28);
- assert.deepEqual(MIGRATIONS.map(entry=>entry.version),Array.from({length:28},(_,index)=>index+1));
+ assert.equal(SCHEMA_VERSION,29);
+ assert.deepEqual(MIGRATIONS.map(entry=>entry.version),Array.from({length:29},(_,index)=>index+1));
  // Checksummed history: if anyone edits migrations 1-18 this digest changes (and planMigrations would refuse a live database).
  const digest=createHash('sha256').update(MIGRATIONS.slice(0,18).map(entry=>entry.checksum).join('\n')).digest('hex');
  assert.equal(digest,'310ac930da1fd0113d3eb6585b37aa3a9f9fbee8e5469787497ee4b1dd00c5e7');
  const upgrade=planMigrations(MIGRATIONS.slice(0,18).map(({version,name,checksum})=>({version,name,checksum})));
- assert.deepEqual(upgrade.pending.map(entry=>entry.version),[19,20,21,22,23,24,25,26,27,28],'a v18 database upgrades by applying exactly migrations 19 through 28');
+ assert.deepEqual(upgrade.pending.map(entry=>entry.version),[19,20,21,22,23,24,25,26,27,28,29],'a v18 database upgrades by applying exactly migrations 19 through 28');
 });
 
 test('party_events.actor_identity_id gains the sibling membership FK as NOT VALID and keeps NULL actors legal',()=>{

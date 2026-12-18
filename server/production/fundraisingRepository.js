@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {PERSISTENCE_CODES,persistenceFail,sha256} from '../persistence/contract.js';
 import * as rules from './fundraisingRules.js';
+import {createSensitiveAuditService} from './sensitiveAuditService.js';
 
 // Fundraising core persistence. Every statement names tenant_id explicitly and binds it as $1: row-level security is
 // the second line of defence, never the only one. Dates are cast to text and bigint money to text in SQL so the driver
@@ -60,9 +61,10 @@ const mapReceipt=row=>({receiptId:row.receipt_id,giftId:row.gift_id,partyId:row.
   snapshot:row.snapshot??null,snapshotSha256:row.snapshot_sha256??null,monetaryCents:safe(row.monetary_cents??0,'Receipt amount'),currency:row.currency,issueDate:row.issue_date??null,
   channel:row.issue_channel??null,priorReceiptId:row.prior_receipt_id??null,voidReason:row.void_reason??null,version:Number(row.version),createdAt:row.created_at});
 
-export function createFundraisingRepository({tenantPool,jobRepository=null,clock=()=>new Date()}={}){
+export function createFundraisingRepository({tenantPool,jobRepository=null,auditService=null,clock=()=>new Date()}={}){
   if(!tenantPool||typeof tenantPool.withTenantSession!=='function'||typeof tenantPool.withTransaction!=='function')fail('A tenant PostgreSQL pool is required.');
   if(typeof clock!=='function')fail('A clock function is required.');
+  const audit=auditService;
   const now=()=>{const value=new Date(clock());if(Number.isNaN(value.getTime()))fail('Clock value is invalid.');return value.toISOString();};
   const today=()=>now().slice(0,10);
   const asOfOf=value=>value===undefined||value===null?today():rules.assertIsoDate(value,'As-of date');
@@ -84,7 +86,7 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
     return row?{adjustmentId:row.adjustment_id,giftId:row.gift_id,kind:row.kind,effectiveDate:row.effective_date,amountCents:safe(row.amount_cents,'Adjustment amount'),currency:row.currency,
       beforeFacts:row.before_facts,afterFacts:row.after_facts,reason:row.reason,actorIdentityId:row.actor_identity_id,createdAt:row.created_at}:null;
   }
-  const ids=input=>({tenant:assertUuid(input?.tenantId,'Tenant ID'),actor:assertUuid(input?.actorIdentityId,'Actor identity ID')});
+  const ids=input=>({tenant:assertUuid(input?.tenantId,'Tenant ID'),actor:assertUuid(input?.actorIdentityId,'Actor identity ID'),auditSession:input?.auditSession??null});
 
   async function readSettings(session,tenant,mode='read'){
     const marker={read:'get',update:'lock',share:'share'}[mode],lock={read:'',update:' FOR UPDATE',share:' FOR SHARE'}[mode];
@@ -171,9 +173,9 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
   const settleDeferredChecks=session=>session.query('/*fr-constraints:immediate*/ SET CONSTRAINTS ALL IMMEDIATE');
 
   async function createGift(input){
-    const {tenant,actor}=ids(input),key=idempotencyKey(input.idempotencyKey),gift=rules.normalizeGiftInput(input),hash=rules.giftRequestHash(gift),giftId=randomUUID();
+    const {tenant,actor,auditSession}=ids(input),key=idempotencyKey(input.idempotencyKey),gift=rules.normalizeGiftInput(input),hash=rules.giftRequestHash(gift),giftId=randomUUID();
     return tenantPool.withTransaction(tenant,async session=>{
-      await requireActiveMembership(session,tenant,actor);
+      if(audit)await audit.assertActor(session,tenant,actor,auditSession);else await requireActiveMembership(session,tenant,actor);
       const settings=await requireSettings(session,tenant,'share');
       if(gift.currency!==settings.baseCurrency)fail('Gift currency must match the tenant currency.');
       const replay=await findByKey(session,tenant,key,hash);
@@ -195,8 +197,10 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
         return {gift:winner,created:false};
       }
       const createdId=row.gift_id;
+      const transactionKey=randomUUID();
       await insertAllocations(session,tenant,createdId,gift.currency,gift.allocations);
       await settleDeferredChecks(session);
+      if(audit)await audit.recordInTransaction(session,{tenantId:tenant,actorIdentityId:actor,action:'financial.gift.created',targetType:'gift',targetId:createdId,details:{amountCents:gift.amountCents,currency:gift.currency},transactionKey});
       await appendEvent(session,{tenant,targetType:'gift',targetId:createdId,action:'gift.created',actor,
         details:{partyId:gift.partyId,amountCents:gift.amountCents,currency:gift.currency,giftType:gift.giftType,campaignId:gift.campaignId,pledgeId:gift.pledgeId}});
       if(settings.acknowledgementTaskEnabled){
@@ -217,11 +221,11 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
   });
 
   async function correctGift(input){
-    const {tenant,actor}=ids(input),giftId=assertUuid(input.giftId,'Gift ID'),expected=rules.expectedVersion(input.expectedVersion);
+    const {tenant,actor,auditSession}=ids(input),giftId=assertUuid(input.giftId,'Gift ID'),expected=rules.expectedVersion(input.expectedVersion);
     refuseKeys(input,['currency','status']);
     const patch=pick(input,[...rules.CORRECTABLE_GIFT_FIELDS,'reason']);
     return tenantPool.withTransaction(tenant,async session=>{
-      await requireActiveMembership(session,tenant,actor);
+      if(audit)await audit.assertActor(session,tenant,actor,auditSession);else await requireActiveMembership(session,tenant,actor);
       const row=await lockGift(session,tenant,giftId,expected);
       if(row.status!=='posted')conflict('Only posted gifts can be corrected.');
       const {rows:issued}=await session.query(`/*fr-receipt:issued*/ SELECT 1 AS ok FROM fundraising_receipts WHERE tenant_id=$1 AND gift_id=$2 AND status='issued' LIMIT 1`,[tenant,giftId]);
@@ -263,10 +267,10 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
     if(annual.length)conflict('This gift is part of an issued annual receipt. Void the annual receipt first.');
   }
   async function changeStatus(input,{action,transition,extra=()=>({})}){
-    const {tenant,actor}=ids(input),giftId=assertUuid(input.giftId,'Gift ID'),expected=rules.expectedVersion(input.expectedVersion);
+    const {tenant,actor,auditSession}=ids(input),giftId=assertUuid(input.giftId,'Gift ID'),expected=rules.expectedVersion(input.expectedVersion);
     const reason=rules.requireReason(input.reason),details=extra();
     return tenantPool.withTransaction(tenant,async session=>{
-      await requireActiveMembership(session,tenant,actor);
+      if(audit)await audit.assertActor(session,tenant,actor,auditSession);else await requireActiveMembership(session,tenant,actor);
       const row=await lockGift(session,tenant,giftId,expected);
       rules.assertGiftTransition(row.status,transition);
       await refuseIfInIssuedAnnualReceipt(session,tenant,giftId);
@@ -287,12 +291,12 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
   const refundGift=input=>changeStatus(input,{action:'gift.refunded',transition:'refunded',extra:()=>({refundDate:rules.assertIsoDate(input.refundDate,'Refund date')})});
 
   async function acknowledgeGift(input){
-    const {tenant,actor}=ids(input),giftId=assertUuid(input.giftId,'Gift ID'),expected=rules.expectedVersion(input.expectedVersion);
+    const {tenant,actor,auditSession}=ids(input),giftId=assertUuid(input.giftId,'Gift ID'),expected=rules.expectedVersion(input.expectedVersion);
     const acknowledgedOn=rules.assertIsoDate(input.acknowledgedOn,'Acknowledgement date');
     if(!rules.ACKNOWLEDGEMENT_CHANNELS.includes(input.channel))fail('Acknowledgement channel is invalid.');
     const notes=rules.optionalText(input.notes,'Acknowledgement notes',2000);
     return tenantPool.withTransaction(tenant,async session=>{
-      await requireActiveMembership(session,tenant,actor);
+      if(audit)await audit.assertActor(session,tenant,actor,auditSession);else await requireActiveMembership(session,tenant,actor);
       const row=await lockGift(session,tenant,giftId,expected);
       rules.assertAcknowledgeable({status:row.status,giftType:row.gift_type,giftDate:row.gift_date,acknowledgedOn:row.acknowledged_on??null},acknowledgedOn,today());
       const {rows:[updated]}=await session.query(
@@ -384,7 +388,7 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
     return settings??mapSettings(null);
   }
   async function updateSettings(input){
-    const {tenant,actor}=ids(input),next=rules.normalizeSettingsInput(input);
+    const {tenant,actor,auditSession}=ids(input),next=rules.normalizeSettingsInput(input);
     return tenantPool.withTransaction(tenant,async session=>{
       await requireActiveMembership(session,tenant,actor);
       const existing=await readSettings(session,tenant,'update');
@@ -428,7 +432,7 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
     return rows.map(mapCampaign);
   }
   async function createCampaign(input){
-    const {tenant,actor}=ids(input),campaignId=assertUuid(input.campaignId??randomUUID(),'Campaign ID'),campaign=rules.normalizeCampaignInput(input);
+    const {tenant,actor,auditSession}=ids(input),campaignId=assertUuid(input.campaignId??randomUUID(),'Campaign ID'),campaign=rules.normalizeCampaignInput(input);
     return tenantPool.withTransaction(tenant,async session=>{
       await requireActiveMembership(session,tenant,actor);
       const settings=await requireSettings(session,tenant);
@@ -442,7 +446,7 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
     });
   }
   async function updateCampaign(input){
-    const {tenant,actor}=ids(input),campaignId=assertUuid(input.campaignId,'Campaign ID'),expected=rules.expectedVersion(input.expectedVersion);
+    const {tenant,actor,auditSession}=ids(input),campaignId=assertUuid(input.campaignId,'Campaign ID'),expected=rules.expectedVersion(input.expectedVersion);
     refuseKeys(input,['currency']);
     const patch=pick(input,['name','campaignType','goalCents','startDate','endDate','status','description']);
     return tenantPool.withTransaction(tenant,async session=>{
@@ -471,7 +475,7 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
     return rows.map(mapDesignation);
   }
   async function createDesignation(input){
-    const {tenant,actor}=ids(input),designationId=assertUuid(input.designationId??randomUUID(),'Designation ID'),designation=rules.normalizeDesignationInput(input);
+    const {tenant,actor,auditSession}=ids(input),designationId=assertUuid(input.designationId??randomUUID(),'Designation ID'),designation=rules.normalizeDesignationInput(input);
     return tenantPool.withTransaction(tenant,async session=>{
       await requireActiveMembership(session,tenant,actor);
       await requireDesignation(session,tenant,designation.parentDesignationId);
@@ -484,7 +488,7 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
     });
   }
   async function updateDesignation(input){
-    const {tenant,actor}=ids(input),designationId=assertUuid(input.designationId,'Designation ID'),expected=rules.expectedVersion(input.expectedVersion);
+    const {tenant,actor,auditSession}=ids(input),designationId=assertUuid(input.designationId,'Designation ID'),expected=rules.expectedVersion(input.expectedVersion);
     const patch=pick(input,['name','department','parentDesignationId','accountCode','description','status']);
     return tenantPool.withTransaction(tenant,async session=>{
       await requireActiveMembership(session,tenant,actor);
@@ -546,7 +550,7 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
     });
   }
   async function createPledge(input){
-    const {tenant,actor}=ids(input),pledgeId=assertUuid(input.pledgeId??randomUUID(),'Pledge ID'),pledge=rules.normalizePledgeInput(input),at=asOfOf(input.asOf);
+    const {tenant,actor,auditSession}=ids(input),pledgeId=assertUuid(input.pledgeId??randomUUID(),'Pledge ID'),pledge=rules.normalizePledgeInput(input),at=asOfOf(input.asOf);
     return tenantPool.withTransaction(tenant,async session=>{
       await requireActiveMembership(session,tenant,actor);
       const settings=await requireSettings(session,tenant);
@@ -561,7 +565,7 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
     });
   }
   async function updatePledge(input){
-    const {tenant,actor}=ids(input),pledgeId=assertUuid(input.pledgeId,'Pledge ID'),expected=rules.expectedVersion(input.expectedVersion),at=asOfOf(input.asOf);
+    const {tenant,actor,auditSession}=ids(input),pledgeId=assertUuid(input.pledgeId,'Pledge ID'),expected=rules.expectedVersion(input.expectedVersion),at=asOfOf(input.asOf);
     refuseKeys(input,['partyId','currency']);
     const patch=pick(input,['name','amountCents','startDate','installments','frequency','designationId','campaignId','status','notes']);
     return tenantPool.withTransaction(tenant,async session=>{
@@ -586,7 +590,7 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
   }
 
   async function assignGiftFiscalYear(input){
-    const {tenant,actor}=ids(input),giftId=assertUuid(input.giftId,'Gift ID'),expected=rules.expectedVersion(input.expectedVersion);
+    const {tenant,actor,auditSession}=ids(input),giftId=assertUuid(input.giftId,'Gift ID'),expected=rules.expectedVersion(input.expectedVersion);
     const fiscalStartYear=input.fiscalStartYear;
     if(!Number.isInteger(fiscalStartYear)||fiscalStartYear<1900||fiscalStartYear>9998)fail('Fiscal start year must be between 1900 and 9998.');
     let fiscalStartMonth=null;
@@ -622,20 +626,15 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
       const settings=await readSettings(session,tenant),startMonth=settings?.fiscalYearStartMonth??7;
       const current=rules.fiscalYearRange(at,startMonth),previous=rules.fiscalYearRange(rules.dayBefore(current.start),startMonth);
       const {rows:[row]}=await session.query(
-        `/*fr-summary:donor*/ SELECT COALESCE(SUM(amount_cents),0)::text AS lifetime_cents,COUNT(*)::int AS gift_count,MIN(gift_date)::text AS first_gift_date,MAX(gift_date)::text AS last_gift_date,
-           COALESCE(MAX(amount_cents),0)::text AS largest_gift_cents,
-           COALESCE(SUM(amount_cents) FILTER (WHERE effective.fiscal_start_year=$4::int),0)::text AS current_cents,
-           COALESCE(SUM(amount_cents) FILTER (WHERE effective.fiscal_start_year=$6::int),0)::text AS previous_cents
+        `/*fr-summary:donor*/ SELECT COALESCE(SUM(gift.amount_cents),0)::text AS lifetime_cents,COUNT(*)::int AS gift_count,MIN(gift.gift_date)::text AS first_gift_date,MAX(gift.gift_date)::text AS last_gift_date,
+           COALESCE(MAX(gift.amount_cents),0)::text AS largest_gift_cents,
+           COALESCE(SUM(gift.amount_cents) FILTER (WHERE COALESCE(fa.fiscal_start_year,EXTRACT(YEAR FROM gift.gift_date)::int-CASE WHEN EXTRACT(MONTH FROM gift.gift_date)::int<$7::int THEN 1 ELSE 0 END)=$4::int),0)::text AS current_cents,
+           COALESCE(SUM(gift.amount_cents) FILTER (WHERE COALESCE(fa.fiscal_start_year,EXTRACT(YEAR FROM gift.gift_date)::int-CASE WHEN EXTRACT(MONTH FROM gift.gift_date)::int<$7::int THEN 1 ELSE 0 END)=$5::int AND gift.gift_date<=$6::date),0)::text AS previous_cents
          FROM fundraising_gifts gift
-         LEFT JOIN LATERAL (
-           SELECT COALESCE(
-             (SELECT fa.fiscal_start_year FROM fundraising_fiscal_assignments fa
-              WHERE fa.tenant_id=gift.tenant_id AND fa.gift_id=gift.gift_id ORDER BY fa.assignment_version DESC LIMIT 1),
-             EXTRACT(YEAR FROM gift.gift_date)::int - CASE WHEN EXTRACT(MONTH FROM gift.gift_date)::int>=$8::int THEN 1 ELSE 0 END
-           ) AS fiscal_start_year
-         ) effective ON true
+         LEFT JOIN (SELECT DISTINCT ON (gift_id) gift_id,fiscal_start_year FROM fundraising_fiscal_assignments WHERE tenant_id=$1 ORDER BY gift_id,assignment_version DESC) fa
+           ON fa.gift_id=gift.gift_id
          WHERE gift.tenant_id=$1 AND gift.party_id=$2 AND gift.status='posted' AND gift.gift_type NOT IN ('fee_payment','in_kind') AND gift.gift_date<=$3::date`,
-        [tenant,party,at,Number(current.start.slice(0,4)),current.end,Number(previous.start.slice(0,4)),previous.end,startMonth]);
+        [tenant,party,at,Number(current.start.slice(0,4)),Number(previous.start.slice(0,4)),previous.end,startMonth]);
       const {rows:open}=await session.query(
         `/*fr-pledge:open*/ SELECT ${PLEDGE_COLUMNS} FROM fundraising_pledges WHERE tenant_id=$1 AND party_id=$2 AND status IN ('active','paused')`,[tenant,party]);
       const pledges=await pledgeViews(session,tenant,open,at);

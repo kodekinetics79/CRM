@@ -325,7 +325,7 @@ test('upgrade from version 23 on a populated database leaves every existing row 
               (SELECT md5(string_agg(t::text,'|' ORDER BY t.membership_id)) FROM wimblo_platform.memberships t) AS memberships`)).then(result=>result.rows[0]);
     const before=await snapshot();
     const result=await database.owner.withAdminSession(session=>applyMigrations(session));
-    assert.deepEqual(result.applied.map(entry=>entry.version),[24]);
+    assert.deepEqual(result.applied.map(entry=>entry.version),Array.from({length:SCHEMA_VERSION-23},(_,index)=>24+index));
     assert.deepEqual(await snapshot(),before,'existing rows are untouched');
     const again=await database.owner.withAdminSession(session=>applyMigrations(session));
     assert.deepEqual(again.applied,[],'applying again changes nothing');

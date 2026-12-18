@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {PERSISTENCE_CODES,persistenceFail} from '../persistence/contract.js';
+import {redactAuditDetails} from './sensitiveAuditService.js';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const HASH=/^[a-f0-9]{64}$/;
@@ -103,6 +104,8 @@ const mapSession=row=>row?{
  revokedAt:iso(row.revoked_at)
 }:null;
 
+const auditDetails=value=>redactAuditDetails(value);
+
 const mapAudit=row=>row?{
  auditId:Number(row.audit_id),
  tenantId:row.tenant_id,
@@ -148,6 +151,15 @@ export function createControlRepository({pool,clock=()=>new Date()}={}){
  }
 
  async function appendAudit(entry){return transaction(session=>appendAuditWith(session,entry));}
+
+ async function listTenantAudit({tenantId,limit=50,cursor=null}={}){
+  const tenant=uuid(tenantId,'Audit tenant ID');
+  if(!Number.isSafeInteger(limit)||limit<1||limit>100)fail('Audit limit must be between 1 and 100.');
+  let afterId=null;
+  if(cursor!==null){try{const decoded=Buffer.from(cursor,'base64url').toString('utf8');if(Buffer.from(decoded).toString('base64url')!==cursor)throw new Error();const parsed=JSON.parse(decoded);if(parsed.tenantId!==tenant||!Number.isSafeInteger(parsed.afterId)||parsed.afterId<1)throw new Error();afterId=parsed.afterId;}catch{fail('Audit cursor is invalid.');}}
+  return read(async session=>{const {rows}=await session.query(`/*audit:list-safely*/ SELECT audit_id,tenant_id,identity_id,actor_identity_id,action,target_type,target_id,details,at FROM wimblo_platform.sensitive_audit WHERE tenant_id=$1 AND ($2::bigint IS NULL OR audit_id<$2) ORDER BY audit_id DESC LIMIT $3`,[tenant,afterId,limit+1]);const page=rows.slice(0,limit),last=page.at(-1);return {entries:page.map(row=>({...mapAudit(row),details:auditDetails(row.details??{})})),nextCursor:rows.length>limit&&last?Buffer.from(JSON.stringify({tenantId:tenant,afterId:Number(last.audit_id)})).toString('base64url'):null};});
+ }
+
 
  async function createIdentity({identityId,email:rawEmail,displayName,passwordHash,status='active',actorIdentityId=null}){
   const id=uuid(identityId,'Identity ID'),normalizedEmail=email(rawEmail),createdAt=currentTime();
@@ -535,6 +547,6 @@ export function createControlRepository({pool,clock=()=>new Date()}={}){
   createMembership,getMembership,listMemberships,listTenantMemberships,listAssignmentMembers,changeMembership,
   createInvitation,getInvitation,consumeInvitation,acceptInvitationMembership,revokeInvitation,
   getMfaState,putMfaState,replaceRecoveryCodes,acknowledgeRecoveryCodeDelivery,consumeRecoveryCode,countRecoveryCodes,createMfaChallenge,getMfaChallenge,updateMfaChallenge,
-  createSession,getSession,revokeSessions,getTenantState,appendAudit
+  createSession,getSession,revokeSessions,getTenantState,appendAudit,listTenantAudit
  });
 }

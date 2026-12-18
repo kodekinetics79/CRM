@@ -27,6 +27,8 @@ import {createGrantsRepository} from './grantsRepository.js';
 import {createGrantsService,giftReaderFor} from './grantsService.js';
 import {installGrantsRoutes} from './grantsRoutes.js';
 import {createGrantsSummary} from './grantsSummary.js';
+import {createSensitiveAuditService} from './sensitiveAuditService.js';
+import {installOperatorAuditRoutes} from './operatorAuditRoutes.js';
 
 const nowMs=clock=>{const value=clock();const date=value instanceof Date?value:new Date(value);if(Number.isNaN(date.getTime()))throw new TypeError('Production clock is invalid.');return date.getTime();};
 const derivedSecret=(secret,purpose)=>createHmac('sha256',secret).update(`wimblo/${purpose}/v1`).digest('base64url');
@@ -47,28 +49,32 @@ function createRateLimit({clock,limit=10,windowMs=5*60_000,maxKeys=10_000,keyFor
 
 function defaultServices({config,controlPool,tenantPool,clock}){
  const repository=createControlRepository({pool:controlPool,clock:()=>new Date(nowMs(clock))});
+ const controlRepository=createControlRepository({pool:controlPool,clock:()=>new Date(nowMs(clock))});
  const identityService=createIdentityService({repository,passwordHash,verifyPassword,invitationSecret:derivedSecret(config.sessionSecret,'invitation-signing'),clock:()=>new Date(nowMs(clock))});
- const moduleService=createModuleService({tenantPool,clock:()=>new Date(nowMs(clock))});
+ const auditService=createSensitiveAuditService({tenantPool,clock:()=>new Date(nowMs(clock))});
+ const moduleService=createModuleService({tenantPool,auditService,clock:()=>new Date(nowMs(clock))});
  const jobRepository=createJobRepository({tenantPool,clock:()=>new Date(nowMs(clock))});
- const crmRepository=createCrmRepository({tenantPool,jobRepository,clock:()=>new Date(nowMs(clock))});
- const fundraisingRepository=createFundraisingRepository({tenantPool,jobRepository,clock:()=>new Date(nowMs(clock))});
- const grantsRepository=createGrantsRepository({tenantPool,jobRepository,clock:()=>new Date(nowMs(clock))});
+ const crmRepository=createCrmRepository({tenantPool,jobRepository,auditService,clock:()=>new Date(nowMs(clock))});
+ const fundraisingRepository=createFundraisingRepository({tenantPool,jobRepository,auditService,clock:()=>new Date(nowMs(clock))});
+ const grantsRepository=createGrantsRepository({tenantPool,jobRepository,auditService,clock:()=>new Date(nowMs(clock))});
  const fundraisingService=createFundraisingService({repository:fundraisingRepository,moduleService,summary:createFundraisingSummary({tenantPool,moduleService,clock:()=>new Date(nowMs(clock))})});
  return {
+  controlRepository,
   identityService,
   mfaService:createGlobalMfaService({repository,key:config.mfaEncryptionKey,clock:()=>nowMs(clock),issuer:'Wimblo'}),
   sessionService:createSessionService({repository,clock:()=>nowMs(clock),cookieName:config.cookieName}),
   moduleService,
+  auditService,
   crmRepository,
   fundraisingRepository,
   fundraisingService,
   grantsRepository,
   // Grants reads gifts only through the fundraising service (which authorizes fundraising itself); without it, links are forbidden and reconciliation is unavailable.
   grantsService:createGrantsService({repository:grantsRepository,moduleService,giftReader:giftReaderFor(fundraisingService),summary:createGrantsSummary({tenantPool,moduleService,clock:()=>new Date(nowMs(clock))}),clock:()=>new Date(nowMs(clock))}),
-  fundraisingReceiptInstaller:(router,{guards})=>installFundraisingReceiptRoutes(router,{receiptService:createFundraisingReceiptService({tenantPool,moduleService,clock:()=>new Date(nowMs(clock))}),annualReceiptService:createAnnualReceiptService({tenantPool,moduleService,clock:()=>new Date(nowMs(clock))}),guards}),
+  fundraisingReceiptInstaller:(router,{guards})=>installFundraisingReceiptRoutes(router,{receiptService:createFundraisingReceiptService({tenantPool,moduleService,auditService,clock:()=>new Date(nowMs(clock))}),annualReceiptService:createAnnualReceiptService({tenantPool,moduleService,auditService,clock:()=>new Date(nowMs(clock))}),guards}),
   crmService:createCrmService({repository:crmRepository,moduleService,memberDirectory:identityService}),
-  crmReportingService:createCrmReportingService({tenantPool,moduleService,clock:()=>new Date(nowMs(clock))}),
-  crmImportService:createCrmImportService({tenantPool,moduleService,reconciliationSecret:derivedSecret(config.sessionSecret,'crm-import-reconciliation'),clock:()=>new Date(nowMs(clock))})
+  crmReportingService:createCrmReportingService({tenantPool,moduleService,auditService,clock:()=>new Date(nowMs(clock))}),
+  crmImportService:createCrmImportService({tenantPool,moduleService,reconciliationSecret:derivedSecret(config.sessionSecret,'crm-import-reconciliation'),auditService,clock:()=>new Date(nowMs(clock))})
  };
 }
 
@@ -124,7 +130,7 @@ export function createProductionApp({config,controlPool,tenantPool,clock=()=>new
  const mfaConfirmationRateLimit=createRateLimit({clock,rejectAtCapacity:true,keyFor:req=>req.productionSession?.identityId?`identity:${req.productionSession.identityId}`:`ip:${req.ip||'unknown'}`});
  const auth=installProductionAuthRoutes(app,{identityService:resolved.identityService,mfaService:resolved.mfaService,sessionService:resolved.sessionService,appOrigin:config.appOrigin,mfaConfirmationRateLimit});
  app.post(BULK_PATHS,auth.requireTenantSession,bulkIdentityLimit);
- app.locals.moduleService=resolved.moduleService;installModuleRoutes(app,{moduleService:resolved.moduleService,requireTenantSession:auth.requireTenantSession,requireCsrf:auth.requireCsrf,requireRecentAuthentication:auth.requireRecentAuthentication});
+ app.locals.moduleService=resolved.moduleService;if(resolved.auditService)installOperatorAuditRoutes(app,{auditService:resolved.auditService,requireTenantSession:auth.requireTenantSession,requireRecentAuthentication:auth.requireRecentAuthentication});installModuleRoutes(app,{moduleService:resolved.moduleService,requireTenantSession:auth.requireTenantSession,requireCsrf:auth.requireCsrf,requireRecentAuthentication:auth.requireRecentAuthentication});
  if(resolved.fundraisingService)installFundraisingRoutes(app,{fundraisingService:resolved.fundraisingService,requireTenantSession:auth.requireTenantSession,requireCsrf:auth.requireCsrf,requireRecentAuthentication:auth.requireRecentAuthentication,requireModule,receiptInstaller:resolved.fundraisingReceiptInstaller??null});
  if(resolved.grantsService)installGrantsRoutes(app,{grantsService:resolved.grantsService,requireTenantSession:auth.requireTenantSession,requireCsrf:auth.requireCsrf,requireRecentAuthentication:auth.requireRecentAuthentication,requireModule});
  if(resolved.crmService)installCrmRoutes(app,{crmService:resolved.crmService,crmReportingService:resolved.crmReportingService,crmImportService:resolved.crmImportService,requireTenantSession:auth.requireTenantSession,requireCsrf:auth.requireCsrf,requireRecentAuthentication:auth.requireRecentAuthentication});

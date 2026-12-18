@@ -121,7 +121,7 @@ export function installCrmRoutes(app,{crmService,crmReportingService=null,crmImp
   const exporter=[requireTenantSession,requireCsrf,requireRecentAuthentication,exportRole];
   const importer=[requireTenantSession,requireCsrf,requireRecentAuthentication,importRole];
   const read=[requireTenantSession,readRole];
-  const context=req=>({tenantId:req.productionSession.tenantId,actorRole:req.productionSession.membership.role,actorIdentityId:req.productionSession.identityId});
+  const context=req=>({tenantId:req.productionSession.tenantId,actorRole:req.productionSession.membership.role,actorIdentityId:req.productionSession.identityId,auditSession:req.productionSession});
 
   app.get('/api/crm/parties',...read,async(req,res)=>res.json({parties:await crmService.listParties({...parseQuery(req),...context(req)})}));
   app.get('/api/crm/parties/:partyId',...read,async(req,res)=>res.json({party:await crmService.getParty({partyId:req.params.partyId,...context(req)})}));

@@ -69,7 +69,7 @@ const mapLink=row=>({
 const mapEvent=row=>({eventId:row.event_id,targetType:row.target_type,targetId:row.target_id,action:row.action,actorIdentityId:row.actor_identity_id??null,details:row.details??{},at:row.at});
 const stageFields=grant=>({stage:grant.stage,submittedOn:grant.submittedOn,decisionDate:grant.decisionDate,awardedCents:grant.awardedCents,awardPeriodStart:grant.awardPeriodStart,awardPeriodEnd:grant.awardPeriodEnd});
 
-export function createGrantsRepository({tenantPool,jobRepository=null,clock=()=>new Date()}={}){
+export function createGrantsRepository({tenantPool,jobRepository=null,auditService=null,clock=()=>new Date()}={}){
  if(!tenantPool||typeof tenantPool.withTenantSession!=='function'||typeof tenantPool.withTransaction!=='function')fail('A tenant PostgreSQL pool is required.');
  if(typeof clock!=='function')fail('A clock function is required.');
  const now=()=>{const value=new Date(clock());if(Number.isNaN(value.getTime()))fail('Clock value is invalid.');return value.toISOString();};
@@ -83,6 +83,7 @@ export function createGrantsRepository({tenantPool,jobRepository=null,clock=()=>
   return {tenant,actor,role,includeAdmin:rules.canSeeAdmin(role)};
  }
  async function requireActiveMembership(session,tenant,identity){
+  if(auditService)await auditService.assertActor(session,tenant,identity);
   const {rows:[row]}=await session.query('/*membership:active*/ SELECT wimblo_platform.active_membership(requested.tenant_id,$2::uuid) AS active FROM (SELECT $1::uuid AS tenant_id) AS requested',[tenant,identity]);
   if(!row?.active)denied('Active tenant membership is required.');
  }

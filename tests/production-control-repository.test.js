@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
+import express from 'express';
+import {once} from 'node:events';
 import {createControlRepository} from '../server/production/controlRepository.js';
+import {installOperatorAuditRoutes} from '../server/production/operatorAuditRoutes.js';
 import {PersistenceError,PERSISTENCE_CODES} from '../server/persistence/index.js';
 
 const now='2026-11-11T15:00:00.000Z';
@@ -155,4 +158,31 @@ test('membership creation rolls back both membership and audit when the transact
     'ROLLBACK'
   ]);
   assert.equal(pool.calls.some(call=>call.sql.includes('control_audit')),false);
+});
+
+test('control audit reads are bounded, tenant scoped and omit secret payloads',async()=>{
+ const pool=scriptedPool(async(sql,values)=>{
+   if(sql.includes('/*audit:list-safely*/'))return {rows:[{audit_id:'9',tenant_id:values[0],identity_id:null,actor_identity_id:null,action:'export',target_type:'report',target_id:'r',details:{password:'must-not-return',nested:{token:'must-not-return'}},at:now}],rowCount:1};
+   throw new Error(`Unexpected query: ${sql}`);
+ });
+ const repository=createControlRepository({pool,clock});
+ const result=await repository.listTenantAudit({tenantId:randomUUID(),limit:25,cursor:null});
+ assert.equal(result.entries.length,1);
+ assert.deepEqual(result.entries[0].details,{password:'[REDACTED]',nested:{token:'[REDACTED]'}});
+ assert.equal(JSON.stringify(result).includes('must-not-return'),false);
+ await assert.rejects(()=>repository.listTenantAudit({tenantId:randomUUID(),limit:101,cursor:null}),/limit/i);
+});
+
+test('operator audit route requires an operator role and passes bounded pagination',async()=>{
+ const tenantId=randomUUID(),app=express();app.use(express.json());app.use((req,res,next)=>{req.productionSession={tenantId,identityId:randomUUID(),membership:{role:'owner'}};next();});
+ let query;
+ installOperatorAuditRoutes(app,{auditService:{list:async input=>(query=input,{entries:[]})},requireTenantSession:(req,res,next)=>next(),requireRecentAuthentication:(req,res,next)=>next()});
+ app.use((error,req,res,next)=>res.status(error.status||500).json({error:'refused'}));
+ const server=app.listen(0,'127.0.0.1');await once(server,'listening');
+ try{
+  const response=await fetch(`http://127.0.0.1:${server.address().port}/api/operator/audit?limit=10&cursor=abc`);
+  assert.equal(response.status,200);
+  assert.deepEqual(query,{tenantId,limit:10,cursor:'abc'});
+  assert.equal((await fetch(`http://127.0.0.1:${server.address().port}/api/operator/audit?limit=101`)).status,400);
+ }finally{await new Promise(resolve=>server.close(resolve));}
 });

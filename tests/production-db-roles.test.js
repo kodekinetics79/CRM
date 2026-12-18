@@ -46,9 +46,9 @@ test('the column grant lists stay in step with the object_metadata table definit
 });
 
 // ------------------------------------------------- boot assertion fixture
-const FOUNDATION=TENANT_FOUNDATION_TABLES.map(name=>({nspname:'wimblo_platform',relname:name.split('.')[1]}));
+const FOUNDATION=[...TENANT_FOUNDATION_TABLES,'wimblo_platform.sensitive_audit'].map(name=>({nspname:'wimblo_platform',relname:name.split('.')[1]}));
 const goodRows=()=>[...TENANT_TABLES.map(relname=>({nspname:'public',relname})),...FOUNDATION].map(row=>({...row,relrowsecurity:true,relforcerowsecurity:true,isolating_policies:1}));
-const FUNCTIONS=['public.wimblo_current_tenant()','wimblo_platform.tenant_state(uuid)','wimblo_platform.runnable_tenant_ids()','wimblo_platform.dead_letter_count()','wimblo_platform.active_membership(uuid,uuid)','wimblo_platform.membership_role(uuid,uuid)','wimblo_platform.object_lifecycle_update(uuid,text,integer,text,text,boolean,date,timestamptz)'];
+const FUNCTIONS=['public.wimblo_current_tenant()','wimblo_platform.tenant_state(uuid)','wimblo_platform.runnable_tenant_ids()','wimblo_platform.dead_letter_count()','wimblo_platform.active_membership(uuid,uuid)','wimblo_platform.membership_role(uuid,uuid)','wimblo_platform.object_lifecycle_update(uuid,text,integer,text,text,boolean,date,timestamptz)','wimblo_platform.append_sensitive_audit(uuid,text,text,text,jsonb)'];
 
 function tenantSession({rls=goodRows(),privileges=[]}={}){
  const seen={rlsParams:null,privilegeParams:null};
@@ -61,7 +61,7 @@ function tenantSession({rls=goodRows(),privileges=[]}={}){
    return {rows:probes.map(probe=>({...probe,granted:privileges.some(held=>held.target===probe.target&&held.privilege===probe.privilege&&(held.column_name??null)===(probe.column_name??null))}))};
   }
   if(sql.includes('has_table_privilege'))return {rows:[...CONTROL_PLANE_TABLES,'wimblo_platform.control_audit'].map(object_name=>({object_name,has_privilege:false}))};
-  if(sql.includes('has_function_privilege'))return {rows:FUNCTIONS.map(signature=>({signature,executable:['public.wimblo_current_tenant()','wimblo_platform.active_membership(uuid,uuid)','wimblo_platform.membership_role(uuid,uuid)','wimblo_platform.object_lifecycle_update(uuid,text,integer,text,text,boolean,date,timestamptz)'].includes(signature)}))};
+  if(sql.includes('has_function_privilege'))return {rows:FUNCTIONS.map(signature=>({signature,executable:['public.wimblo_current_tenant()','wimblo_platform.active_membership(uuid,uuid)','wimblo_platform.membership_role(uuid,uuid)','wimblo_platform.object_lifecycle_update(uuid,text,integer,text,text,boolean,date,timestamptz)','wimblo_platform.append_sensitive_audit(uuid,text,text,text,jsonb)'].includes(signature)}))};
   throw new Error(`Unexpected tenant-role assertion query: ${sql}`);
  }};
  return session;
@@ -78,8 +78,8 @@ test('boot accepts a correctly provisioned tenant role and asks about the platfo
  const session=tenantSession();
  const result=await assertRowLevelSecurityEffective(session);
  assert.equal(result.forced,true);
- assert.equal(result.tables,TENANT_TABLES.length+TENANT_FOUNDATION_TABLES.length);
- assert.deepEqual(session.seen.rlsParams[1],TENANT_FOUNDATION_TABLES.map(name=>name.split('.')[1]));
+ assert.equal(result.tables,TENANT_TABLES.length+TENANT_FOUNDATION_TABLES.length+1);
+ assert.deepEqual(session.seen.rlsParams[1],[...TENANT_FOUNDATION_TABLES,'wimblo_platform.sensitive_audit'].map(name=>name.split('.')[1]));
 });
 
 for(const table of TENANT_FOUNDATION_TABLES){

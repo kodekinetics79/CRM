@@ -1,5 +1,6 @@
 import {createHash,createHmac,randomUUID,timingSafeEqual} from 'node:crypto';
 import {PERSISTENCE_CODES,persistenceFail} from '../persistence/contract.js';
+import {createSensitiveAuditService} from './sensitiveAuditService.js';
 
 // shortcut: commit runs ~5 statements per row one by one in a single transaction, so rows are capped at 1000 (~5000 round trips). Batch the inserts with unnest before raising this.
 export const IMPORT_LIMITS=Object.freeze({maxBytes:1024*1024,maxRows:1000,maxColumns:64,maxCellBytes:4096});
@@ -108,9 +109,10 @@ async function readSnapshot(session,{tenantId,sourceSystem,parsed,lock=false}){
  return {digest:digest(JSON.stringify(entries)),byKey,inserted,updated,unchanged};
 }
 
-export function createCrmImportService({tenantPool,moduleService,reconciliationSecret=null,clock=()=>new Date()}={}){
+export function createCrmImportService({tenantPool,moduleService,reconciliationSecret=null,auditService=null,clock=()=>new Date()}={}){
  if(!tenantPool||typeof tenantPool.withTransaction!=='function'||!moduleService||typeof moduleService.authorize!=='function')fail('Import dependencies are required.');
  const reviewSecret=typeof reconciliationSecret==='string'&&reconciliationSecret.length>=32?Buffer.from(reconciliationSecret):null;
+ const audit=auditService??null;
 
  function issueReviewedToken(facts){
   if(!reviewSecret)persistenceFail(PERSISTENCE_CODES.INVALID,'Import reconciliation review is unavailable.');
@@ -167,6 +169,7 @@ export function createCrmImportService({tenantPool,moduleService,reconciliationS
   if(!key||key.length>200||!source||source.length>120)fail('Import identity is invalid.');
   const now=new Date(clock()),expires=new Date(now.getTime()+60*60*1000).toISOString();
   const batch=await tenantPool.withTransaction(input.tenantId,async session=>{
+   if(audit)await audit.assertActor(session,input.tenantId,input.actorIdentityId,input.auditSession);
    const {rows:[existing]}=await session.query(
     '/*import-batch:by-key*/ SELECT * FROM crm_import_batches WHERE tenant_id=$1 AND idempotency_key=$2 FOR UPDATE',
     [input.tenantId,key]
@@ -180,6 +183,7 @@ export function createCrmImportService({tenantPool,moduleService,reconciliationS
     "/*import-batch:insert*/ INSERT INTO crm_import_batches(tenant_id,batch_id,idempotency_key,source_system,entity_type,source_sha256,mapping_sha256,preview_sha256,byte_count,row_count,valid_count,invalid_count,inserted_count,updated_count,unchanged_count,actor_identity_id,expires_at,created_at,updated_at) VALUES($1,$2,$3,$4,'people',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$17) RETURNING *",
     [input.tenantId,batchId,key,source,parsed.sourceSha256,parsed.mappingSha256,snapshot.digest,parsed.byteCount,parsed.rowCount,parsed.validCount,parsed.invalidCount,snapshot.inserted,snapshot.updated,snapshot.unchanged,input.actorIdentityId,expires,now.toISOString()]
    );
+   if(audit)await audit.recordInTransaction(session,{tenantId:input.tenantId,actorIdentityId:input.actorIdentityId,auditSession:input.auditSession,action:'import.previewed',targetType:'import_batch',targetId:created.batch_id,details:{sourceSystem:source,rowCount:parsed.rowCount}});
    return created;
   });
   return {...mapBatch(batch),errors:parsed.errors};
@@ -191,6 +195,7 @@ export function createCrmImportService({tenantPool,moduleService,reconciliationS
   if(input.expectedSourceSha256&&input.expectedSourceSha256!==parsed.sourceSha256)fail('Import source does not match its preview.');
   if(!UUID.test(input.batchId)||!Number.isSafeInteger(input.expectedVersion)||input.expectedVersion<1)fail('Import commit identity is invalid.');
   return tenantPool.withTransaction(input.tenantId,async session=>{
+   if(audit)await audit.assertActor(session,input.tenantId,input.actorIdentityId,input.auditSession);
    const {rows:[batch]}=await session.query(
     '/*import-batch:lock*/ SELECT * FROM crm_import_batches WHERE tenant_id=$1 AND batch_id=$2 FOR UPDATE',
     [input.tenantId,input.batchId]
@@ -253,6 +258,7 @@ export function createCrmImportService({tenantPool,moduleService,reconciliationS
     [input.tenantId,input.batchId,inserted,updated,unchanged,committedAt]
    );
    if(!committed)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Import commit lost its concurrency race.');
+   if(audit)await audit.recordInTransaction(session,{tenantId:input.tenantId,actorIdentityId:input.actorIdentityId,auditSession:input.auditSession,action:'import.committed',targetType:'import_batch',targetId:input.batchId,details:{inserted,updated,unchanged}});
    return mapBatch(committed);
   });
  }

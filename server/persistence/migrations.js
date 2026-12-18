@@ -1959,6 +1959,89 @@ export const MIGRATIONS=Object.freeze([
   `CREATE TRIGGER fundraising_gift_pledge_capacity BEFORE INSERT OR UPDATE OF pledge_id,amount_cents,party_id,currency,status ON fundraising_gifts FOR EACH ROW EXECUTE FUNCTION wimblo_pledge_linked_gift_guard()`,
   `CREATE INDEX grant_gift_links_active_gift_lookup ON grant_gift_links(tenant_id,gift_id) WHERE unlinked_at IS NULL`
  ])
+ ,migration(29,'sensitive-audit-completeness-and-tamper-resistance',[
+  `CREATE TABLE wimblo_platform.sensitive_audit(
+    audit_id bigint GENERATED ALWAYS AS IDENTITY,
+    transaction_key uuid NOT NULL,
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    actor_identity_id uuid NOT NULL,
+    action text NOT NULL CHECK (char_length(action) BETWEEN 1 AND 120),
+    target_type text NOT NULL CHECK (char_length(target_type) BETWEEN 1 AND 80),
+    target_id text NOT NULL CHECK (char_length(target_id) BETWEEN 1 AND 200),
+    details jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(details)='object' AND octet_length(details::text)<=262144),
+    at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, audit_id),
+    UNIQUE (tenant_id, transaction_key, action, target_type, target_id),
+    FOREIGN KEY (tenant_id, actor_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT
+   )`,
+  `CREATE INDEX sensitive_audit_recent ON wimblo_platform.sensitive_audit(tenant_id, audit_id DESC)`,
+  `CREATE INDEX sensitive_audit_action_recent ON wimblo_platform.sensitive_audit(tenant_id, action, audit_id DESC)`,
+  `ALTER TABLE wimblo_platform.sensitive_audit ENABLE ROW LEVEL SECURITY`,
+  `ALTER TABLE wimblo_platform.sensitive_audit FORCE ROW LEVEL SECURITY`,
+  `CREATE POLICY sensitive_audit_tenant_isolation ON wimblo_platform.sensitive_audit USING (tenant_id = wimblo_current_tenant()) WITH CHECK (tenant_id = wimblo_current_tenant())`,
+  `CREATE FUNCTION wimblo_platform.sensitive_audit_append_only() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, wimblo_platform AS $fn$
+    BEGIN
+     RAISE EXCEPTION 'Sensitive audit is append-only' USING ERRCODE='55000', CONSTRAINT='sensitive_audit_append_only';
+    END
+   $fn$`,
+  `CREATE TRIGGER sensitive_audit_no_update BEFORE UPDATE ON wimblo_platform.sensitive_audit FOR EACH ROW EXECUTE FUNCTION wimblo_platform.sensitive_audit_append_only()`,
+  `CREATE TRIGGER sensitive_audit_no_delete BEFORE DELETE ON wimblo_platform.sensitive_audit FOR EACH ROW EXECUTE FUNCTION wimblo_platform.sensitive_audit_append_only()`,
+  `CREATE TRIGGER sensitive_audit_no_truncate BEFORE TRUNCATE ON wimblo_platform.sensitive_audit FOR EACH STATEMENT EXECUTE FUNCTION wimblo_platform.sensitive_audit_append_only()`,
+  `CREATE FUNCTION wimblo_platform.append_sensitive_audit(p_transaction_key uuid,p_action text,p_target_type text,p_target_id text,p_details jsonb DEFAULT '{}'::jsonb)
+   RETURNS wimblo_platform.sensitive_audit LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, wimblo_platform AS $fn$
+    DECLARE requested_tenant uuid := public.wimblo_current_tenant(); requested_actor uuid;
+     saved wimblo_platform.sensitive_audit%ROWTYPE;
+    BEGIN
+     requested_actor := NULLIF(current_setting('wimblo.actor_identity_id',true),'')::uuid;
+     IF requested_actor IS NULL OR NOT wimblo_platform.active_membership(requested_tenant,requested_actor) THEN
+      RAISE EXCEPTION 'Trusted actor context is missing or inactive' USING ERRCODE='42501';
+     END IF;
+     INSERT INTO wimblo_platform.sensitive_audit(transaction_key,tenant_id,actor_identity_id,action,target_type,target_id,details)
+      VALUES(p_transaction_key,requested_tenant,requested_actor,p_action,p_target_type,p_target_id,COALESCE(p_details,'{}'::jsonb))
+      ON CONFLICT (tenant_id,transaction_key,action,target_type,target_id) DO NOTHING
+      RETURNING * INTO saved;
+     IF saved.audit_id IS NULL THEN
+      SELECT * INTO saved FROM wimblo_platform.sensitive_audit
+       WHERE tenant_id=requested_tenant AND transaction_key=p_transaction_key AND action=p_action AND target_type=p_target_type AND target_id=p_target_id;
+     END IF;
+     RETURN saved;
+    END
+   $fn$`,
+  `REVOKE ALL ON FUNCTION wimblo_platform.append_sensitive_audit(uuid,text,text,text,jsonb) FROM PUBLIC`,
+  `CREATE FUNCTION wimblo_platform.mirror_sensitive_event() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, wimblo_platform AS $fn$
+    DECLARE category text := TG_ARGV[0];
+    BEGIN
+     IF NEW.actor_identity_id IS NULL THEN RETURN NEW; END IF;
+     IF COALESCE(current_setting('wimblo.restore_mode',true),'false') <> 'true' THEN
+      IF NULLIF(current_setting('wimblo.actor_identity_id',true),'') IS NULL THEN RETURN NEW; END IF;
+      IF NULLIF(current_setting('wimblo.actor_identity_id',true),'')::uuid IS DISTINCT FROM NEW.actor_identity_id THEN
+       RAISE EXCEPTION 'Trusted actor context does not match event actor' USING ERRCODE='42501';
+      END IF;
+     END IF;
+     EXECUTE
+      'INSERT INTO wimblo_platform.sensitive_audit(transaction_key,tenant_id,actor_identity_id,action,target_type,target_id,details,at)
+       VALUES(COALESCE(NULLIF(current_setting(''wimblo.audit_transaction_key'',true),'''')::uuid,gen_random_uuid()),$1,$2,$3,$4,$5,$6,$7)
+       ON CONFLICT (tenant_id,transaction_key,action,target_type,target_id) DO NOTHING'
+      USING NEW.tenant_id,NEW.actor_identity_id,
+       category || '.' || COALESCE(to_jsonb(NEW)->>'action',to_jsonb(NEW)->>'event_type','changed'),
+       COALESCE(to_jsonb(NEW)->>'target_type',TG_ARGV[1]),
+       COALESCE(to_jsonb(NEW)->>'target_id',CASE WHEN TG_TABLE_NAME='wimblo_platform.module_events' THEN to_jsonb(NEW)->>'module_key' ELSE NEW.event_id::text END),
+       jsonb_build_object('source','domain-event','sourceTable',TG_TABLE_NAME,'eventId',NEW.event_id,'sourceDetails',COALESCE(to_jsonb(NEW)->'details','{}'::jsonb)),
+       COALESCE((to_jsonb(NEW)->>'at')::timestamptz,now());
+     RETURN NEW;
+    END
+   $fn$`,
+  `CREATE TRIGGER party_events_sensitive_audit AFTER INSERT ON party_events FOR EACH ROW EXECUTE FUNCTION wimblo_platform.mirror_sensitive_event('access','party')`,
+  `CREATE TRIGGER fundraising_events_sensitive_audit AFTER INSERT ON fundraising_events FOR EACH ROW EXECUTE FUNCTION wimblo_platform.mirror_sensitive_event('financial','record')`,
+  `CREATE TRIGGER grant_events_sensitive_audit AFTER INSERT ON grant_events FOR EACH ROW EXECUTE FUNCTION wimblo_platform.mirror_sensitive_event('grant','record')`,
+  `CREATE TRIGGER module_events_sensitive_audit AFTER INSERT ON wimblo_platform.module_events FOR EACH ROW EXECUTE FUNCTION wimblo_platform.mirror_sensitive_event('access','module')`,
+  `CREATE TRIGGER audit_entries_no_truncate BEFORE TRUNCATE ON audit_entries FOR EACH STATEMENT EXECUTE FUNCTION wimblo_audit_append_only()`,
+  `CREATE TRIGGER control_audit_no_truncate BEFORE TRUNCATE ON wimblo_platform.control_audit FOR EACH STATEMENT EXECUTE FUNCTION wimblo_platform.control_audit_append_only()`,
+  `CREATE TRIGGER party_event_no_truncate BEFORE TRUNCATE ON party_events FOR EACH STATEMENT EXECUTE FUNCTION wimblo_party_event_append_only()`,
+  `CREATE TRIGGER opportunity_stage_event_no_truncate BEFORE TRUNCATE ON opportunity_stage_events FOR EACH STATEMENT EXECUTE FUNCTION wimblo_opportunity_stage_event_append_only()`,
+  ...['crm_activities','crm_task_events','crm_note_revisions','crm_attachment_links','crm_ownership_events'].map(table=>`CREATE TRIGGER ${table}_no_truncate BEFORE TRUNCATE ON ${table} FOR EACH STATEMENT EXECUTE FUNCTION wimblo_crm_work_append_only()`)
+ ])
+
 ]);
 export const SCHEMA_VERSION=MIGRATIONS[MIGRATIONS.length-1].version;
 

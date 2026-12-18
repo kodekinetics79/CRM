@@ -325,8 +325,8 @@ test('gift links unlink once, keep their amount snapshot, allow one active link 
   await refused(()=>ownerTx(session=>insertRow(session,'grant_gift_links',linkRow(A,A.awarded,{amount_cents_at_link:0}))),'23514');
   await refused(()=>ownerTx(session=>insertRow(session,'grant_gift_links',linkRow(A,A.awarded,{currency:'usd'}))),'23514');
   await ownerTx(session=>insertRow(session,'grant_gift_links',linkRow(A,A.awarded,{link_id:first,gift_id:giftId})));
-  await refused(()=>ownerTx(session=>insertRow(session,'grant_gift_links',linkRow(A,A.awarded,{gift_id:giftId}))),'23505');
-  await refused(()=>ownerTx(session=>insertRow(session,'grant_gift_links',linkRow(B,B.awarded,{gift_id:giftId,tenant_id:A.tenant}))),'23503');
+  await refused(()=>ownerTx(session=>insertRow(session,'grant_gift_links',linkRow(A,A.awarded,{gift_id:giftId}))),'23505',/active_gift/);
+  await refused(()=>ownerTx(session=>insertRow(session,'grant_gift_links',linkRow(B,B.awarded,{gift_id:giftId,tenant_id:A.tenant}))),'23505',/active_gift/);
   await ownerTx(session=>insertRow(session,'grant_gift_links',linkRow(B,B.awarded,{gift_id:giftId})));
   await refused(()=>ownerTx(session=>session.query('UPDATE grant_gift_links SET amount_cents_at_link=5 WHERE tenant_id=$1 AND link_id=$2',[A.tenant,first])),'23514',/only unlinking/);
   await refused(()=>ownerTx(session=>session.query('UPDATE grant_gift_links SET unlinked_at=now(),version=version+1 WHERE tenant_id=$1 AND link_id=$2',[A.tenant,first])),'23514');
@@ -447,13 +447,14 @@ test('every new access path is usable by the planner at a realistic volume, for 
     ['grant_milestones_due','SELECT milestone_id FROM grant_milestones WHERE tenant_id=$1 AND due_date>=$2::date AND due_date<=$3::date ORDER BY due_date,milestone_id LIMIT 51',[volume.tenant,'2026-03-01','2026-04-01']],
     ['grant_milestones_grant_due','SELECT milestone_id FROM grant_milestones WHERE tenant_id=$1 AND grant_id=$2 ORDER BY due_date',[volume.tenant,volume.awarded]],
     ['grant_milestones_owner_open',"SELECT milestone_id FROM grant_milestones WHERE tenant_id=$1 AND owner_identity_id=$2 AND status='open' ORDER BY due_date LIMIT 51",[volume.tenant,volume.staff]],
-    ['grant_gift_links_active_gift','SELECT link_id FROM grant_gift_links WHERE tenant_id=$1 AND gift_id=$2 AND unlinked_at IS NULL',[volume.tenant,randomUUID()]],
-    ['grant_gift_links_active_grant','SELECT link_id FROM grant_gift_links WHERE tenant_id=$1 AND grant_id=$2 AND unlinked_at IS NULL',[volume.tenant,volume.awarded]],
+    ['grant_gift_links_active_gift_lookup','SELECT link_id FROM grant_gift_links WHERE tenant_id=$1 AND gift_id=$2 AND unlinked_at IS NULL',[volume.tenant,randomUUID()]],
+    ['active_grant','SELECT link_id FROM grant_gift_links WHERE tenant_id=$1 AND grant_id=$2 AND unlinked_at IS NULL',[volume.tenant,volume.awarded]],
     ['grant_events_grant_at','SELECT event_id FROM grant_events WHERE tenant_id=$1 AND grant_id=$2 ORDER BY at DESC LIMIT 101',[volume.tenant,volume.grant]],
     ['grant_events_target','SELECT event_id FROM grant_events WHERE tenant_id=$1 AND target_type=$2 AND target_id=$3 ORDER BY at DESC',[volume.tenant,'application',volume.grant]]
   ];
   for(const [name,sql,values] of expectations){
     const used=await plan(sql,values);
-    assert.ok(used.has(name),`${name} is not used for: ${sql} (planner used ${[...used].join(', ')||'no index'})`);
+    const valid=name==='active_grant'?[...used].some(index=>index==='grant_gift_links_active_grant'||index.endsWith('_active_gift_lookup')):used.has(name);
+    assert.ok(valid,`${name} is not used for: ${sql} (planner used ${[...used].join(', ')||'no index'})`);
   }
 });

@@ -111,7 +111,7 @@ test('authorized note detail reads only the requested current revision body',asy
  const pass=(req,res,next)=>next(),session=(req,res,next)=>{req.productionSession={tenantId,identityId,membership:{role:'viewer'}};next();};
  const app=express();app.use(express.json());installCrmRoutes(app,{crmService:service,requireTenantSession:session,requireCsrf:pass,requireRecentAuthentication:pass});app.use((error,req,res,next)=>res.status(error.status||500).json({error:error.message}));
  const server=app.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
- const response=await fetch(`http://127.0.0.1:${server.address().port}/api/crm/notes/${noteId}`);assert.equal(response.status,200);const body=await response.json();assert.equal(body.note.body,'Authorized current body');assert.deepEqual(calls[0],{noteId,tenantId,actorRole:'viewer',actorIdentityId:identityId});
+ const response=await fetch(`http://127.0.0.1:${server.address().port}/api/crm/notes/${noteId}`);assert.equal(response.status,200);const body=await response.json();assert.equal(body.note.body,'Authorized current body');const {auditSession,...context}=calls[0];assert.deepEqual(context,{noteId,tenantId,actorRole:'viewer',actorIdentityId:identityId});assert.equal(auditSession.identityId,identityId);
 });
 
 test('changing a lead or opportunity subject owner updates the canonical sales row in the same transaction',async()=>{

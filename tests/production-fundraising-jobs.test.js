@@ -177,7 +177,7 @@ test('the merged fundraising handler is gated by the module service like every o
 test('loadFundraisingRepository builds the repository from the tenant pool and job repository',async()=>{
  const tenantPool={tag:'pool'},jobRepository={tag:'jobs'},built=[],stub={tag:'repository'};
  const repo=await loadFundraisingRepository({tenantPool,jobRepository,importModule:async()=>({createFundraisingRepository:args=>{built.push(args);return stub;}})});
- assert.equal(repo,stub);assert.deepEqual(built,[{tenantPool,jobRepository}]);
+ assert.equal(repo,stub);assert.deepEqual(built,[{tenantPool,jobRepository,auditService:null}]);
 });
 
 test('loadFundraisingRepository tolerates only an absent repository module and logs it, never other failures',async()=>{

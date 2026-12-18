@@ -1,4 +1,5 @@
 import {PERSISTENCE_CODES,persistenceFail} from '../persistence/contract.js';
+import {runWithAuditSession} from './auditContext.js';
 
 const cookieValue=(header,name)=>String(header||'').split(';').map(value=>value.trim()).map(value=>value.split('=')).find(([key])=>key===name)?.slice(1).join('=')||null;
 const forbidden=message=>persistenceFail(PERSISTENCE_CODES.ISOLATION,message);
@@ -6,7 +7,7 @@ const unauthenticated=()=>{const error=new Error('Authentication is required.');
 const publicIdentity=identity=>({identityId:identity.identityId,normalizedEmail:identity.normalizedEmail,displayName:identity.displayName,status:identity.status});
 
 export function requireIdentitySession(sessionService,{allowUnverifiedMfa=true}={}){
- return async(req,res,next)=>{try{const token=cookieValue(req.headers.cookie,sessionService.cookieName),session=await sessionService.authenticate(token,{allowUnverifiedMfa});if(!session)return unauthenticated();req.productionSession=session;req.productionSessionToken=token;next();}catch(error){next(error);}};
+ return async(req,res,next)=>{try{const token=cookieValue(req.headers.cookie,sessionService.cookieName),session=await sessionService.authenticate(token,{allowUnverifiedMfa});if(!session)return unauthenticated();req.productionSession=session;req.productionSessionToken=token;runWithAuditSession(session,next);}catch(error){next(error);}};
 }
 export function requireTenantSession(sessionService){return requireIdentitySession(sessionService,{allowUnverifiedMfa:false});}
 export function requireCsrf(sessionService,appOrigin){

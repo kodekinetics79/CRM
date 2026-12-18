@@ -120,7 +120,9 @@ test('the schema carries the access paths search and reporting depend on, and ex
 test('the application role receives only the grants it needs, and its name is validated',()=>{
  const grants=applicationRoleGrants('wimblo_app');
  // tenants and object_metadata are narrowed (REVOKE + SELECT; REVOKE + SELECT,INSERT + column UPDATE): see production-db-roles.test.js.
- assert.equal(grants.length,TENANT_TABLES.length+TENANT_FOUNDATION_TABLES.length+5+6);
+ // One grant per tenant/foundation table, plus schema usage, the narrowed tenants/object_metadata/sensitive_audit
+ // grant blocks and the required runtime functions and migration-ledger read.
+ assert.equal(grants.length,TENANT_TABLES.length+TENANT_FOUNDATION_TABLES.length+8+6);
  assert.ok(grants.includes('GRANT USAGE ON SCHEMA wimblo_platform TO wimblo_app'));
  for(const table of TENANT_TABLES.filter(name=>!['tenants','object_metadata'].includes(name))){
   const expected=['party_events','opportunity_stage_events','crm_activities','crm_task_events','crm_note_revisions','crm_attachment_links','crm_ownership_events','fundraising_events','fundraising_receipt_profiles','grant_events','fundraising_annual_receipt_gifts','fundraising_gift_adjustments'].includes(table)

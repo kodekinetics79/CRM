@@ -6,6 +6,7 @@ import {poolFromEnv,controlPoolFromEnv} from '../persistence/index.js';
 import {createJobRepository} from './jobRepository.js';
 import {createCrmRepository} from './crmRepository.js';
 import {createModuleService} from './moduleService.js';
+import {createSensitiveAuditService} from './sensitiveAuditService.js';
 import {certifyProductionPools} from './startupChecks.js';
 import {createFundraisingJobHandlers} from './fundraisingJobs.js';
 import {createGrantsJobHandlers} from './grantsJobs.js';
@@ -47,7 +48,7 @@ export function createProductionJobHandlers({crmRepository,moduleService,fundrai
 
 // The fundraising repository module is loaded on demand. Only its own absence is tolerated (logged, handler not registered);
 // a syntax error, a missing dependency inside it, or a missing export must stop worker startup.
-export async function loadFundraisingRepository({tenantPool,jobRepository,importModule=()=>import('./fundraisingRepository.js'),log=stderrLog}={}){
+export async function loadFundraisingRepository({tenantPool,jobRepository,auditService=null,importModule=()=>import('./fundraisingRepository.js'),log=stderrLog}={}){
  let loaded;
  try{loaded=await importModule();}
  catch(error){
@@ -55,7 +56,7 @@ export async function loadFundraisingRepository({tenantPool,jobRepository,import
   throw error;
  }
  if(typeof loaded?.createFundraisingRepository!=='function')throw new TypeError('fundraisingRepository.js must export createFundraisingRepository.');
- return loaded.createFundraisingRepository({tenantPool,jobRepository});
+ return loaded.createFundraisingRepository({tenantPool,jobRepository,auditService});
 }
 
 // The grants repository module is loaded on demand with the same rule: only its own absence is tolerated (logged, handler not registered).
@@ -151,11 +152,13 @@ export async function startWorkerRuntime({config,repository,handlers={},tenantId
 
 export async function main(env=process.env){
  const config=resolveSaasRuntimeConfig(env,process.cwd()),overrides={max:config.limits.dbPoolMax};
- const tenantPool=poolFromEnv(env,overrides),controlPool=controlPoolFromEnv(env,overrides),repository=createJobRepository({tenantPool,leaseMs:config.limits.jobLeaseMs}),crmRepository=createCrmRepository({tenantPool,jobRepository:repository});
+ const tenantPool=poolFromEnv(env,overrides),controlPool=controlPoolFromEnv(env,overrides),repository=createJobRepository({tenantPool,leaseMs:config.limits.jobLeaseMs});
+ const auditService=createSensitiveAuditService({tenantPool});
+ const crmRepository=createCrmRepository({tenantPool,jobRepository:repository,auditService});
  const tenantIds=async()=>controlPool.withAdminSession(async session=>(await session.query('SELECT tenant_id::text AS tenant_id FROM wimblo_platform.runnable_tenant_ids() ORDER BY tenant_id')).rows.map(row=>row.tenant_id));
- const fundraisingRepository=await loadFundraisingRepository({tenantPool,jobRepository:repository});
- const grantsRepository=await loadGrantsRepository({tenantPool,jobRepository:repository});
- const runtime=await startWorkerRuntime({config,repository,handlers:createProductionJobHandlers({crmRepository,fundraisingRepository,grantsRepository,moduleService:createModuleService({tenantPool})}),tenantIds,pools:[controlPool,tenantPool],verify:()=>certifyProductionPools({tenantPool,controlPool})});
+ const fundraisingRepository=await loadFundraisingRepository({tenantPool,jobRepository:repository,auditService});
+ const grantsRepository=await loadGrantsRepository({tenantPool,jobRepository:repository,auditService});
+ const runtime=await startWorkerRuntime({config,repository,handlers:createProductionJobHandlers({crmRepository,fundraisingRepository,grantsRepository,moduleService:createModuleService({tenantPool,auditService})}),tenantIds,pools:[controlPool,tenantPool],verify:()=>certifyProductionPools({tenantPool,controlPool})});
  const shutdown=()=>runtime.close().catch(error=>{process.stderr.write(`Wimblo worker shutdown failed: ${error.message}\n`);process.exitCode=1;});process.once('SIGTERM',shutdown);process.once('SIGINT',shutdown);
  return runtime;
 }

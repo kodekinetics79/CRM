@@ -45,9 +45,9 @@ test('GET /api/crm/reports lists saved reports for any read role with tenant, ac
     const body=await response.json();
     assert.equal(body.reports.length,1);
     assert.equal(body.hasMore,false);
-    assert.deepEqual(calls[0],{tenantId,actorRole:role,actorIdentityId:identityId,limit:25});
+    const {auditSession,...context}=calls[0];assert.deepEqual(context,{tenantId,actorRole:role,actorIdentityId:identityId,limit:25});assert.equal(auditSession.identityId,identityId);
     await request(app,'/api/crm/reports');
-    assert.deepEqual(calls[1],{tenantId,actorRole:role,actorIdentityId:identityId,limit:undefined});
+    const {auditSession:secondAudit,...secondContext}=calls[1];assert.deepEqual(secondContext,{tenantId,actorRole:role,actorIdentityId:identityId,limit:undefined});assert.equal(secondAudit.identityId,identityId);
   }
 });
 

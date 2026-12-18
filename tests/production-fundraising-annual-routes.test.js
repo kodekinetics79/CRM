@@ -207,5 +207,10 @@ test('app wiring: the production default services pass the annual receipt servic
   const {readFileSync}=await import('node:fs');
   const source=readFileSync(new URL('../server/production/app.js',import.meta.url),'utf8');
   assert.match(source,/import \{createAnnualReceiptService\} from '\.\/fundraisingAnnualReceipts\.js';/);
-  assert.match(source,/installFundraisingReceiptRoutes\(router,\{receiptService:createFundraisingReceiptService\(\{tenantPool,moduleService,clock:\(\)=>new Date\(nowMs\(clock\)\)\}\),annualReceiptService:createAnnualReceiptService\(\{tenantPool,moduleService,clock:\(\)=>new Date\(nowMs\(clock\)\)\}\),guards\}\)/);
+  assert.match(source,/createFundraisingReceiptService\(\{[^}]*tenantPool[^}]*moduleService[^}]*auditService[^}]*clock/);
+  assert.match(source,/createAnnualReceiptService\(\{[^}]*tenantPool[^}]*moduleService[^}]*auditService[^}]*clock/);
+  const installer=source.slice(source.indexOf('fundraisingReceiptInstaller:'),source.indexOf('crmService:createCrmService'));
+  assert.match(installer,/installFundraisingReceiptRoutes\(router,\{receiptService/);
+  assert.match(installer,/annualReceiptService:createAnnualReceiptService/);
+  assert.match(installer,/\,guards\}\)/);
 });

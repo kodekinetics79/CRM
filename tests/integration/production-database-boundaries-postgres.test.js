@@ -109,7 +109,7 @@ test('bypassing migration owner upgrades populated schemas while runtime roles r
     });
 
     await fixture.owner.withAdminSession(session=>applyMigrations(session));
-    assert.equal(SCHEMA_VERSION,24);
+    assert.equal(SCHEMA_VERSION,29);
     const lifecycle=await fixture.owner.withAdminSession(session=>session.query('SELECT status,lifecycle_version FROM tenants WHERE tenant_id=$1',[closedTenant]));
     assert.deepEqual(lifecycle.rows[0],{status:'closed',lifecycle_version:2});
     const backfill=await fixture.owner.withAdminSession(session=>session.query('SELECT subject_type,party_id::text FROM crm_subjects WHERE tenant_id=$1 AND subject_id=$2',[activeTenant,partyId]));
@@ -119,7 +119,7 @@ test('bypassing migration owner upgrades populated schemas while runtime roles r
     for(const sql of controlPlaneRoleGrants(fixture.controlRole))await fixture.owner.withAdminSession(session=>session.query(sql));
     const tenantPool=fixture.makeTenantPool(),controlPool=fixture.makeControlPool();
     const certified=await certifyProductionPools({tenantPool,controlPool});
-    assert.equal(certified.schemaVersion,24);
+    assert.equal(certified.schemaVersion,29);
 
     const state=await controlPool.withAdminSession(session=>session.query('SELECT status,lifecycle_version FROM wimblo_platform.tenant_state($1)',[closedTenant]));
     assert.deepEqual(state.rows[0],{status:'closed',lifecycle_version:2});
@@ -200,6 +200,29 @@ const EXCLUDED_RECOVERY_TABLES=Object.freeze([
  'wimblo_platform.global_identities','wimblo_platform.memberships','wimblo_platform.module_catalog','wimblo_platform.control_audit'
 ]);
 
+
+test('schema 29 protects sensitive audit facts from truncate and owner tampering and restricts direct runtime DML',async()=>{
+ const fixture=await disposableDatabase({bypassRls:true});
+ try{
+  await fixture.owner.withAdminSession(session=>applyMigrations(session));
+  for(const sql of applicationRoleGrants(fixture.tenantRole))await fixture.owner.withAdminSession(session=>session.query(sql));
+  const tenantId=randomUUID(),actorId=randomUUID();
+  await fixture.owner.withAdminSession(async session=>{
+   await session.query("INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'Audit tenant','north-america','us-east-1','us-east-1')",[tenantId]);
+   await session.query("INSERT INTO wimblo_platform.global_identities(identity_id,normalized_email,display_name,password_hash) VALUES($1,$2,'Audit actor','x')",[actorId,`audit-${fixture.database}@example.invalid`]);
+   await session.query("INSERT INTO wimblo_platform.memberships(membership_id,tenant_id,identity_id,role,status) VALUES($1,$2,$3,'owner','active')",[randomUUID(),tenantId,actorId]);
+   await session.query("INSERT INTO wimblo_platform.sensitive_audit(transaction_key,tenant_id,actor_identity_id,action,target_type,target_id,details) VALUES('00000000-0000-4000-8000-000000000701',$1,$2,'financial.gift.created','gift',$3,'{}')",[tenantId,actorId,randomUUID()]);
+  });
+  const tenantPool=fixture.makeTenantPool();
+  await assert.rejects(()=>tenantPool.withTransaction(tenantId,session=>session.query('TRUNCATE wimblo_platform.sensitive_audit')),/append-only|permission/i);
+  await assert.rejects(()=>tenantPool.withTransaction(tenantId,session=>session.query("INSERT INTO wimblo_platform.sensitive_audit(transaction_key,tenant_id,actor_identity_id,action,target_type,target_id,details) VALUES('00000000-0000-4000-8000-000000000702',$1,$2,'forged','gift',$3,'{}')",[tenantId,actorId,randomUUID()])),/permission|trusted|context/i);
+  await assert.rejects(()=>fixture.owner.withAdminSession(session=>session.query("UPDATE wimblo_platform.sensitive_audit SET action='tampered' WHERE transaction_key='00000000-0000-4000-8000-000000000701'")),/append-only/i);
+  await assert.rejects(()=>fixture.owner.withAdminSession(session=>session.query('TRUNCATE wimblo_platform.sensitive_audit')),/append-only/i);
+  const grants=await fixture.owner.withAdminSession(session=>session.query("SELECT privilege_type FROM information_schema.role_table_grants WHERE table_schema='wimblo_platform' AND table_name='sensitive_audit' AND grantee=$1",[fixture.tenantRole]));
+  assert.deepEqual(grants.rows.map(row=>row.privilege_type).sort(),['SELECT']);
+ } finally { await fixture.cleanup(); }
+});
+
 test('tenant logical backup restores and verifies every production CRM and foundation table',async()=>{
  const source=await disposableDatabase({bypassRls:true}),target=await disposableDatabase({bypassRls:true});
  try{
@@ -225,12 +248,14 @@ test('tenant logical backup restores and verifies every production CRM and found
    {kind:'null',payload:null}
   ].map(item=>({...item,jobId:randomUUID()}));
   const jobId=jobPayloadCases[0].jobId;
-  const sourceRepository=await createPostgresRepository({pool:sourcePool,tenantId,tenant:{name:'CRM recovery source'}});
-  const targetRepository=await createPostgresRepository({pool:targetPool,tenantId,tenant:{name:'CRM recovery target'}});
   await source.owner.withAdminSession(async session=>{
+   await session.query("INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'CRM recovery source','north-america','us-east-1','us-east-1')",[tenantId]);
    await session.query("INSERT INTO wimblo_platform.global_identities(identity_id,normalized_email,display_name,password_hash) VALUES($1,$2,'Recovery owner','x')",[identityId,`recovery-${source.database}@example.invalid`]);
    await session.query("INSERT INTO wimblo_platform.memberships(membership_id,tenant_id,identity_id,role,status) VALUES($1,$2,$3,'owner','active')",[randomUUID(),tenantId,identityId]);
   });
+  await target.owner.withAdminSession(session=>session.query("INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'CRM recovery target','north-america','us-east-1','us-east-1')",[tenantId]));
+  const sourceRepository=await createPostgresRepository({pool:sourcePool,tenantId,tenant:{name:'CRM recovery source'},ensureTenant:false});
+  const targetRepository=await createPostgresRepository({pool:targetPool,tenantId,tenant:{name:'CRM recovery target'},ensureTenant:false});
   await sourcePool.withTransaction(tenantId,async session=>{
    await session.query("INSERT INTO parties(tenant_id,party_id,party_type,display_name) VALUES($1,$2,'person','Recovered customer')",[tenantId,partyId]);
    await session.query("INSERT INTO people(tenant_id,party_id,first_name,last_name) VALUES($1,$2,'Recovered','Customer')",[tenantId,partyId]);

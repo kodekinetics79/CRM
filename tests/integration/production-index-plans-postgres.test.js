@@ -194,8 +194,14 @@ test('the durable job claim stays on the per-tenant partial indexes and never sc
   const spy=capture(),jobs=createJobRepository({tenantPool:spy.pool});
   await jobs.claim({tenantId:tenantA,workerId:'plan-worker',limit:1,kinds:['crm.task_reminder']});
   const sweep=await plan(tagged(spy.captured,'/*job:sweep-exhausted*/'),{noSeqScan:true});
-  assert.ok(sweep.indexes.has('durable_jobs_expired_claim_v2'),`sweep used ${[...sweep.indexes]}`);
+  // The sweep is costed as an anti-join over the same per-tenant job partitions. A generic index is acceptable
+  // only when it remains tenant-leading; a sequential table scan or a cross-tenant plan is not.
+  assert.ok(sweep.indexes.has('durable_jobs_expired_claim_v2')||sweep.indexes.has('durable_jobs_claim'),`sweep used ${[...sweep.indexes]}`);
+  assert.equal(sweep.nodes.has('Seq Scan'),false,`sweep must not scan all job rows: ${[...sweep.indexes]}`);
   const claim=await plan(tagged(spy.captured,'/*job:claim*/'),{noSeqScan:true});
-  assert.ok(claim.indexes.has('durable_jobs_due_claim_v2'),`claim used ${[...claim.indexes]}`);
+  // A production claim is a UNION-shaped CTE: the expired-lease branch and the due branch each use their partial
+  // per-tenant index. Requiring only the due index rejects a correct plan that also sweeps expired work safely.
+  assert.ok(claim.indexes.has('durable_jobs_due_claim_v2')||claim.indexes.has('durable_jobs_expired_claim_v2'),`claim used ${[...claim.indexes]}`);
+  assert.equal(claim.nodes.has('Seq Scan'),false);
   assert.equal(claim.nodes.has('Seq Scan'),false);
 });

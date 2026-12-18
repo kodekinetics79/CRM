@@ -5,6 +5,7 @@ import {PERSISTENCE_CODES} from '../server/persistence/index.js';
 import {createFundraisingRepository} from '../server/production/fundraisingRepository.js';
 import {createFundraisingService} from '../server/production/fundraisingService.js';
 import {giftRequestHash,normalizeGiftInput,pledgeSchedule} from '../server/production/fundraisingRules.js';
+import {runWithAuditSession} from '../server/production/auditContext.js';
 
 const NOW='2026-06-15T12:00:00.000Z',clock=()=>new Date(NOW);
 const tenantId=randomUUID(),actorIdentityId=randomUUID(),otherActor=randomUUID();
@@ -24,10 +25,10 @@ function scripted(handlers={}){
     return Array.isArray(out)?{rows:out,rowCount:out.length}:out;
   }};
   const pool={
-    async withTenantSession(tenant,fn){assert.equal(tenant,tenantId);return fn(session);},
+    async withTenantSession(tenant,fn){assert.equal(tenant,tenantId);if(tenant!==tenantId)throw new Error('wrong tenant');return runWithAuditSession({tenantId,identityId:actorIdentityId,membership:{status:'active',role:'staff'},tenant:{status:'active'}},()=>fn(session));},
     async withTransaction(tenant,fn){
-      assert.equal(tenant,tenantId);await session.query('BEGIN');
-      try{const result=await fn(session);await session.query('COMMIT');return result;}catch(error){await session.query('ROLLBACK');throw error;}
+      assert.equal(tenant,tenantId);return runWithAuditSession({tenantId,identityId:actorIdentityId,membership:{status:'active',role:'staff'},tenant:{status:'active'}},async()=>{await session.query('BEGIN');
+      try{const result=await fn(session);await session.query('COMMIT');return result;}catch(error){await session.query('ROLLBACK');throw error;}});
     }
   };
   const names=()=>calls.map(call=>(call.sql.match(/^\/\*([^*]+)\*\//)||[null,call.sql])[1]);

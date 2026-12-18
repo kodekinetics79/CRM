@@ -1,5 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {PERSISTENCE_CODES,persistenceFail,canonicalJson,sha256} from '../persistence/contract.js';
+import {createSensitiveAuditService} from './sensitiveAuditService.js';
 
 // Fundraising receipts: profile approval, prepare, issue, void, reissue, list and get.
 // Rules are ported from the legacy register (server/receipts.js) onto the typed tables of the fundraising pack plan.
@@ -165,10 +166,11 @@ const mapReceipt=row=>({
   version:Number(row.version),createdAt:instant(row.created_at)
 });
 
-export function createFundraisingReceiptService({tenantPool,moduleService,clock=()=>new Date()}={}){
+export function createFundraisingReceiptService({tenantPool,moduleService,auditService=null,clock=()=>new Date()}={}){
   if(!tenantPool||typeof tenantPool.withTenantSession!=='function'||typeof tenantPool.withTransaction!=='function')persistenceFail(PERSISTENCE_CODES.INVALID,'A tenant PostgreSQL pool is required.');
   if(!moduleService||typeof moduleService.authorize!=='function')persistenceFail(PERSISTENCE_CODES.INVALID,'A module service is required.');
   if(typeof clock!=='function')persistenceFail(PERSISTENCE_CODES.INVALID,'A clock function is required.');
+  const audit=auditService??null;
   const now=()=>new Date(clock()).toISOString();
 
   async function authorize(input,{action,roles}){
@@ -182,7 +184,8 @@ export function createFundraisingReceiptService({tenantPool,moduleService,clock=
   }
   const writeActor=input=>uuid(input.actorIdentityId,'Actor identity ID');
 
-  async function requireActiveMembership(session,tenant,identity){
+  async function requireActiveMembership(session,tenant,identity,auditSession=null){
+    if(audit)await audit.assertActor(session,tenant,identity,auditSession);
     const {rows:[row]}=await session.query('/*membership:active*/ SELECT wimblo_platform.active_membership($1,$2) AS active',[tenant,identity]);
     if(!row?.active)refused('Active tenant membership is required.');
   }
@@ -274,7 +277,7 @@ export function createFundraisingReceiptService({tenantPool,moduleService,clock=
     const organizationName=text(input.organizationName,'Organization name',250),address=text(input.address,'Address',2000),taxIdentifier=text(input.taxIdentifier,'Tax identifier',100);
     const signatureLabel=text(input.signatureLabel,'Signature label',250),customFooter=looseText(input.customFooter,'Custom footer',4000);
     return tenantPool.withTransaction(tenant,async session=>{
-      await requireActiveMembership(session,tenant,actor);
+      await requireActiveMembership(session,tenant,actor,input.auditSession);
       const current=await latestProfile(session,tenant);
       if((current?.profileVersion??0)!==input.expectedProfileVersion)conflict('Receipt profile changed. Reload before saving.');
       const version=input.expectedProfileVersion+1;
@@ -321,7 +324,7 @@ export function createFundraisingReceiptService({tenantPool,moduleService,clock=
     const tenant=await authorize(input,{action:'write',roles:WRITE_ROLES}),actor=writeActor(input);
     const request=normalizeRequest(input);
     return tenantPool.withTransaction(tenant,async session=>{
-      await requireActiveMembership(session,tenant,actor);
+      await requireActiveMembership(session,tenant,actor,input.auditSession);
       const profile=await requireCurrentProfile(session,tenant,request.profileVersion);
       const gift=await lockGift(session,tenant,request.giftId,'share');
       await refuseIfInAnnualReceipt(session,tenant,gift.giftId);
@@ -342,7 +345,7 @@ export function createFundraisingReceiptService({tenantPool,moduleService,clock=
     if(input.channel!=='print')invalid('Receipts are issued by print only.');
     if(input.printed!==true||input.handSigned!==true)invalid('Printing and hand-signing must both be confirmed by staff.');
     return tenantPool.withTransaction(tenant,async session=>{
-      await requireActiveMembership(session,tenant,actor);
+      await requireActiveMembership(session,tenant,actor,input.auditSession);
       // Lock order gift then receipt, matching gift-side code that locks the gift first.
       const unlocked=await readReceiptRow(session,tenant,receiptId);
       const gift=await lockGift(session,tenant,unlocked.gift_id,'update');
@@ -408,7 +411,7 @@ export function createFundraisingReceiptService({tenantPool,moduleService,clock=
     const tenant=await authorize(input,{action:'write',roles:WRITE_ROLES}),actor=writeActor(input);
     const receiptId=uuid(input.receiptId,'Receipt ID'),expected=positiveInt(input.expectedVersion,'Expected version'),reason=text(input.reason,'Void reason',2000);
     return tenantPool.withTransaction(tenant,async session=>{
-      await requireActiveMembership(session,tenant,actor);
+      await requireActiveMembership(session,tenant,actor,input.auditSession);
       const row=await readReceiptRow(session,tenant,receiptId,{tag:'receipt:lock',lock:true});
       if(row.status!=='issued')conflict('Only an active issued receipt can be voided.');
       if(Number(row.version)!==expected)conflict('Receipt changed. Refresh before voiding.');
@@ -429,7 +432,7 @@ export function createFundraisingReceiptService({tenantPool,moduleService,clock=
     const receiptId=uuid(input.receiptId,'Receipt ID'),reason=text(input.reason,'Reissue reason',2000);
     normalizeRequest({...input,giftId:receiptId});
     return tenantPool.withTransaction(tenant,async session=>{
-      await requireActiveMembership(session,tenant,actor);
+      await requireActiveMembership(session,tenant,actor,input.auditSession);
       // Lock order gift then receipt, the same as issue, so reissue and issue never deadlock.
       const unlocked=await readReceiptRow(session,tenant,receiptId);
       const gift=await lockGift(session,tenant,unlocked.gift_id,'share');

@@ -186,7 +186,7 @@ const mapNote=row=>row?{tenantId:row.tenant_id,noteId:row.note_id,subjectId:row.
 const mapNoteDetail=row=>row?{...mapNote(row),body:row.body,revisionOccurredAt:row.revision_occurred_at}:null;
 const mapAttachment=row=>row?{tenantId:row.tenant_id,linkId:row.link_id,subjectId:row.subject_id,objectId:row.object_id,objectRevision:Number(row.object_revision),fileName:row.file_name,contentType:row.content_type,sizeBytes:Number(row.size_bytes),actorIdentityId:row.actor_identity_id,occurredAt:row.occurred_at,accessPolicy:{scope:'tenant-metadata-reference',grantsByteAccess:false}}:null;
 
-export function createCrmRepository({tenantPool,jobRepository=null,clock=timestamp}={}){
+export function createCrmRepository({tenantPool,jobRepository=null,auditService=null,clock=timestamp}={}){
   if(!tenantPool||typeof tenantPool.withTenantSession!=='function'||typeof tenantPool.withTransaction!=='function')persistenceFail(PERSISTENCE_CODES.INVALID,'A tenant PostgreSQL pool is required.');
   if(typeof clock!=='function')persistenceFail(PERSISTENCE_CODES.INVALID,'A clock function is required.');
   const now=()=>new Date(clock()).toISOString();
@@ -224,6 +224,7 @@ export function createCrmRepository({tenantPool,jobRepository=null,clock=timesta
   }
 
   async function requireActiveMembership(session,tenant,identity){
+    if(auditService)await auditService.assertActor(session,tenant,identity);
     const {rows:[row]}=await session.query(
       `/*membership:active*/ SELECT wimblo_platform.active_membership($1,$2) AS active`,
       [tenant,identity]

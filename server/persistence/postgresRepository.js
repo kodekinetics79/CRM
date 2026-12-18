@@ -34,8 +34,8 @@ const auditOf=row=>({id:toInt(row.audit_id,'Audit identity'),actor:row.actor,act
 const auditChecksum=entry=>sha256(canonicalJson({actor:entry.actor,action:entry.action,collection:entry.collection,recordId:entry.recordId,at:entry.at,details:entry.details}));
 // The legacy gift record is single-currency cents; naming it here keeps the USD assumption in one visible place.
 const LEGACY_GIFT_CURRENCY='USD';
-const LEGACY_DUMP_TABLES=new Set(['tenants','records','users','settings','audit_entries','gift_ledger','gift_allocations']);
-const TENANT_DATA_TABLES=Object.freeze([...TENANT_TABLES.filter(table=>!LEGACY_DUMP_TABLES.has(table)),...TENANT_FOUNDATION_TABLES]);
+const LEGACY_DUMP_TABLES=new Set(['tenants','records','users','settings','audit_entries','gift_ledger','gift_allocations','wimblo_platform.sensitive_audit']);
+const TENANT_DATA_TABLES=Object.freeze([...TENANT_TABLES.filter(table=>!LEGACY_DUMP_TABLES.has(table)),...TENANT_FOUNDATION_TABLES.filter(table=>table!=='wimblo_platform.sensitive_audit')]);
 const TENANT_JSONB_COLUMNS=Object.freeze({
  'wimblo_platform.tenant_modules':['config'],
  'wimblo_platform.module_events':['details'],
@@ -87,6 +87,7 @@ export async function createPostgresRepository({pool,tenantId,tenant={},ensureTe
  }
 
  async function importTenantData(session,data={}){
+  await session.query("SELECT set_config('wimblo.restore_mode','true',true)");
   const counts={},convertedLeads=[];
   for(const table of TENANT_DATA_TABLES){
    const rows=data[table]||[];
