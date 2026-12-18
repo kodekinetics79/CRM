@@ -75,7 +75,9 @@ test('commit appends party.created history for inserted parties in the commit tr
  const events=h.calls.filter(call=>call.sql.includes('/*import-party-event:insert*/'));
  assert.equal(events.length,1);
  assert.match(events[0].sql,/INSERT INTO party_events\(tenant_id,event_id,target_type,target_id,action,actor_identity_id,details,at\)/);
- assert.match(events[0].sql,/VALUES\(\$1,\$2,'party',\$3,\$4,\$5,\$6::jsonb,\$7::timestamptz\)/);
+ assert.match(events[0].sql,/SELECT \$1,\$2,'party',\$3,\$4,\$5,\$6::jsonb\|\|jsonb_build_object\('targetSha256',encode\(sha256/);
+ assert.match(events[0].sql,/'sourceRowHash',m.source_row_hash::text/);
+ assert.match(events[0].sql,/m\.last_batch_id=\(\$6::jsonb->>'batchId'\)::uuid/);
  const partyInsert=h.calls.find(call=>call.sql.includes('/*import-party:insert*/'));
  const [tenantId,eventId,targetId,action,actor,details,at]=events[0].values;
  assert.equal(tenantId,h.tenantId);assert.match(eventId,/^[0-9a-f-]{36}$/);assert.equal(targetId,partyInsert.values[1]);

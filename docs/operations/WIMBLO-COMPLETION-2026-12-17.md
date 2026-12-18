@@ -39,3 +39,9 @@ The production CRM and fundraising pack are a meaningful foundation, but legacy 
 5. Multi-currency/jurisdictional configuration where justified, plus full accessibility, recovery and release certification.
 
 Do not claim the full universal nonprofit feature set, RFP compliance, or a customer-live product based on this milestone alone.
+
+### Storage recovery follow-up (draft review)
+
+The previous hosted verifier reached the real object-storage gate but failed a retention-date fixture: injected application time and the database UTC date differed. The fixture now derives real expiration from PostgreSQL and preserves the retained object. The new forward migration 23 commits a durable deletion claim before provider removal; hold/retention conflicts, uncertain provider/DB acknowledgements, exact retry and backup/restore of the claim are tested. The store also verifies catalogue installation/tenant identity before provider operations. Readiness counts the actual tenant function allowlist.
+
+Observed on this draft: 2,177 application tests plus one restart test before the final custody identity guard; 15 focused storage tests and 48 real PostgreSQL boundary tests plus all 29 foundation checks after that guard. Build, bundle provenance and test discipline passed during the follow-up. These checks overlap previous evidence. The prior legacy adapter checks passed before this follow-up. The next hosted run must pass the real S3-compatible verifier. Raw metadata creation and custody privilege review remains an open independent release gate; the new application guard is not a full database-role hardening certification. Do not promote or activate provider storage before closure.

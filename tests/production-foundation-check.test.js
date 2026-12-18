@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {TENANT_TABLES,TENANT_FOUNDATION_TABLES} from '../server/persistence/index.js';
 import {readFileSync} from 'node:fs';
 import {evaluateProductionFoundation,redactedReadinessJson,describeUnprobedGates,objectStorageEvidence,ACCEPTED_STORAGE_PROVIDERS,ATTESTED_GATE_IDS} from '../scripts/production-foundation-check.mjs';
 
@@ -7,7 +8,7 @@ import {evaluateProductionFoundation,redactedReadinessJson,describeUnprobedGates
 // Nothing in collectProductionFoundationEvidence sets it today, so real runs can only reach Attested.
 const passEvidence=({probed=true}={})=>({
  runtimeProfile:{valid:true,probed},runtimeRoles:{valid:true,distinct:true},schema:{valid:true,currentVersion:16,targetVersion:16,ledgerValid:true},
- rowLevelSecurity:{valid:true,forcedTables:45,expectedTables:45},controlPrivileges:{valid:true},objectStorage:{valid:true,privateConfirmed:true,probed},
+ rowLevelSecurity:{valid:true,forcedTables:TENANT_TABLES.length+TENANT_FOUNDATION_TABLES.length,expectedTables:TENANT_TABLES.length+TENANT_FOUNDATION_TABLES.length},controlPrivileges:{valid:true},objectStorage:{valid:true,privateConfirmed:true,probed},
  mfaKey:{valid:true,distinctFromBackup:true,probed},processes:{valid:true,webHealthy:true,workerHealthy:true,ageSeconds:30,probed},
  deadLetters:{valid:true,count:0},backup:{valid:true,configured:true,privateConfirmed:true,ageSeconds:3600,probed}
 });

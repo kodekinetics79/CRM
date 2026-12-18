@@ -121,23 +121,50 @@ async function authorize(moduleService,input){
  if(!result?.allowed)persistenceFail(PERSISTENCE_CODES.ISOLATION,'Import capability is unavailable.');
 }
 
+const publicReversal=receipt=>({batchId:receipt.batchId,entityType:receipt.entityType,reversedCount:receipt.reversedCount,reversedAt:receipt.reversedAt});
+
 const mapBatch=row=>({
  batchId:row.batch_id,idempotencyKey:row.idempotency_key,sourceSystem:row.source_system,entityType:row.entity_type,status:row.status,
  sourceSha256:row.source_sha256,mappingSha256:row.mapping_sha256,previewSha256:row.preview_sha256,rowCount:Number(row.row_count),
  validCount:Number(row.valid_count),invalidCount:Number(row.invalid_count),insertedCount:Number(row.inserted_count),
- updatedCount:Number(row.updated_count),unchangedCount:Number(row.unchanged_count),version:Number(row.version),expiresAt:row.expires_at
+ updatedCount:Number(row.updated_count),unchangedCount:Number(row.unchanged_count),version:Number(row.version),expiresAt:row.expires_at,
+ ...(row.reversal_receipt?{reversal:publicReversal(row.reversal_receipt)}:{})
 });
 
 // Mirrors crmRepository appendEvent. The event records source identity, not raw CSV rows.
-function appendImportEvent(session,{tenantId,targetId,targetType,action,batch,externalKey,at}){
+async function appendImportEvent(session,{tenantId,targetId,targetType,action,batch,externalKey,at}){
  if(!['party','contact','relationship'].includes(targetType))fail('Import target type is invalid.');
- return session.query(
-  `/*import-party-event:insert*/ INSERT INTO party_events(tenant_id,event_id,target_type,target_id,action,actor_identity_id,details,at) VALUES($1,$2,'${targetType}',$3,$4,$5,$6::jsonb,$7::timestamptz)`,
-  [tenantId,randomUUID(),targetId,action,batch.actor_identity_id,JSON.stringify({batchId:batch.batch_id,sourceSystem:batch.source_system,externalKey}),at]
- );
+ const adapter=reversalKinds[batch.entity_type],base=`/*import-party-event:insert*/ INSERT INTO party_events(tenant_id,event_id,target_type,target_id,action,actor_identity_id,details,at)`;
+ // Fingerprint only records that this batch actually creates. An update or
+ // explicit existing-record link must never qualify as a fresh creation proof.
+ const creation=action===`${targetType}.created`;
+ if(creation&&(!adapter||adapter.targetType!==targetType))fail('Import creation target type is invalid.');
+ const values=creation?`SELECT $1,$2,'${targetType}',$3,$4,$5,$6::jsonb||jsonb_build_object('targetSha256',${targetFingerprint(adapter)},'sourceRowHash',m.source_row_hash::text),$7::timestamptz
+   FROM crm_import_source_mappings m ${adapter.join}
+   WHERE m.tenant_id=$1 AND m.target_subject_id=$3 AND m.last_batch_id=($6::jsonb->>'batchId')::uuid
+     AND m.source_system=$6::jsonb->>'sourceSystem' AND m.external_key=$6::jsonb->>'externalKey' AND m.entity_type='${batch.entity_type}'`
+   :`VALUES($1,$2,'${targetType}',$3,$4,$5,$6::jsonb,$7::timestamptz)`;
+ const inserted=await session.query(base+' '+values,
+  [tenantId,randomUUID(),targetId,action,batch.actor_identity_id,JSON.stringify({batchId:batch.batch_id,sourceSystem:batch.source_system,externalKey}),at]);
+ if(inserted.rowCount!==1)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Import audit event could not be saved.');
 }
 
 const peopleJoin='JOIN people pe ON pe.tenant_id=m.tenant_id AND pe.party_id=m.target_subject_id JOIN parties p ON p.tenant_id=pe.tenant_id AND p.party_id=pe.party_id';
+
+// Explicit, stable business-field and timestamp hashes avoid persisting raw
+// personal data or depending on incidental columns added in future migrations. For old imports
+// without an immutable creation fingerprint, review fails closed.
+const reversalKinds=Object.freeze({
+ people:{join:peopleJoin,table:'parties',id:'party_id',targetType:'party',status:'inactive',extra:"p.party_type='person'",lock:'m,p,pe',
+  fields:'p.party_type,p.display_name,p.status,p.version,pe.first_name,pe.middle_name,pe.last_name,pe.preferred_name,pe.birth_date,pe.is_deceased,extract(epoch from pe.created_at),extract(epoch from pe.updated_at)'},
+ organizations:{join:getExtendedImportAdapter('organizations').snapshotJoin,table:'parties',id:'party_id',targetType:'party',status:'inactive',extra:"p.party_type='organization'",lock:'m,p,o',
+  fields:'p.party_type,p.display_name,p.status,p.version,o.legal_name,o.domain,o.industry,o.employee_count,o.founded_on,extract(epoch from o.created_at),extract(epoch from o.updated_at)'},
+ contacts:{join:getExtendedImportAdapter('contacts').snapshotJoin,table:'contact_points',id:'contact_id',targetType:'contact',status:'retired',extra:'NOT p.is_primary AND p.verified_at IS NULL',lock:'m,p',
+  fields:'p.party_id,p.type,p.normalized_value,p.display_value,p.status,p.is_primary,extract(epoch from p.verified_at),p.version'},
+ relationships:{join:getExtendedImportAdapter('relationships').snapshotJoin,table:'relationships',id:'relationship_id',targetType:'relationship',status:'ended',extra:'p.effective_to IS NULL',lock:'m,p',
+  fields:'p.from_party_id,p.to_party_id,p.type,p.status,p.effective_from,p.effective_to,p.version'}
+});
+const targetFingerprint=adapter=>`encode(sha256(convert_to(jsonb_build_array(${adapter.fields},extract(epoch from p.created_at),extract(epoch from p.updated_at),extract(epoch from m.created_at),extract(epoch from m.updated_at))::text,'UTF8')),'hex')`;
 
 async function resolvePeople(session,{tenantId,sourceSystem,parsed,byKey,lock}){
  const facts=new Map(),selected=parsed.rows.filter(row=>row.existingPartyId);
@@ -229,13 +256,160 @@ export function createCrmImportService({tenantPool,moduleService,reconciliationS
   const payload=Buffer.from(JSON.stringify(facts)).toString('base64url'),signature=createHmac('sha256',reviewSecret).update(payload).digest('base64url');return `${payload}.${signature}`;
  }
 
+ function readReviewedToken(value){
+  if(!reviewSecret||typeof value!=='string'||value.length>3000)throw new Error();
+  const [payload,signature,...rest]=value.split('.');if(rest.length||!payload||!signature)throw new Error();
+  const expected=createHmac('sha256',reviewSecret).update(payload).digest(),actual=Buffer.from(signature,'base64url');
+  if(actual.length!==expected.length||!timingSafeEqual(actual,expected)||actual.toString('base64url')!==signature)throw new Error();
+  return JSON.parse(Buffer.from(payload,'base64url').toString('utf8'));
+ }
  function verifyReviewedToken(value,tenantId,actorIdentityId,entityType){
   try{
-   if(!reviewSecret||typeof value!=='string'||value.length>3000)throw new Error();const [payload,signature,...rest]=value.split('.');if(rest.length||!payload||!signature)throw new Error();
-   const expected=createHmac('sha256',reviewSecret).update(payload).digest(),actual=Buffer.from(signature,'base64url');if(actual.length!==expected.length||!timingSafeEqual(actual,expected)||actual.toString('base64url')!==signature)throw new Error();
-   const parsed=JSON.parse(Buffer.from(payload,'base64url').toString('utf8'));if(parsed.kind!==`${entityType}-mapping-review`||parsed.tenantId!==tenantId||parsed.actorIdentityId!==actorIdentityId||!UUID.test(parsed.targetSubjectId)||!UUID.test(parsed.actorIdentityId)||typeof parsed.sourceSystem!=='string'||!parsed.sourceSystem||typeof parsed.externalKey!=='string'||!parsed.externalKey||!/^[a-f0-9]{64}$/.test(parsed.sourceRowHash)||!Number.isSafeInteger(parsed.mappingTargetVersion)||!Number.isSafeInteger(parsed.currentTargetVersion)||parsed.mappingTargetVersion<1||parsed.currentTargetVersion<1||parsed.mappingTargetVersion===parsed.currentTargetVersion||typeof parsed.expiresAt!=='string'||new Date(parsed.expiresAt)<=new Date(clock()))throw new Error();
+   const parsed=readReviewedToken(value);if(parsed.kind!==`${entityType}-mapping-review`||parsed.tenantId!==tenantId||parsed.actorIdentityId!==actorIdentityId||!UUID.test(parsed.targetSubjectId)||!UUID.test(parsed.actorIdentityId)||typeof parsed.sourceSystem!=='string'||!parsed.sourceSystem||typeof parsed.externalKey!=='string'||!parsed.externalKey||!/^[a-f0-9]{64}$/.test(parsed.sourceRowHash)||!Number.isSafeInteger(parsed.mappingTargetVersion)||!Number.isSafeInteger(parsed.currentTargetVersion)||parsed.mappingTargetVersion<1||parsed.currentTargetVersion<1||parsed.mappingTargetVersion===parsed.currentTargetVersion||typeof parsed.expiresAt!=='string'||new Date(parsed.expiresAt)<=new Date(clock()))throw new Error();
    return parsed;
   }catch{persistenceFail(PERSISTENCE_CODES.CONFLICT,'Import reconciliation review token is invalid, stale, or belongs to another user.');}
+ }
+
+ function reversalIdentity(input){
+  const tenantId=typeof input.tenantId==='string'?input.tenantId.toLowerCase():'',batchId=typeof input.batchId==='string'?input.batchId.toLowerCase():'',actor=typeof input.actorIdentityId==='string'?input.actorIdentityId.toLowerCase():'';
+  if(!reviewSecret)fail('Import reversal review is unavailable.');
+  if(!UUID.test(tenantId)||!UUID.test(batchId)||!UUID.test(actor))fail('Import reversal identity is invalid.');
+  return {tenantId,batchId,actor};
+ }
+ function reversalConflict(){persistenceFail(PERSISTENCE_CODES.CONFLICT,'This import batch is not eligible for reversal, has changed, or has already been reversed.');}
+ async function assertReversalActor(session,tenantId,actor){
+  const {rows:[member]}=await session.query('/*import-reversal:actor*/ SELECT wimblo_platform.can_reverse_import($1,$2) AS allowed',[tenantId,actor]);
+  if(member?.allowed!==true)persistenceFail(PERSISTENCE_CODES.ISOLATION,'An active owner or admin membership is required for import reversal.');
+  const {rows:[core]}=await session.query("/*import-reversal:module*/ SELECT state FROM wimblo_platform.tenant_modules WHERE tenant_id=$1 AND module_key='core' FOR SHARE",[tenantId]);
+  if(core?.state!=='enabled')persistenceFail(PERSISTENCE_CODES.ISOLATION,'The core capability is unavailable for import reversal.');
+ }
+ async function lockReversalBatch(session,tenantId,batchId){
+  const {rows:[batch]}=await session.query(
+   '/*import-reversal:batch*/ SELECT * FROM crm_import_batches WHERE tenant_id=$1 AND batch_id=$2 FOR UPDATE',[tenantId,batchId]);
+  if(!batch)persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'Import batch was not found.');
+  return batch;
+ }
+ async function readReversal(session,tenantId,batchId,key=null){
+  const {rows}=await session.query(
+   '/*import-reversal:receipt*/ SELECT * FROM crm_import_reversals WHERE tenant_id=$1 AND (batch_id=$2 OR idempotency_key=$3) ORDER BY batch_id',[tenantId,batchId,key]);
+  if(rows.length>1)reversalConflict();
+  return rows[0]??null;
+ }
+
+ // All targets are locked in a single transaction, in canonical ID order.
+ // The immutable batch, exact creation event and only its original mapping must
+ // all agree. Nothing except unmodified records this import demonstrably created
+ // may be retired; even an unchanged extra mapping is a dependency.
+ async function reversibleTargets(session,tenantId,batch){
+  const adapter=reversalKinds[batch.entity_type],count=Number(batch.inserted_count);
+  if(!adapter||batch.status!=='committed'||Number(batch.row_count)!==count||Number(batch.valid_count)!==count||
+     Number(batch.invalid_count)!==0||Number(batch.updated_count)!==0||Number(batch.unchanged_count)!==0||
+     !Number.isSafeInteger(count)||count<1||count>IMPORT_LIMITS.maxRows)reversalConflict();
+  const {rows:targets}=await session.query(
+   `/*import-reversal:targets*/ SELECT m.external_key,m.target_subject_id,m.source_row_hash,m.target_version,
+     p.version,p.status,p.created_at,p.updated_at,m.created_at AS mapped_at,
+     p.import_retired_at,(${adapter.extra}) AS eligible,${targetFingerprint(adapter)} AS target_sha256
+     FROM crm_import_source_mappings m ${adapter.join}
+     WHERE m.tenant_id=$1 AND m.last_batch_id=$2 AND m.source_system=$3 AND m.entity_type=$4
+     ORDER BY m.target_subject_id FOR UPDATE OF ${adapter.lock}`,
+   [tenantId,batch.batch_id,batch.source_system,batch.entity_type]);
+  if(targets.length!==count||new Set(targets.map(row=>row.target_subject_id)).size!==count||
+     targets.some(row=>Number(row.target_version)!==1||Number(row.version)!==1||row.status!=='active'||row.import_retired_at!==null||row.eligible!==true||
+       +new Date(row.created_at)!==+new Date(row.updated_at)||+new Date(row.created_at)!==+new Date(row.mapped_at)))reversalConflict();
+
+  const ids=targets.map(row=>row.target_subject_id);
+  const {rows:links}=await session.query(
+   "/*import-reversal:aliases*/ SELECT target_subject_id,external_key,last_batch_id,source_system FROM crm_import_source_mappings WHERE tenant_id=$1 AND (entity_type=$2 OR ($2 IN ('people','organizations') AND entity_type IN ('people','organizations'))) AND target_subject_id=ANY($3::uuid[]) ORDER BY target_subject_id,source_system,external_key LIMIT 1001",
+   [tenantId,batch.entity_type,ids]);
+  if(links.length!==count||links.some(link=>link.last_batch_id!==batch.batch_id||link.source_system!==batch.source_system))reversalConflict();
+
+  const {rows:events}=await session.query(
+   "/*import-reversal:creation-events*/ SELECT event_id,target_type,target_id,action,actor_identity_id,details,at FROM party_events WHERE tenant_id=$1 AND details ? 'batchId' AND details->>'batchId'=$2 ORDER BY target_id,event_id LIMIT 1001",
+   [tenantId,batch.batch_id]);
+  if(events.length!==count)reversalConflict();
+  const eventByTarget=new Map(events.map(event=>[event.target_id,event]));
+  if(eventByTarget.size!==count)reversalConflict();
+  for(const target of targets){
+   const event=eventByTarget.get(target.target_subject_id);
+   if(!event||event.target_type!==adapter.targetType||event.action!==`${adapter.targetType}.created`||
+     event.actor_identity_id!==batch.actor_identity_id||event.details?.batchId!==batch.batch_id||
+     event.details?.sourceSystem!==batch.source_system||event.details?.externalKey!==target.external_key||
+     event.details?.targetSha256!==target.target_sha256||event.details?.sourceRowHash!==target.source_row_hash||
+     +new Date(event.at)!==+new Date(target.created_at))reversalConflict();
+  }
+  const {rows:[history]}=await session.query(
+   '/*import-reversal:history*/ SELECT count(*)::integer AS n FROM party_events WHERE tenant_id=$1 AND target_type=$2 AND target_id=ANY($3::uuid[])',
+   [tenantId,adapter.targetType,ids]);
+  if(Number(history?.n)!==count)reversalConflict();
+  if(adapter.targetType==='party'){
+   for(const id of ids){
+    // The schema helper takes the same row lock as dependent insert guards.
+    // Historical dependencies cannot be deleted merely to pass this gate.
+    try{await session.query('/*import-reversal:dependency*/ SELECT wimblo_crm_import_assert_party_reversible($1,$2)',[tenantId,id]);}
+    catch(error){if(error.code==='23514'||error.code==='23503'||['23514','23503'].includes(error.detail?.pgCode))reversalConflict();throw error;}
+   }
+  }
+  return {adapter,targets,snapshot:digest(JSON.stringify(targets.map(row=>({targetId:row.target_subject_id,externalKey:row.external_key,sourceRowHash:row.source_row_hash,targetSha256:row.target_sha256,creationEventId:eventByTarget.get(row.target_subject_id).event_id}))))};
+ }
+
+ async function reviewReversal(input){
+  await authorize(moduleService,input);
+  const {tenantId,batchId,actor}=reversalIdentity(input);
+  return tenantPool.withTransaction(tenantId,async session=>{
+   await assertReversalActor(session,tenantId,actor);await lockImport(session,tenantId);
+   const batch=await lockReversalBatch(session,tenantId,batchId),existing=await readReversal(session,tenantId,batchId);
+   if(existing){const reversal=publicReversal(existing.receipt);return {batchId,entityType:reversal.entityType,reversedCount:reversal.reversedCount,reversal};}
+   const {targets,snapshot}=await reversibleTargets(session,tenantId,batch);
+   const expiresAt=new Date(+new Date(clock())+15*60*1000).toISOString();
+   const facts={kind:'import-reversal-review',tenantId,batchId,actorIdentityId:actor,entityType:batch.entity_type,reversedCount:targets.length,snapshot,expiresAt};
+   return {batchId,entityType:batch.entity_type,reversedCount:targets.length,reviewedToken:issueReviewedToken(facts),expiresAt};
+  });
+ }
+
+ async function reverseImport(input){
+  await authorize(moduleService,input);
+  const {tenantId,batchId,actor}=reversalIdentity(input),key=typeof input.idempotencyKey==='string'?input.idempotencyKey.trim():'',reason=typeof input.reason==='string'?input.reason.trim():'';
+  if(!key||key.length>200||reason.length<10||reason.length>300)fail('Import reversal request is invalid.');
+  let reviewed;
+  try{
+   reviewed=readReviewedToken(input.reviewedToken);
+   if(reviewed.kind!=='import-reversal-review'||reviewed.tenantId!==tenantId||reviewed.batchId!==batchId||reviewed.actorIdentityId!==actor||
+      !Object.hasOwn(reversalKinds,reviewed.entityType)||!Number.isSafeInteger(reviewed.reversedCount)||reviewed.reversedCount<1||reviewed.reversedCount>IMPORT_LIMITS.maxRows||
+      !/^[a-f0-9]{64}$/.test(reviewed.snapshot)||typeof reviewed.expiresAt!=='string'||!Number.isFinite(Date.parse(reviewed.expiresAt)))throw new Error();
+  }catch{reversalConflict();}
+  const requestSha256=digest(JSON.stringify({reviewedToken:input.reviewedToken,key,reason}));
+  return tenantPool.withTransaction(tenantId,async session=>{
+   await assertReversalActor(session,tenantId,actor);await lockImport(session,tenantId);
+   const batch=await lockReversalBatch(session,tenantId,batchId),existing=await readReversal(session,tenantId,batchId,key);
+   if(existing){
+    // A successful exact replay still returns its durable receipt after expiry,
+    // but only to the same current authorized actor and same request.
+    if(existing.batch_id!==batchId||existing.idempotency_key!==key||existing.actor_identity_id!==actor||
+      existing.reason!==reason||existing.receipt?.requestSha256!==requestSha256)reversalConflict();
+    return publicReversal(existing.receipt);
+   }
+   if(Date.parse(reviewed.expiresAt)<=+new Date(clock())||reviewed.entityType!==batch.entity_type)reversalConflict();
+   const {targets,adapter,snapshot}=await reversibleTargets(session,tenantId,batch);
+   if(reviewed.snapshot!==snapshot||reviewed.reversedCount!==targets.length)reversalConflict();
+   const reversedAt=new Date(clock()).toISOString();
+   for(const target of targets){
+    // Preserve all source mappings, subtype data, relationship dates and the
+    // original immutable batch. Never delete or reassign a target.
+    const changed=await session.query(
+     `/*import-reversal:retire*/ UPDATE ${adapter.table} SET status=$3,version=version+1,updated_at=$4::timestamptz,import_retired_at=$4::timestamptz
+       WHERE tenant_id=$1 AND ${adapter.id}=$2 AND version=1 AND status='active' AND import_retired_at IS NULL`,
+     [tenantId,target.target_subject_id,adapter.status,reversedAt]);
+    if(changed.rowCount!==1)reversalConflict();
+    await appendImportEvent(session,{tenantId,targetId:target.target_subject_id,targetType:adapter.targetType,action:'import.reversed',
+     batch:{...batch,actor_identity_id:actor},externalKey:target.external_key,at:reversedAt});
+   }
+   const receipt={batchId,entityType:batch.entity_type,reversedCount:targets.length,reversedAt,requestSha256};
+   const inserted=await session.query(
+    '/*import-reversal:save*/ INSERT INTO crm_import_reversals(tenant_id,batch_id,idempotency_key,actor_identity_id,reason,reversed_count,receipt,created_at) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::timestamptz)',
+    [tenantId,batchId,key,actor,reason,targets.length,JSON.stringify(receipt),reversedAt]);
+   if(inserted.rowCount!==1)reversalConflict();
+   return publicReversal(receipt);
+  });
  }
 
  // Only people and organizations have editable mapped name fields. Contacts and
@@ -300,7 +474,7 @@ export function createCrmImportService({tenantPool,moduleService,reconciliationS
    // Both preview and commit acquire locks in the same order (tenant, then batch).
    await lockImport(session,input.tenantId);
    const {rows:[existing]}=await session.query(
-    '/*import-batch:by-key*/ SELECT * FROM crm_import_batches WHERE tenant_id=$1 AND idempotency_key=$2 FOR UPDATE',
+    '/*import-batch:by-key*/ SELECT b.*,r.receipt AS reversal_receipt FROM crm_import_batches b LEFT JOIN crm_import_reversals r USING(tenant_id,batch_id) WHERE b.tenant_id=$1 AND b.idempotency_key=$2 FOR UPDATE OF b',
     [input.tenantId,key]
    );
    if(existing){
@@ -328,7 +502,7 @@ export function createCrmImportService({tenantPool,moduleService,reconciliationS
    await assertActiveActor(session,input.tenantId,actor);
    await lockImport(session,input.tenantId);
    const {rows:[batch]}=await session.query(
-    '/*import-batch:lock*/ SELECT * FROM crm_import_batches WHERE tenant_id=$1 AND batch_id=$2 FOR UPDATE',
+    '/*import-batch:lock*/ SELECT b.*,r.receipt AS reversal_receipt FROM crm_import_batches b LEFT JOIN crm_import_reversals r USING(tenant_id,batch_id) WHERE b.tenant_id=$1 AND b.batch_id=$2 FOR UPDATE OF b',
     [input.tenantId,input.batchId]
    );
    if(!batch)persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'Import preview was not found.');
@@ -384,5 +558,5 @@ export function createCrmImportService({tenantPool,moduleService,reconciliationS
  const previewPeople=input=>previewEntity({...input,entityType:'people'});
  const commitPeople=input=>commitEntity({...input,entityType:'people'});
 
- return Object.freeze({previewEntity,commitEntity,previewPeople,commitPeople,reviewEntityMappingConflicts,reconcileEntityMapping,reviewPeopleMappingConflicts,reconcilePeopleMapping});
+ return Object.freeze({previewEntity,commitEntity,previewPeople,commitPeople,reviewEntityMappingConflicts,reconcileEntityMapping,reviewPeopleMappingConflicts,reconcilePeopleMapping,reviewReversal,reverseImport});
 }

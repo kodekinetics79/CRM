@@ -210,3 +210,55 @@ test('legacy Reports people import cannot apply invalid previews or call import 
  await fileInput.props.onChange({target:{files:[{name:'people.csv',text:async()=>csv}]}});
  await click(synthetic.render(syntheticProps),'Preview file');assert.equal(calls.length,1);
 });
+
+const reportsBatch={...batch,entityType:'people',sourceSystem:'wimblo-ui',status:'committed',version:2};
+const reportsReversal={batchId:batch.batchId,entityType:'people',reversedCount:1,reversedAt:'2026-12-17T01:02:03.000Z'};
+async function reportsHarness(respond,{openImport}={}){
+ const h=harness('src/production/ReportsWorkspace.jsx'),calls=[];
+ const props={modules:[{code:'core',state:'enabled',capabilities:{read:true,write:true,export:true}}],role:'admin',initialDashboard:{total:0},onOpenImport:openImport,client:{request:async(path,options)=>{calls.push([path,options]);return {batch:await respond(path,options,calls)};}}};
+ const render=()=>h.render(props);
+ await find(render(),node=>node.type==='input'&&node.props.type==='file').props.onChange({target:{files:[{name:'people.csv',text:async()=>csv,size:csv.length}]}});
+ return {render,calls};
+}
+
+test('Reports confirms an exact committed people batch and hands its ID to the existing import workspace',async()=>{
+ const opened=[],h=await reportsHarness(path=>path.endsWith('/commit')?reportsBatch:batch,{openImport:id=>opened.push(id)});
+ await click(h.render(),'Preview file');await click(h.render(),'Commit import');
+ const tree=h.render(),shown=markup(tree);
+ assert.match(shown,/Import complete/);assert.match(shown,new RegExp(batch.batchId));
+ assert.doesNotMatch(shown,/people\.csv/);assert.equal(button(tree,'Commit import').props.disabled,true);
+ assert.equal(h.calls[0][1].headers['Idempotency-Key'],h.calls[1][1].headers['Idempotency-Key']);
+ await click(tree,'Open reversal review');assert.deepEqual(opened,[batch.batchId]);assert.equal(h.calls.length,2);
+});
+
+test('Reports displays a historical reversal receipt from either preview or commit replay, not active import counts',async()=>{
+ for(const stage of ['preview','commit']){
+  const h=await reportsHarness(path=>path.endsWith('/'+stage)?{...reportsBatch,reversal:reportsReversal}:batch);
+  await click(h.render(),'Preview file');if(stage==='commit')await click(h.render(),'Commit import');
+  const tree=h.render(),shown=markup(tree);
+  assert.match(shown,/Historical import/);assert.match(shown,/1 record[s]? retired/);assert.match(shown,/not deleted/);
+  assert.match(shown,new RegExp(batch.batchId));assert.match(shown,/2026-12-17T01:02:03.000Z/);
+  assert.doesNotMatch(shown,/Import complete|<dt>New<\/dt>/);assert.equal(button(tree,'Commit import').props.disabled,true);
+ }
+});
+
+test('Reports retains an exact retry when a committed receipt is malformed and only confirms a matching response',async()=>{
+ let malformed=true;
+ const h=await reportsHarness(path=>path.endsWith('/commit')?malformed?{...reportsBatch,reversal:{...reportsReversal,reversedCount:'1'}}:reportsBatch:batch);
+ await click(h.render(),'Preview file');await click(h.render(),'Commit import');
+ assert.match(markup(h.render()),/could not be confirmed/i);assert.doesNotMatch(markup(h.render()),/Import complete|Historical import/);
+ assert.equal(button(h.render(),'Commit import').props.disabled,false);
+ malformed=false;await click(h.render(),'Commit import');
+ assert.deepEqual(h.calls[2],h.calls[1]);assert.match(markup(h.render()),/Import complete/);
+});
+
+test('CRM Reports handoff opens the shared reversal workspace with the batch ID but makes no request',()=>{
+ const h=harness('src/production/CrmWorkspace.jsx'),calls=[];
+ const props={client:{request:async(...args)=>calls.push(args)},session:{identity:{displayName:'Avery Chen'},membership:{role:'admin',membershipId:batch.batchId}},modules:[{code:'core',state:'enabled',capabilities:{read:true,write:true}}],initialRoute:'reports',initialParties:[]};
+ const reports=find(h.render(props),node=>typeof node.props?.onOpenImport==='function');
+ assert.ok(reports);reports.props.onOpenImport(batch.batchId);
+ const target=find(h.render(props),node=>node.props?.initialReversalBatchId===batch.batchId);
+ assert.ok(target);assert.equal(target.props.permitted,true);assert.deepEqual(calls,[]);
+ const importHarness=harness('src/production/ConstituentImport.jsx'),tree=importHarness.render({...target.props});
+ assert.equal(byName(tree,'reversalBatchId').props.value,batch.batchId);assert.deepEqual(calls,[]);
+});

@@ -135,8 +135,11 @@
 .constituent-import button.prod-secondary,.constituent-directory-actions button.prod-secondary{background:var(--paper);color:var(--river)}
 .constituent-import button:disabled{background:var(--mineral);color:color-mix(in srgb,var(--ink) 65%,var(--paper));border-color:var(--line);cursor:not-allowed}
 .constituent-import-fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:.75rem;align-items:start}
-.constituent-import-form label{display:grid;gap:.35rem;min-width:0;font-weight:600;font-size:.88rem}
-.constituent-import input:not([type=checkbox]),.constituent-import select{width:100%;min-width:0;min-height:44px;padding:.55rem .7rem;border:1px solid var(--line);border-radius:7px;background:var(--paper);color:var(--ink);font-weight:400}
+.constituent-import-form label,.constituent-reversal-form label{display:grid;gap:.35rem;min-width:0;font-weight:600;font-size:.88rem}
+.constituent-import input:not([type=checkbox]),.constituent-import select,.constituent-import textarea{width:100%;min-width:0;min-height:44px;padding:.55rem .7rem;border:1px solid var(--line);border-radius:7px;background:var(--paper);color:var(--ink);font:inherit;font-weight:400}
+.constituent-reversal-form{display:grid;gap:.5rem;min-width:0}
+.constituent-import textarea{resize:vertical}
+.constituent-import h3[tabindex]{scroll-margin-top:6rem}
 .constituent-import-form small{font-weight:400;color:color-mix(in srgb,var(--ink) 75%,var(--paper));font-size:.8rem}
 .constituent-import-template{display:grid;gap:.5rem;padding:.75rem;background:var(--mineral);border-radius:6px;font-size:.88rem}
 .constituent-import-template code{display:block;padding:.55rem;background:var(--paper);border:1px solid var(--line);border-radius:5px;overflow-wrap:anywhere;white-space:normal}

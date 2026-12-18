@@ -67,6 +67,10 @@ const taskUpdateSchema=z.object({
 const noteSchema=z.object({noteId:uuid.optional(),title:z.string().trim().min(1).max(300),body:z.string().trim().min(1).max(10000)});
 const noteRevisionSchema=z.object({expectedVersion:z.number().int().min(1),body:z.string().trim().min(1).max(10000)});
 const importReconciliationSchema=z.object({reviewedToken:z.string().min(1).max(3000),reason:z.string().trim().min(10).max(500)}).strict();
+const reversalReviewSchema=z.object({}).strict();
+const reversalApplySchema=z.object({reviewedToken:z.string().min(1).max(3000),reason:z.string().trim().min(10).max(300)}).strict();
+const reversalKeySchema=z.string().trim().min(1).max(200).refine(value=>!value.includes(','));
+
 const attachmentSchema=z.object({linkId:uuid.optional(),objectId:z.string().trim().min(1).max(500),objectRevision:z.number().int().min(1),fileName:z.string().trim().min(1).max(255)});
 const ownerSchema=z.object({newOwnerIdentityId:uuid.nullable(),expectedVersion:z.number().int().min(1)});
 const reportRequestSchema=z.object({definition:z.unknown()}).strict();
@@ -210,6 +214,20 @@ export function installCrmRoutes(app,{crmService,crmReportingService=null,crmImp
    app.post('/api/crm/imports/preview',...importer,async(req,res)=>res.status(201).json({batch:await runImport('previewEntity','previewPeople',req,importIdentity(req))}));
    app.post('/api/crm/imports/mappings/review',...importer,async(req,res)=>res.json(await runImport('reviewEntityMappingConflicts','reviewPeopleMappingConflicts',req,importSource(req),{mappingReview:true})));
    app.post('/api/crm/imports/mappings/reconcile',...importer,async(req,res)=>res.json({mapping:await runImport('reconcileEntityMapping','reconcilePeopleMapping',req,parse(importReconciliationSchema,req.body),{mappingReview:true})}));
+   if(typeof crmImportService.reviewReversal==='function'&&typeof crmImportService.reverseImport==='function'){
+    const reversalBatch=req=>{
+     if(!req.is('application/json'))persistenceFail(PERSISTENCE_CODES.INVALID,'Import reversal requires a JSON body.');
+     return parse(uuid,req.params.batchId).toLowerCase();
+    };
+    app.post('/api/crm/imports/:batchId/reversal/review',...importer,async(req,res)=>{
+     const batchId=reversalBatch(req);parse(reversalReviewSchema,req.body);
+     res.json({review:await crmImportService.reviewReversal({batchId,...context(req)})});
+    });
+    app.post('/api/crm/imports/:batchId/reversal/apply',...importer,async(req,res)=>{
+     const batchId=reversalBatch(req),input=parse(reversalApplySchema,req.body),idempotencyKey=parse(reversalKeySchema,req.get('Idempotency-Key'));
+     res.json({reversal:await crmImportService.reverseImport({...input,batchId,idempotencyKey,...context(req)})});
+    });
+   }
    app.post('/api/crm/imports/:batchId/commit',...importer,async(req,res)=>{
     const versionHeader=req.get('If-Match'),expectedVersion=Number(versionHeader),expectedSourceSha256=req.get('X-Source-SHA256');
     if(!/^[1-9][0-9]*$/.test(versionHeader??'')||!Number.isSafeInteger(expectedVersion))persistenceFail(PERSISTENCE_CODES.INVALID,'Import version is invalid.');

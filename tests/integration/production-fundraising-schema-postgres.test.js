@@ -149,8 +149,8 @@ after(async()=>{
   for(const fixture of disposables.splice(0).reverse())await dispose(fixture);
 });
 
-test('the schema is at version 23 and every fundraising table exists with forced row-level security and a tenant policy',async()=>{
-  assert.equal(SCHEMA_VERSION,23);
+test('the schema is at version 25 and every fundraising table exists with forced row-level security and a tenant policy',async()=>{
+  assert.equal(SCHEMA_VERSION,25);
   const {rows}=await ownerQuery(
     `SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,
             (SELECT count(*) FROM pg_policy p WHERE p.polrelid=c.oid AND pg_get_expr(p.polqual,p.polrelid) LIKE '%wimblo_current_tenant()%' AND pg_get_expr(p.polwithcheck,p.polrelid) LIKE '%wimblo_current_tenant()%')::int AS policies
@@ -161,8 +161,8 @@ test('the schema is at version 23 and every fundraising table exists with forced
     assert.equal(row.relforcerowsecurity,true,`${row.relname} RLS forced`);
     assert.equal(row.policies,1,`${row.relname} has one tenant isolation policy`);
   }
-  const ledger=await ownerQuery('SELECT version,name FROM wimblo_schema_migrations WHERE version IN (22,23) ORDER BY version');
-  assert.deepEqual(ledger.rows,[{version:22,name:'fundraising-pack-v1'},{version:23,name:'constituent-import-mappings'}]);
+  const ledger=await ownerQuery('SELECT version,name FROM wimblo_schema_migrations WHERE version IN (22,23,24,25) ORDER BY version');
+  assert.deepEqual(ledger.rows,[{version:22,name:'fundraising-pack-v1'},{version:23,name:'object-deletion-durable-confirmation'},{version:24,name:'constituent-import-mappings'},{version:25,name:'constituent-import-reversal'}]);
 });
 
 test('each tenant sees only its own rows in all ten tables, writes for another tenant are refused, and no scope sees nothing',async()=>{

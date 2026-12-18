@@ -26,4 +26,10 @@ Record evidence file references and actual state transitions in the ledger. A lo
 
 ## Recommended workflow capabilities
 
-Use Superpowers for planning, test-driven implementation, systematic debugging, independent review and verification; Ponytail for avoiding duplicate abstractions and unnecessary dependencies; PostgreSQL and application security review for durable data boundaries; accessibility and frontend workflow verification; and CTO module hardening for evidence-based release gates.
+Use the smallest relevant set of available skills at each gate, rather than loading every skill for every module. The persistent delivery workflow is:
+
+- **Planning/implementation:** Superpowers (`using-superpowers`, `writing-plans`, `test-driven-development`, `systematic-debugging`, `using-git-worktrees`, `dispatching-parallel-agents`, `requesting-code-review`, `verification-before-completion`); Ponytail for reuse, simplicity and no speculative dependencies. Preserve the dependency ledger and approved module scope.
+- **Data/security:** PostgreSQL schema and query review (real PostgreSQL regression, restore and concurrency); Codex Security threat model/diff review where available and authorized. For payments, consent and fundraising, independently review domain invariants, failure/replay and privacy before integration.
+- **Product UI:** Superdesign when an authorized, working session is available; existing Wimblo design tokens, Unslop and Humanize UI Copy for targeted polish; Accessible Product Motion only for an actual motion feature. Real desktop/mobile/keyboard browser journeys are required for acceptance; use synthetic test accounts/data and never upload private code/data to an unapproved design or analytics service.
+- **Release:** CTO Module Hardening plus Wimblo Release Assurance for gate verdict, SDET and domain/enterprise review, CI, provider-backed recovery, staging UAT and approved promotion. Follow the runbook; never treat local or sandbox checks as production certification.
+- **RFQ:** RFQ Deep Reading, RFQ Pursuit Director, Proposal Win Strategy and Proposal Evaluator Review for a verified source solicitation and evidence matrix. Keep bid-specific commitments separate from universal product code; do not claim an unverified module, live integration or acceptance in a proposal.
