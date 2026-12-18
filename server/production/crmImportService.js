@@ -1,9 +1,10 @@
 import {createHash,createHmac,randomUUID,timingSafeEqual} from 'node:crypto';
 import {PERSISTENCE_CODES,persistenceFail} from '../persistence/contract.js';
 
-export const IMPORT_LIMITS=Object.freeze({maxBytes:1024*1024,maxRows:5000,maxColumns:64,maxCellBytes:4096});
+// shortcut: commit runs ~5 statements per row one by one in a single transaction, so rows are capped at 1000 (~5000 round trips). Batch the inserts with unnest before raising this.
+export const IMPORT_LIMITS=Object.freeze({maxBytes:1024*1024,maxRows:1000,maxColumns:64,maxCellBytes:4096});
 const REQUIRED=['external_key','display_name','first_name','last_name'];
-const WRITE_ROLES=new Set(['owner','admin','staff']);
+const IMPORT_ROLES=new Set(['owner','admin']);
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const fail=message=>persistenceFail(PERSISTENCE_CODES.INVALID,message);
 const digest=value=>createHash('sha256').update(value).digest('hex');
@@ -70,7 +71,7 @@ export function parsePeopleCsv(csv){
 }
 
 async function authorize(moduleService,input){
- if(!WRITE_ROLES.has(input.actorRole))persistenceFail(PERSISTENCE_CODES.ISOLATION,'An authorized import role is required.');
+ if(!IMPORT_ROLES.has(input.actorRole))persistenceFail(PERSISTENCE_CODES.ISOLATION,'An authorized import role is required.');
  const result=await moduleService.authorize({tenantId:input.tenantId,code:'core',action:'write'});
  if(!result?.allowed)persistenceFail(PERSISTENCE_CODES.ISOLATION,'Import capability is unavailable.');
 }
@@ -81,6 +82,12 @@ const mapBatch=row=>({
  validCount:Number(row.valid_count),invalidCount:Number(row.invalid_count),insertedCount:Number(row.inserted_count),
  updatedCount:Number(row.updated_count),unchangedCount:Number(row.unchanged_count),version:Number(row.version),expiresAt:row.expires_at
 });
+
+// Mirrors crmRepository appendEvent so imported parties get the same party history as createPerson.
+const appendImportEvent=(session,{tenantId,partyId,action,batch,externalKey,at})=>session.query(
+ "/*import-party-event:insert*/ INSERT INTO party_events(tenant_id,event_id,target_type,target_id,action,actor_identity_id,details,at) VALUES($1,$2,'party',$3,$4,$5,$6::jsonb,$7::timestamptz)",
+ [tenantId,randomUUID(),partyId,action,batch.actor_identity_id,JSON.stringify({batchId:batch.batch_id,sourceSystem:batch.source_system,externalKey}),at]
+);
 
 async function readSnapshot(session,{tenantId,sourceSystem,parsed,lock=false}){
  const keys=parsed.rows.map(row=>row.externalKey).sort(compareKeys);
@@ -165,7 +172,7 @@ export function createCrmImportService({tenantPool,moduleService,reconciliationS
     [input.tenantId,key]
    );
    if(existing){
-    if(existing.source_sha256!==parsed.sourceSha256||existing.mapping_sha256!==parsed.mappingSha256)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Import idempotency key conflicts with different content.');
+    if(existing.source_sha256!==parsed.sourceSha256||existing.mapping_sha256!==parsed.mappingSha256||existing.source_system!==source)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Import idempotency key conflicts with different content.');
     return existing;
    }
    const snapshot=await readSnapshot(session,{tenantId:input.tenantId,sourceSystem:source,parsed});
@@ -210,10 +217,12 @@ export function createCrmImportService({tenantPool,moduleService,reconciliationS
       [input.tenantId,mapping.target_subject_id,row.firstName,row.lastName,now]
      );
      if(person.rowCount!==1)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Import target person subtype is missing or stale.');
-     await session.query(
-      '/*import-map:update*/ UPDATE crm_import_source_mappings SET source_row_hash=$4,target_version=$5,last_batch_id=$6,updated_at=$7 WHERE tenant_id=$1 AND source_system=$2 AND external_key=$3',
+     const map=await session.query(
+      "/*import-map:update*/ UPDATE crm_import_source_mappings SET source_row_hash=$4,target_version=$5,last_batch_id=$6,updated_at=$7 WHERE tenant_id=$1 AND source_system=$2 AND entity_type='people' AND external_key=$3",
       [input.tenantId,input.sourceSystem,row.externalKey,row.rowHash,party.version,input.batchId,now]
      );
+     if(map.rowCount!==1)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Import source mapping is missing or stale.');
+     await appendImportEvent(session,{tenantId:input.tenantId,partyId:mapping.target_subject_id,action:'party.updated',batch,externalKey:row.externalKey,at:now});
      updated++;
      continue;
     }
@@ -230,6 +239,7 @@ export function createCrmImportService({tenantPool,moduleService,reconciliationS
      "/*import-subject:insert*/ INSERT INTO crm_subjects(tenant_id,subject_id,subject_type,party_id,created_at,updated_at) VALUES($1,$2,'party',$2,$3,$3)",
      [input.tenantId,partyId,now]
     );
+    await appendImportEvent(session,{tenantId:input.tenantId,partyId,action:'party.created',batch,externalKey:row.externalKey,at:now});
     await session.query(
      "/*import-map:insert*/ INSERT INTO crm_import_source_mappings(tenant_id,source_system,entity_type,external_key,target_subject_id,source_row_hash,target_version,last_batch_id,created_at,updated_at) VALUES($1,$2,'people',$3,$4,$5,1,$6,$7,$7)",
      [input.tenantId,input.sourceSystem,row.externalKey,partyId,row.rowHash,input.batchId,now]

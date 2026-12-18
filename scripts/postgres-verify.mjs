@@ -11,10 +11,18 @@
 //   docker run -d --name wimblo-verify-pg -e POSTGRES_PASSWORD=wimblo-verify \
 //     -e POSTGRES_USER=wimblo -e POSTGRES_DB=wimblo_verify \
 //     -p 127.0.0.1:57733:5432 postgres:17-alpine
-//   docker run -d --name wimblo-verify-minio -e MINIO_ROOT_USER=wimbloverify \
-//     -e MINIO_ROOT_PASSWORD=wimblo-verify-secret \
-//     -p 127.0.0.1:57734:9000 -p 127.0.0.1:57735:9001 \
-//     minio/minio:latest server /data --console-address ":9001"
+// The MinIO community container registry is no longer publicly pullable.
+// Use the same verified official Linux/amd64 binary as CI, in a separate shell.
+// This frozen release is only for disposable loopback tests with synthetic data.
+//   dir=$(mktemp -d)
+//   mkdir "$dir/data"
+//   curl --fail --silent --show-error --location --retry 3 \
+//     https://github.com/minio/minio/releases/download/RELEASE.2025-09-07T16-13-09Z/minio.linux-amd64.RELEASE.2025-09-07T16-13-09Z \
+//     --output "$dir/minio"
+//   printf '%s  %s\n' '7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f' "$dir/minio" | sha256sum --check - && chmod 700 "$dir/minio" && \
+//     MINIO_ROOT_USER=wimbloverify MINIO_ROOT_PASSWORD=wimblo-verify-secret \
+//     "$dir/minio" server "$dir/data" --address "127.0.0.1:57734" --console-address "127.0.0.1:57735"
+// After verification stop the server and remove the temporary directory.
 //
 // Then: npm run verify:postgres
 //
@@ -97,7 +105,7 @@ async function main(){
  const bucket=`wimblo-verify-${STAMP}`;
  try{await s3.send(new CreateBucketCommand({Bucket:bucket}));await s3.send(new HeadBucketCommand({Bucket:bucket}));}
  catch(e){
-  line(`\nFATAL: no S3-compatible object store at the configured target. Start the dedicated MinIO container documented at the top of this file.\n  ${e.message}\n`);
+  line(`\nFATAL: no S3-compatible object store at the configured target. Start the dedicated loopback MinIO server documented at the top of this file.\n  ${e.message}\n`);
   await admin.end().catch(()=>{});
   process.exit(2);
  }
@@ -111,12 +119,19 @@ async function main(){
   await s.query(`CREATE DATABASE ${RESTORE_DB}`);
  });
 
- // Owner connections: migrations and grants only.
+ // Owner connections: migrations, grants and operator-only fixture provisioning.
  const ownerMain=createPostgresPool({connectionString:url(MAIN_DB),max:2,applicationName:'wimblo-verify-owner'});
  const ownerRestore=createPostgresPool({connectionString:url(RESTORE_DB),max:2,applicationName:'wimblo-verify-owner'});
  // Application connections: everything the boundary does.
  const pool=createPostgresPool({connectionString:appUrl(MAIN_DB),max:8,applicationName:'wimblo-verify'});
  const restorePool=createPostgresPool({connectionString:appUrl(RESTORE_DB),max:4,applicationName:'wimblo-verify-restore'});
+ const provisionFixture=(owner,tenantId,name='Verification workspace')=>owner.withAdminSession(session=>session.query(
+  'INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,$2,$3,$4,$5)',
+  [tenantId,name,'north-america','us-east-1','us-east-1']));
+ const newRepository=async()=>{
+  const tenantId=randomUUID();await provisionFixture(ownerMain,tenantId);
+  return createPostgresRepository({pool,tenantId});
+ };
  const workspaceDir=await mkdtemp(join(tmpdir(),'wimblo-verify-'));
 
  try{
@@ -166,8 +181,8 @@ async function main(){
   });
   await step('PostgreSQL implementation passes the identical suite',async()=>{
    const run=await runRepositoryConformance({
-    createRepository:()=>createPostgresRepository({pool,tenantId:randomUUID()}),
-    createEmptyRepository:()=>createPostgresRepository({pool,tenantId:randomUUID()}),
+    createRepository:newRepository,
+    createEmptyRepository:newRepository,
     label:'postgres'});
    postgresChecks=run.passed;
    return {checks:run.passed,failed:run.failed};
@@ -186,8 +201,9 @@ async function main(){
    return {refusedRole:'owner/superuser',acceptedRole:effective.role,forcedTables:effective.tables};
   });
   const tenantA=randomUUID(),tenantB=randomUUID();
-  const repoA=await createPostgresRepository({pool,tenantId:tenantA,tenant:{name:'Tenant A'}});
-  const repoB=await createPostgresRepository({pool,tenantId:tenantB,tenant:{name:'Tenant B'}});
+  await provisionFixture(ownerMain,tenantA,'Tenant A');await provisionFixture(ownerMain,tenantB,'Tenant B');
+  const repoA=await createPostgresRepository({pool,tenantId:tenantA});
+  const repoB=await createPostgresRepository({pool,tenantId:tenantB});
   await step('two tenants hold same-identity records without collision',async()=>{
    await repoA.createRecord('constituents',{id:'shared-id',name:'Tenant A donor',version:1});
    await repoB.createRecord('constituents',{id:'shared-id',name:'Tenant B donor',version:1});
@@ -241,11 +257,11 @@ async function main(){
    const data='{"id":"gift-constraint"}',checksum=sha256(data);
    const error=await throws(()=>pool.withTransaction(tenantA,async s=>{
     await s.query('INSERT INTO records(tenant_id,collection,record_id,data,search_text,checksum) VALUES($1,$2,$3,$4,$5,$6)',[tenantA,'gifts','gift-constraint',data,'gift constraint',checksum]);
-    await s.query('INSERT INTO gift_ledger(tenant_id,gift_id,gift_date,amount_cents,status) VALUES($1,$2,$3::date,$4::bigint,$5)',[tenantA,'gift-constraint','2026-02-05','900','Posted']);
-    await s.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents) VALUES($1,$2,$3,$4::bigint)',[tenantA,'gift-constraint','d-1','400']);
+    await s.query('INSERT INTO gift_ledger(tenant_id,gift_id,gift_date,amount_cents,status,currency) VALUES($1,$2,$3::date,$4::bigint,$5,$6)',[tenantA,'gift-constraint','2026-02-05','900','Posted','USD']);
+    await s.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents,currency) VALUES($1,$2,$3,$4::bigint,$5)',[tenantA,'gift-constraint','d-1','400','USD']);
     // The final allocation violates the positive-cents CHECK. Everything above
     // it must disappear with it.
-    await s.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents) VALUES($1,$2,$3,$4::bigint)',[tenantA,'gift-constraint','d-2','0']);
+    await s.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents,currency) VALUES($1,$2,$3,$4::bigint,$5)',[tenantA,'gift-constraint','d-2','0','USD']);
    }),PERSISTENCE_CODES.INVALID,'constraint rollback');
    const survivors=await pool.withTenantSession(tenantA,s=>s.query(`SELECT (SELECT COUNT(*) FROM records WHERE record_id='gift-constraint')+(SELECT COUNT(*) FROM gift_ledger WHERE gift_id='gift-constraint')+(SELECT COUNT(*) FROM gift_allocations WHERE gift_id='gift-constraint') AS n`));
    equal(Number(survivors.rows[0].n),0,'rows surviving a refused multi-row financial write');
@@ -268,8 +284,9 @@ async function main(){
   // ----------------------------------------------- 5. access-path indexes
   line('\n5. Search and reporting access paths');
   const tenantC=randomUUID(),tenantD=randomUUID();
-  const repoC=await createPostgresRepository({pool,tenantId:tenantC,tenant:{name:'Volume tenant C'}});
-  const repoD=await createPostgresRepository({pool,tenantId:tenantD,tenant:{name:'Volume tenant D'}});
+  await provisionFixture(ownerMain,tenantC,'Volume tenant C');await provisionFixture(ownerMain,tenantD,'Volume tenant D');
+  const repoC=await createPostgresRepository({pool,tenantId:tenantC});
+  const repoD=await createPostgresRepository({pool,tenantId:tenantD});
   await step('volume seeded for planner-realistic index checks',async()=>{
    // tenantA carries a moderate, repository-written workload; it is the tenant
    // the backup and restore verification later operates on.
@@ -383,6 +400,7 @@ async function main(){
   line('\n7. Backup, restore into a fresh database, and restore verification');
   await ownerRestore.withAdminSession(s=>applyMigrations(s));
   for(const grant of applicationRoleGrants(APP_ROLE))await ownerRestore.withAdminSession(s=>s.query(grant));
+  await provisionFixture(ownerRestore,tenantA,'Tenant A');
   let archive=null,manifest=null;
   await step('an encrypted logical backup records counts, checksums and cent totals',async()=>{
    const backup=await createTenantBackup({repository:repoA,encryptionKey:KEY});
@@ -424,6 +442,7 @@ async function main(){
   line('\n8. Legacy SQLite workspace copy with exact-equality verification');
   const workspacePath=join(workspaceDir,'workspace.sqlite');
   const legacyTenant=randomUUID();
+  await provisionFixture(ownerMain,legacyTenant,'Legacy workspace');
   await step('a synthetic SQLite workspace is built the way the application stores data',async()=>{
    const legacy=createSqliteRepository({tenantId:legacyTenant,dbPath:workspacePath});
    legacy.putSettings({organizationName:'Wimblo',fiscalStartMonth:7});
@@ -471,11 +490,13 @@ async function main(){
   // ------------------------------- 9. private object storage against MinIO
   line('\n9. Private object storage against a real S3-compatible store');
   const residency=resolveResidency({databaseRegion:'us-east-1',storageRegion:'us-east-1',custody:'application-managed-key',endpoint:S3_ENDPOINT});
-  const store=createPrivateObjectStore({
-   backend:createS3ObjectBackend({client:s3,bucket}),
-   catalog:createPostgresObjectCatalog({pool,tenantId:tenantA}),
-   residency,encryptionKey:OBJECT_KEY,namespace:'verify',commands:COMMANDS
-  });
+  const storageOptions={backend:createS3ObjectBackend({client:s3,bucket}),catalog:createPostgresObjectCatalog({pool,tenantId:tenantA}),residency,encryptionKey:OBJECT_KEY,namespace:'verify',commands:COMMANDS};
+  const store=createPrivateObjectStore(storageOptions);
+  // Use the database's real calendar; an injected JS clock must never waive database retention.
+  const {rows:[retentionDates]}=await pool.withTenantSession(tenantA,s=>s.query(`SELECT
+   to_char(current_date+3650,'YYYY-MM-DD') AS initial,to_char(current_date+1825,'YYYY-MM-DD') AS shortened,
+   to_char(current_date+7300,'YYYY-MM-DD') AS extended,to_char(current_date+7302,'YYYY-MM-DD') AS future,
+   to_char(current_date-2,'YYYY-MM-DD') AS expired`));
   const document=Buffer.from('%PDF-1.7\nSynthetic private evidence for Wimblo persistence verification.\n'.repeat(40));
   await step('residency defaults to the US/Canada profile and refuses regions outside it',()=>{
    equal(residency.profile,'us-ca','default profile');
@@ -488,7 +509,7 @@ async function main(){
   });
   let stored=null;
   await step('an encrypted object round-trips with checksum, size and content-type recorded',async()=>{
-   stored=await store.put({tenantId:tenantA,objectId:'grant-agreement',revision:1,bytes:document,contentType:'application/pdf',retainUntil:'2036-01-01'});
+   stored=await store.put({tenantId:tenantA,objectId:'grant-agreement',revision:1,bytes:document,contentType:'application/pdf',retainUntil:retentionDates.initial});
    const read=await store.get({tenantId:tenantA,objectId:'grant-agreement',revision:1});
    assert(read.bytes.equals(document),'round-tripped bytes differ from the source');
    equal(read.metadata.sha256,createHash('sha256').update(document).digest('hex'),'plaintext checksum');
@@ -526,27 +547,42 @@ async function main(){
    await pool.withTenantSession(tenantA,s=>s.query('UPDATE object_metadata SET ciphertext_sha256=$1 WHERE object_id=$2',[stored.ciphertextSha256,'grant-agreement']));
    return error.message.slice(0,70);
   });
-  await step('retention extends but never shortens, and blocks deletion',async()=>{
-   await throws(()=>store.setRetention({tenantId:tenantA,objectId:'grant-agreement',revision:1},'2030-01-01'),PERSISTENCE_CODES.CONFLICT,'shortened retention');
-   const extended=await store.setRetention({tenantId:tenantA,objectId:'grant-agreement',revision:1},'2040-01-01');
-   const blocked=await throws(()=>store.requestDeletion({tenantId:tenantA,objectId:'grant-agreement',revision:1}),PERSISTENCE_CODES.CONFLICT,'retained deletion');
-   return {retainUntil:extended.retainUntil,deletionBlocked:blocked.message.slice(0,60)};
+  await step('retention extends but never shortens, and blocks deletion even with a forward app clock',async()=>{
+   const retained={tenantId:tenantA,objectId:'grant-agreement',revision:1};
+   await throws(()=>store.setRetention(retained,retentionDates.shortened),PERSISTENCE_CODES.CONFLICT,'shortened retention');
+   const extended=await store.setRetention(retained,retentionDates.extended);
+   const blocked=await throws(()=>store.requestDeletion(retained),PERSISTENCE_CODES.CONFLICT,'retained deletion');
+   const future=createPrivateObjectStore({...storageOptions,clock:()=>new Date(`${retentionDates.future}T00:00:00.000Z`)});
+   const databaseBlocked=await throws(()=>future.requestDeletion(retained),PERSISTENCE_CODES.INVALID,'future app clock cannot override database retention');
+   assert(databaseBlocked.detail?.pgCode==='23514'&&/inside its retention window/.test(databaseBlocked.message),'the PostgreSQL retention guard did not reject deletion');
+   equal((await store.describe(retained)).state,'active','retained state');
+   assert((await store.get(retained)).bytes.equals(document),'retained object bytes changed');
+   return {retainUntil:extended.retainUntil,deletionBlocked:blocked.message.slice(0,60),databaseClockGuard:true};
   });
+  const expired={tenantId:tenantA,objectId:'expired-agreement',revision:1};
+  let expiredStored=null;
   await step('legal hold blocks deletion even once retention has passed',async()=>{
-   const past=createPrivateObjectStore({backend:createS3ObjectBackend({client:s3,bucket}),catalog:createPostgresObjectCatalog({pool,tenantId:tenantA}),residency,encryptionKey:OBJECT_KEY,namespace:'verify',commands:COMMANDS,clock:()=>new Date('2041-01-01T00:00:00.000Z')});
-   await past.setLegalHold({tenantId:tenantA,objectId:'grant-agreement',revision:1},true);
-   const held=await throws(()=>past.requestDeletion({tenantId:tenantA,objectId:'grant-agreement',revision:1}),PERSISTENCE_CODES.CONFLICT,'legal hold');
-   await past.setLegalHold({tenantId:tenantA,objectId:'grant-agreement',revision:1},false);
+   expiredStored=await store.put({...expired,bytes:document,contentType:'application/pdf',retainUntil:retentionDates.expired});
+   await store.setLegalHold(expired,true);
+   const held=await throws(()=>store.requestDeletion(expired),PERSISTENCE_CODES.CONFLICT,'legal hold');
+   await store.setLegalHold(expired,false);
    return held.message.slice(0,60);
   });
-  await step('deletion is a two-step state machine and leaves a metadata tombstone',async()=>{
-   const past=createPrivateObjectStore({backend:createS3ObjectBackend({client:s3,bucket}),catalog:createPostgresObjectCatalog({pool,tenantId:tenantA}),residency,encryptionKey:OBJECT_KEY,namespace:'verify',commands:COMMANDS,clock:()=>new Date('2041-01-01T00:00:00.000Z')});
-   await throws(()=>past.confirmDeletion({tenantId:tenantA,objectId:'grant-agreement',revision:1}),PERSISTENCE_CODES.CONFLICT,'confirm before request');
-   const requested=await past.requestDeletion({tenantId:tenantA,objectId:'grant-agreement',revision:1},{reason:'synthetic verification'});
-   const deleted=await past.confirmDeletion({tenantId:tenantA,objectId:'grant-agreement',revision:1});
-   await throws(()=>past.get({tenantId:tenantA,objectId:'grant-agreement',revision:1}),PERSISTENCE_CODES.NOT_FOUND,'read after deletion');
-   const gone=await (async()=>{try{await s3.send(new GetObjectCommand({Bucket:bucket,Key:stored.objectKey}));return false;}catch{return true;}})();
-   assert(gone,'the object bytes are still present in the store after a confirmed deletion');
+  await step('deletion is durably requested then confirmed and leaves a metadata tombstone',async()=>{
+   await throws(()=>store.confirmDeletion(expired),PERSISTENCE_CODES.CONFLICT,'confirm before request');
+   const requested=await store.requestDeletion(expired,{reason:'synthetic verification'});
+   // Recheck a hold placed after request but before irreversible provider confirmation.
+   await store.setLegalHold(expired,true);
+   await throws(()=>store.confirmDeletion(expired),PERSISTENCE_CODES.CONFLICT,'hold before confirmation');
+   assert((await store.get(expired)).bytes.equals(document),'hold-blocked deletion removed provider bytes');
+   await store.setLegalHold(expired,false);
+   const deleted=await store.confirmDeletion(expired);
+   equal((await store.describe(expired)).state,'deleted','metadata tombstone');
+   equal(await store.confirmDeletion(expired),deleted,'exact deletion replay');
+   await throws(()=>store.get(expired),PERSISTENCE_CODES.NOT_FOUND,'read after deletion');
+   const gone=await(async()=>{try{await s3.send(new GetObjectCommand({Bucket:bucket,Key:expiredStored.objectKey,...(expiredStored.providerVersion?{VersionId:expiredStored.providerVersion}:{})}));return false;}catch(error){if(error.$metadata?.httpStatusCode===404)return true;throw error;}})();
+   assert(gone,'the exact object version is still present in the store after a confirmed deletion');
+   assert((await store.get({tenantId:tenantA,objectId:'grant-agreement',revision:1})).bytes.equals(document),'the separately retained object was deleted or changed');
    return {states:['active',requested.state,deleted.state],deletedAt:deleted.deletedAt,bytesRemoved:gone,tombstoneRetained:true};
   });
 

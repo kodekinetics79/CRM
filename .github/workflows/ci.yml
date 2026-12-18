@@ -8,7 +8,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:17-alpine
@@ -23,6 +23,25 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      # Endpoint, credentials, and database below are the defaults hard-coded in
+      # scripts/test-postgres.mjs, tests/postgres/harness/preload.mjs, and the
+      # tests/postgres/*.test.js files (tests/ci-workflow.test.js checks they agree).
+      postgres-harness:
+        # The SQLite parity suite contrasts byte order with a non-C glibc locale.
+        # Alpine/musl is not that test fixture; keep the production-boundary DB separate.
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_INITDB_ARGS: "--locale=en_US.utf8"
+          POSTGRES_USER: wimblo
+          POSTGRES_PASSWORD: wimblo-dev
+          POSTGRES_DB: wimblo_dev
+        ports:
+          - 127.0.0.1:57900:5432
+        options: >-
+          --health-cmd "pg_isready -U wimblo -d wimblo_dev"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -31,7 +50,52 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high
+      - run: npm run test:discipline
+      - run: npm run check:delivery-order
       - run: npm run build
+      # Replaces the in-test `npm run build` that used to live in tests/production-crm-recovery.test.js.
+      - run: npm run check:bundle-provenance
       - run: npm test
       - run: npm run verify:postgres-boundaries
       - run: npm run verify:postgres-foundation
+      # The 60+ tests under tests/postgres/ are outside every tests/*.test.js glob, so this is the only place they run.
+      - run: npm run test:postgres
+      # The community Docker image was removed from its public registry. Use the
+      # official archived release asset, checksum-pinned, for disposable loopback
+      # verification only. This is not a deployed or generally supported S3 provider.
+      - name: Start pinned MinIO for the backup/restore verifier
+        run: |
+          umask 077
+          dir="$RUNNER_TEMP/wimblo-verify-minio"
+          mkdir -p "$dir/data"
+          curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+            https://github.com/minio/minio/releases/download/RELEASE.2025-09-07T16-13-09Z/minio.linux-amd64.RELEASE.2025-09-07T16-13-09Z \
+            --output "$dir/minio"
+          printf '%s  %s\n' '7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f' "$dir/minio" | sha256sum --check -
+          chmod 700 "$dir/minio"
+          MINIO_ROOT_USER=wimbloverify MINIO_ROOT_PASSWORD=wimblo-verify-secret \
+            "$dir/minio" server "$dir/data" --address "127.0.0.1:57734" \
+            --console-address "127.0.0.1:57735" > "$dir/server.log" 2>&1 &
+          pid=$!
+          printf '%s\n' "$pid" > "$dir/server.pid"
+          for attempt in $(seq 1 30); do
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            if curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:57734/minio/health/ready >/dev/null; then exit 0; fi
+            sleep 2
+          done
+          sed -e 's/wimblo-verify-secret/[redacted]/g' -e 's/wimbloverify/[redacted]/g' "$dir/server.log" >&2
+          echo "MinIO did not become ready" >&2
+          exit 1
+      # Real tenant backup, restore into a second database, and reconciliation. It never skips: absent servers fail the job.
+      - run: npm run verify:postgres
+        env:
+          WIMBLO_VERIFY_PG_URL: postgres://wimblo_admin:wimblo-foundation@127.0.0.1:57733/wimblo_foundation
+      - name: Stop disposable MinIO
+        if: always()
+        run: |
+          dir="$RUNNER_TEMP/wimblo-verify-minio"
+          if [ -s "$dir/server.pid" ]; then
+            pid="$(cat "$dir/server.pid")"
+            if ps -p "$pid" -o args= | grep -Fq "$dir/minio"; then kill "$pid" || true; fi
+          fi
+          rm -rf -- "$dir"

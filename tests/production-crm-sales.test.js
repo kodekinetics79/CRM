@@ -228,7 +228,7 @@ test('repository rejects terminal lead stages and unsafe cent amounts',async()=>
 test('repository converts a lead and creates its opportunity in one atomic transaction',async()=>{
   const f=scriptedPool((sql,values)=>{
     if(sql.includes('/*pipeline-stage:get*/'))return {rows:[stageRows[0]],rowCount:1};
-    if(sql.includes('/*lead:lock*/'))return {rows:[{tenant_id:tenantId,lead_id:leadId,party_id:partyId,pipeline_id:pipelineId,stage_id:openStageId,status:'new',version:1}],rowCount:1};
+    if(sql.includes('/*lead:lock*/'))return {rows:[{tenant_id:tenantId,lead_id:leadId,party_id:partyId,pipeline_id:pipelineId,stage_id:openStageId,status:'new',expected_value_cents:12500,currency:'USD',version:1}],rowCount:1};
     if(sql.includes('/*opportunity:insert*/'))return {rows:[{
       tenant_id:tenantId,opportunity_id:opportunityId,party_id:partyId,pipeline_id:pipelineId,stage_id:openStageId,lead_id:leadId,name:'Ada expansion',amount_cents:12500,currency:'USD',probability:10,expected_close_date:'2026-12-31',status:'open',owner_identity_id:null,version:1,created_at:now,updated_at:now
     }],rowCount:1};

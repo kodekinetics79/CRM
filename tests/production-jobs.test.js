@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {createJobRepository} from '../server/production/jobRepository.js';
-import {runWorker} from '../server/production/worker.js';
+import {runWorker,createTenantIdCache} from '../server/production/worker.js';
 
 const clone=value=>structuredClone(value);
 const row=job=>({
@@ -21,9 +21,9 @@ function memoryPool(){
  const session={async query(sql,values=[]){
   if(sql.includes('/*job:enqueue*/')){
    const [tenantId,jobId,queue,kind,idempotencyKey,payload,availableAt,priority,maxAttempts,now]=values;
-   let job=findIdempotent(tenantId,idempotencyKey);
+   let job=findIdempotent(tenantId,idempotencyKey);const created=!job;
    if(!job){job={tenantId,jobId,queue,kind,idempotencyKey,payload:JSON.parse(payload),state:'ready',priority,availableAt:+new Date(availableAt),leaseOwner:null,leaseExpiresAt:null,attempts:0,maxAttempts,version:1,createdAt:+new Date(now),updatedAt:+new Date(now),completedAt:null};jobs.set(key(tenantId,jobId),job);}
-   return {rows:[row(job)],rowCount:1};
+   return {rows:[{...row(job),created}],rowCount:1};
   }
   if(sql.includes('/*job:sweep-exhausted*/')){
    const [tenantId,queue,now,reasonCode,limit]=values,instant=+new Date(now),exhausted=[...jobs.values()].filter(job=>job.tenantId===tenantId&&job.queue===queue&&job.state==='leased'&&job.leaseExpiresAt<=instant&&job.attempts>=job.maxAttempts).sort((a,b)=>a.leaseExpiresAt-b.leaseExpiresAt).slice(0,limit);
@@ -77,6 +77,7 @@ test('enqueue is idempotent per tenant while the same key remains valid in anoth
  const tenantA=randomUUID(),tenantB=randomUUID(),first=await repository.enqueue({tenantId:tenantA,kind:'email.send',idempotencyKey:'welcome-1',payload:{to:'a@example.invalid'}});
  const replay=await repository.enqueue({tenantId:tenantA,kind:'email.send',idempotencyKey:'welcome-1',payload:{to:'changed@example.invalid'}});
  const other=await repository.enqueue({tenantId:tenantB,kind:'email.send',idempotencyKey:'welcome-1',payload:{to:'b@example.invalid'}});
+ assert.equal(first.created,true);assert.equal(replay.created,false,'a reused idempotency key must be reported as not created');assert.equal(other.created,true);
  assert.equal(replay.jobId,first.jobId);assert.deepEqual(replay.payload,{to:'a@example.invalid'});assert.notEqual(other.jobId,first.jobId);assert.equal(db.jobs.size,2);
 });
 
@@ -177,12 +178,25 @@ test('abort racing a claim releases the lease without invoking its handler',asyn
  assert.equal(handled,0);assert.equal(released.jobId,job.jobId);
 });
 
-test('a polling failure drains already active handlers before the worker rejects',async()=>{
- const tenantA=randomUUID(),tenantB=randomUUID(),job={tenantId:tenantA,jobId:randomUUID(),kind:'slow',idempotencyKey:'slow-poll-failure',payload:{},version:2,attempts:1,maxAttempts:5,state:'leased',leaseOwner:'worker'};let release,started=false,finished=false,settled=false;
- const repository={async claim({tenantId}){if(tenantId===tenantA)return [job];throw new Error('poll failed');},async complete(){return {...job,state:'completed'};},async retry(){throw new Error('unexpected retry');}};
- const running=runWorker({repository,handlers:{slow:async()=>{started=true;await new Promise(resolve=>{release=resolve;});finished=true;}},signal:new AbortController().signal,concurrency:2,tenantIds:[tenantA,tenantB]}).then(()=>({error:null}),error=>({error})).finally(()=>{settled=true;});
- while(!started)await new Promise(resolve=>setImmediate(resolve));await new Promise(resolve=>setImmediate(resolve));assert.equal(settled,false);
- release();const outcome=await running;assert.match(outcome.error?.message??'',/poll failed/);assert.equal(finished,true);
+test('one tenant whose claim always fails is logged and backed off while other tenants keep draining',async()=>{
+ const bad=randomUUID(),good=randomUUID(),logs=[],controller=new AbortController();let goodClaims=0,badClaims=0,done=0;
+ const repository={async claim({tenantId}){if(tenantId===bad){badClaims++;throw Object.assign(new Error('poll failed'),{code:'ISOLATION'});}goodClaims++;return goodClaims<=3?[{tenantId:good,jobId:randomUUID(),kind:'work',idempotencyKey:`k${goodClaims}`,payload:{},version:2,attempts:1,maxAttempts:5,state:'leased',leaseOwner:'worker'}]:[];},async complete(job){if(++done===3)controller.abort();return {...job,state:'completed'};},async retry(){throw new Error('unexpected retry');}};
+ await runWorker({repository,handlers:{work:async()=>{}},signal:controller.signal,concurrency:1,tenantIds:[bad,good],log:entry=>logs.push(entry),pollIntervalMs:1,busyPollIntervalMs:1});
+ assert.equal(done,3);assert.equal(badClaims,1,'the failing tenant is skipped during its backoff');
+ assert.equal(logs.filter(entry=>entry.event==='worker_claim_failed'&&entry.tenantId===bad).length,1);
+});
+
+test('a failed tenant-list refresh serves the last good list instead of stopping the worker',async()=>{
+ let calls=0,time=0;const logs=[],list=createTenantIdCache(async()=>{if(++calls===2)throw new Error('control plane down');return ['t1'];},{ttlMs:10,now:()=>time,log:entry=>logs.push(entry)});
+ assert.deepEqual(await list(),['t1']);time=11;assert.deepEqual(await list(),['t1']);assert.equal(logs[0].event,'worker_tenant_list_stale');
+ await assert.rejects(()=>createTenantIdCache(async()=>{throw new Error('down at startup');},{log(){}})(),/down at startup/);
+});
+
+test('a job suppressed because its module is suspended is failed with a visible code, not completed',async()=>{
+ const tenantId=randomUUID(),controller=new AbortController(),job={tenantId,jobId:randomUUID(),kind:'work',idempotencyKey:'sus',payload:{},version:2,attempts:1,maxAttempts:5,state:'leased',leaseOwner:'worker'};let claims=0,retried=null;
+ const repository={async claim(){return claims++===0?[job]:[];},async complete(){throw new Error('must not complete a job that was not performed');},async retry(input){retried=input;controller.abort();return {...job,state:'retry_wait'};}};
+ await runWorker({repository,handlers:{work:async()=>({outcome:'suppressed',reason:'module_suspended'})},signal:controller.signal,concurrency:1,tenantIds:[tenantId]});
+ assert.equal(retried.errorCode,'MODULE_SUSPENDED');
 });
 
 test('shutdown after a final-attempt claim releases it without dead-lettering unstarted work',async()=>{

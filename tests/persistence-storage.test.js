@@ -18,7 +18,7 @@ const document=Buffer.from('%PDF-1.7\nSynthetic private evidence.\n');
 function store(overrides={}){
  return createPrivateObjectStore({
   backend:createMemoryObjectBackend(),
-  catalog:createMemoryObjectCatalog(),
+  catalog:createMemoryObjectCatalog({clock:overrides.clock}),
   residency:resolveResidency({databaseRegion:'us-east-1',storageRegion:'ca-central-1'}),
   encryptionKey:KEY,namespace:'release-a',
   ...overrides
@@ -296,4 +296,16 @@ test('a tampered archive, a wrong key, a wrong tenant and a non-empty target are
   await assert.rejects(()=>createTenantBackup({repository:source,encryptionKey:'too-short'}),/32-byte hex or base64 key/);
   await assert.rejects(()=>verifyRestore({restored:seeded()}),/needs a manifest or a live source/);
  }finally{source.close();}
+});
+
+test('private object storage refuses a catalogue from a different installation until custody is reconciled',async()=>{
+ const catalog=createMemoryObjectCatalog(),backend=createMemoryObjectBackend();
+ const original=store({catalog,backend});
+ const ref={tenantId:TENANT,objectId:'recovery-object',revision:1};
+ await original.put({...ref,bytes:document,contentType:'application/pdf'});
+ const replacement=store({catalog,backend,namespace:'release-b'});
+ await assert.rejects(()=>replacement.get(ref),error=>error.code===PERSISTENCE_CODES.VERIFICATION);
+ await assert.rejects(()=>replacement.requestDeletion(ref),error=>error.code===PERSISTENCE_CODES.VERIFICATION);
+ assert.equal((await original.get(ref)).bytes.toString(),document.toString());
+ assert.equal(backend.size(),1);
 });

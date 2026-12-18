@@ -1,3 +1,5 @@
+import {SYNTHETIC_FUNDRAISING,syntheticDashboardResponse,syntheticFundraisingResponse,syntheticReportResponse} from './syntheticFundraising.js';
+
 const clone=value=>structuredClone(value);
 const freeze=value=>{if(value&&typeof value==='object'){Object.freeze(value);for(const child of Object.values(value))freeze(child);}return value;};
 
@@ -9,7 +11,8 @@ export const SYNTHETIC_BASELINE=freeze({
  modules:[
   {code:'core',name:'Core CRM',state:'enabled',capabilities:{read:true,write:true,export:true}},
   {code:'sales',name:'Sales',state:'enabled',capabilities:{read:true,write:true,export:true}},
-  {code:'reporting',name:'Reporting',state:'enabled',capabilities:{read:true,write:true,export:true}}
+  {code:'reporting',name:'Reporting',state:'enabled',capabilities:{read:true,write:true,export:true}},
+  {code:'fundraising',name:'Fundraising',state:'enabled',capabilities:{read:true,write:false,export:false}}
  ],
  parties:[
   {partyId:'20000000-0000-4000-8000-000000000001',partyType:'organization',displayName:'Atlas Workshop (Synthetic)',status:'active',version:1},
@@ -22,6 +25,7 @@ export const SYNTHETIC_BASELINE=freeze({
   {stageId:'30000000-0000-4000-8000-000000000014',name:'Lost',kind:'lost',position:4,probability:0}
  ]}],
  opportunities:[{opportunityId:'40000000-0000-4000-8000-000000000001',partyId:'20000000-0000-4000-8000-000000000001',name:'Synthetic service renewal',stageId:'30000000-0000-4000-8000-000000000011',status:'open',amountCents:2400000,currency:'USD',version:1,expectedCloseDate:'2026-12-15'}],
+ fundraising:SYNTHETIC_FUNDRAISING,
  contacts:{},tasks:[],notes:[],subjectVersions:{},subjectOwners:{},
  timeline:{'20000000-0000-4000-8000-000000000001':[{kind:'activity',sourceId:'50000000-0000-4000-8000-000000000001',sourceVersion:1,summary:'Synthetic discovery meeting recorded',occurredAt:'2026-11-11T14:00:00.000Z'}]}
 });
@@ -73,12 +77,14 @@ export function createSyntheticEvaluationClient(){
   if(attachment&&verb==='POST')return ok({attachment:{linkId:uuid(sequence++),subjectId:attachment[1],version:1,...body}});
   const owner=path.match(/^\/crm\/subjects\/([^/]+)\/owner$/);
   if(owner&&verb==='PATCH'){const current=state.subjectVersions[owner[1]]||1;if(current!==body.expectedVersion)throw Object.assign(new Error('Owner changed.'),{status:409});state.subjectVersions[owner[1]]=current+1;state.subjectOwners[owner[1]]=body.newOwnerIdentityId;return ok({subject:{subjectId:owner[1],subjectType:'party',ownerIdentityId:body.newOwnerIdentityId,version:current+1}});}
-  if(path.startsWith('/crm/dashboard')){const dataset=new URLSearchParams(path.split('?')[1]).get('dataset')||'opportunities';return ok({dashboard:{dataset,total:dataset==='parties'?state.parties.length:state.opportunities.length}});}
-  if(path==='/crm/reports/execute')return ok({dataset:body?.definition?.dataset||'parties',rows:state.parties,truncated:false});
+  if(path.startsWith('/crm/dashboard')){const query=new URLSearchParams(path.split('?')[1]);return ok({dashboard:syntheticDashboardResponse(state,query.get('dataset')||'opportunities',query.get('from'),query.get('to'))});}
+  if(path==='/crm/reports/execute')return ok(syntheticReportResponse(state,body?.definition));
   if(path==='/crm/reports'&&verb==='POST')return ok({report:{reportId:uuid(sequence++),name:body.name,dataset:body.definition.dataset,version:1}});
   if(path==='/crm/exports')return 'displayName\r\nAtlas Workshop (Synthetic)\r\n';
   if(path==='/crm/imports/preview'&&verb==='POST')return ok({batch:{batchId:uuid(sequence++),version:1,sourceSha256:'synthetic-source-sha256',insertedCount:1,updatedCount:0,unchangedCount:0}});
   if(path.match(/^\/crm\/imports\/[^/]+\/commit$/)&&verb==='POST')return ok({batch:{status:'committed',version:2}});
+  const fundraising=path.match(/^\/fundraising(\/[^?]*)?(?:\?(.*))?$/);
+  if(fundraising)return ok(syntheticFundraisingResponse(state.fundraising,verb,fundraising[1]||'/',new URLSearchParams(fundraising[2]||'')));
   if(path==='/auth/logout')return ok({ok:true});
   throw Object.assign(new Error('Synthetic evaluation route is unavailable.'),{status:404,code:'NOT_FOUND'});
  }

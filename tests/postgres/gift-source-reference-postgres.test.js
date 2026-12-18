@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {createPostgresPool,openPostgresDatabase} from '../../server/persistence/postgresDatabase.js';
+import {createPostgresPool,openPostgresDatabase,postgresDatabaseExists} from '../../server/persistence/postgresDatabase.js';
 import {setDatabaseFactory} from '../../server/persistence/openDatabase.js';
 import {createApp} from '../../server/app.js';
 import {GIFT_SOURCE_REFERENCE_INDEX,RECORD_LOOKUP_INDEXES} from '../../server/recordLookups.js';
@@ -21,7 +21,7 @@ let pool;
 test.before(async()=>{
  try{pool=await createPostgresPool({url:URL,size:8,schemaPrefix:prefix});}
  catch(e){assert.fail(`The local PostgreSQL container is required at 127.0.0.1:57900: ${e.message}`);}
- setDatabaseFactory((p,options)=>openPostgresDatabase(pool,p,options));
+ setDatabaseFactory((p,options)=>openPostgresDatabase(pool,p,options),{exists:p=>postgresDatabaseExists(pool,p)});
 });
 test.after(async()=>{
  setDatabaseFactory(null);
@@ -34,7 +34,7 @@ test('the source-reference and lookup indexes are built on PostgreSQL from the s
  const f=await openWorkspace(t,path());
  assert.match(f.db.prepare('SELECT version() AS v').get().v,/^PostgreSQL/);
  const defs=Object.fromEntries(f.db.prepare('SELECT indexname,indexdef FROM pg_indexes WHERE schemaname=current_schema() AND tablename=?').all('records').map(r=>[r.indexname,r.indexdef]));
- assert.equal(defs[GIFT_SOURCE_REFERENCE_INDEX].replace(` ON ${f.db.schema}.records `,' ON records '),"CREATE UNIQUE INDEX records_gift_source_reference ON records USING btree ((((data)::jsonb ->> 'externalRef'::text))) WHERE ((collection = 'gifts'::text) AND (jsonb_typeof(((data)::jsonb -> 'externalRef'::text)) = 'string'::text) AND (((data)::jsonb ->> 'externalRef'::text) <> ''::text))");
+ assert.equal(defs[GIFT_SOURCE_REFERENCE_INDEX].replace(` ON ${f.db.schema}.records `,' ON records '),"CREATE UNIQUE INDEX records_gift_source_reference ON records USING btree (sqlite_json_extract((data)::jsonb, VARIADIC ARRAY['externalRef'::text])) WHERE ((collection = 'gifts'::text) AND (sqlite_json_sqltype((data)::jsonb, VARIADIC ARRAY['externalRef'::text]) = 'text'::text) AND (sqlite_json_extract((data)::jsonb, VARIADIC ARRAY['externalRef'::text]) <> ''::text))");
  for(const fields of Object.values(RECORD_LOOKUP_INDEXES))for(const name of Object.values(fields))assert.ok(defs[name],`${name} exists`);
 });
 

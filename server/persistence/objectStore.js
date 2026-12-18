@@ -13,7 +13,7 @@
 //     A failed upload leaves a "staged" row, never an object the application
 //     believes it can read.
 //   * Retention can be extended but never shortened. Deletion is a two-step
-//     state machine (active → deletion_requested → deleted) that refuses to run
+//     state machine (active → deletion_requested → deletion_confirming → deleted) that refuses to run
 //     under a legal hold or before the retention date.
 //   * Region and custody come from a residency configuration that defaults to
 //     the US/Canada profile required by Addendum 2 §1(a)(iv).
@@ -32,7 +32,7 @@ import {OBJECT_STORAGE_MAX_BYTES} from '../objectStorage.js';
 
 export const OBJECT_CONTENT_TYPES=Object.freeze(['application/pdf','image/png','image/jpeg','text/plain;charset=utf-8','text/csv;charset=utf-8']);
 export const OBJECT_MAX_BYTES=OBJECT_STORAGE_MAX_BYTES;
-export const OBJECT_STATES=Object.freeze(['staged','active','deletion_requested','deleted']);
+export const OBJECT_STATES=Object.freeze(['staged','active','deletion_requested','deletion_confirming','deleted']);
 export const ENCRYPTION_ALGORITHM='AES-256-GCM';
 
 const safePart=v=>typeof v==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(v);
@@ -102,12 +102,24 @@ export function createS3ObjectBackend({client,bucket}={}){
 // ---------------------------------------------------------------------------
 const catalogKey=meta=>`${meta.tenantId}/${meta.objectId}/${meta.revision}`;
 
-export function createMemoryObjectCatalog(){
+export function createMemoryObjectCatalog({clock=()=>new Date()}={}){
  const rows=new Map();
  return {
   kind:'memory',
   async insert(meta){if(rows.has(catalogKey(meta)))persistenceFail(PERSISTENCE_CODES.CONFLICT,`Object ${meta.objectId} revision ${meta.revision} already exists.`);rows.set(catalogKey(meta),{...meta});return {...meta};},
-  async update(ref,patch){const row=rows.get(catalogKey(ref));if(!row)persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'Object metadata was not found.');Object.assign(row,patch);return {...row};},
+  async update(ref,patch){
+   const row=rows.get(catalogKey(ref));if(!row)persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'Object metadata was not found.');
+   const confirmation=['deletion_confirming','deleted'].includes(patch.state)&&Object.keys(patch).every(key=>['state','deletedAt'].includes(key));
+   if(row.state==='deleted'){if(confirmation)return {...row};persistenceFail(PERSISTENCE_CODES.CONFLICT,'A deleted revision cannot change.');}
+   if((row.state==='deletion_confirming'||['deletion_confirming','deleted'].includes(patch.state))&&!confirmation)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Deletion confirmation is in progress; object metadata and protection cannot change.');
+   if(patch.state&&row.state!==patch.state){
+    const next={staged:'active',active:'deletion_requested',deletion_requested:'deletion_confirming',deletion_confirming:'deleted'};
+    if(next[row.state]!==patch.state)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Illegal object state transition.');
+    if(patch.state!=='active'&&(row.legalHold||patch.legalHold||row.retainUntil>clock().toISOString().slice(0,10)||patch.retainUntil>clock().toISOString().slice(0,10)))persistenceFail(PERSISTENCE_CODES.CONFLICT,'A revision under legal hold or inside its retention window cannot be deleted.');
+   }
+   if(patch.retainUntil&&row.retainUntil&&patch.retainUntil<row.retainUntil)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Retention can be extended but not shortened.');
+   Object.assign(row,patch);return {...row};
+  },
   async find(ref){const row=rows.get(catalogKey(ref));return row?{...row}:null;},
   async list({tenantId,state=null}={}){return [...rows.values()].filter(r=>r.tenantId===tenantId&&(!state||r.state===state)).map(r=>({...r}));}
  };
@@ -116,6 +128,7 @@ export function createMemoryObjectCatalog(){
 /** Catalogue backed by the migrated object_metadata table. */
 export function createPostgresObjectCatalog({pool,tenantId}){
  const tenant=assertTenantId(tenantId);
+ const requireScope=ref=>{if(assertTenantId(ref.tenantId)!==tenant)persistenceFail(PERSISTENCE_CODES.ISOLATION,'Object catalogue scope does not match the requested tenant.');};
  const COLUMNS='tenant_id,object_id,revision,object_key,provider,bucket,namespace,region,residency_profile,custody,content_type,size_bytes,sha256,ciphertext_sha256,encryption_algorithm,encryption_key_id,provider_version,state,legal_hold,retain_until,created_at,state_changed_at,deleted_at';
  const rowOf=row=>row&&({
   tenantId:row.tenant_id,objectId:row.object_id,revision:Number(row.revision),objectKey:row.object_key,provider:row.provider,bucket:row.bucket,namespace:row.namespace,
@@ -127,6 +140,7 @@ export function createPostgresObjectCatalog({pool,tenantId}){
  return {
   kind:'postgres',
   async insert(meta){
+   requireScope(meta);
    return pool.withTransaction(tenant,async session=>{
     try{
      const {rows}=await session.query(
@@ -141,21 +155,17 @@ export function createPostgresObjectCatalog({pool,tenantId}){
    });
   },
   async update(ref,patch){
+   requireScope(ref);
    return pool.withTransaction(tenant,async session=>{
-    const sets=[],values=[tenant,ref.objectId,ref.revision];
-    const push=(column,value,cast='')=>{values.push(value);sets.push(`${column}=$${values.length}${cast}`);};
-    if('state' in patch){push('state',patch.state);sets.push('state_changed_at=now()');}
-    if('providerVersion' in patch)push('provider_version',patch.providerVersion);
-    if('legalHold' in patch)push('legal_hold',patch.legalHold);
-    if('retainUntil' in patch)push('retain_until',patch.retainUntil,'::date');
-    if('deletedAt' in patch)push('deleted_at',patch.deletedAt,'::timestamptz');
-    if(!sets.length)persistenceFail(PERSISTENCE_CODES.INVALID,'An object metadata update requires at least one field.');
-    const {rows}=await session.query(`UPDATE object_metadata SET ${sets.join(',')} WHERE tenant_id=$1 AND object_id=$2 AND revision=$3 RETURNING ${COLUMNS}`,values);
+    // state, legal hold and retention can only change through the owner-controlled function, which enforces the lifecycle rules in SQL.
+    if(!['state','providerVersion','legalHold','retainUntil','deletedAt'].some(key=>patch[key]!==undefined))persistenceFail(PERSISTENCE_CODES.INVALID,'An object metadata update requires at least one field.');
+    const {rows}=await session.query(`/*object:lifecycle*/ SELECT ${COLUMNS} FROM wimblo_platform.object_lifecycle_update($1,$2,$3,$4,$5,$6,$7::date,$8::timestamptz)`,[tenant,ref.objectId,ref.revision,patch.state??null,patch.providerVersion??null,patch.legalHold??null,patch.retainUntil??null,patch.deletedAt??null]);
     if(!rows.length)persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'Object metadata was not found.');
     return rowOf(rows[0]);
    });
   },
   async find(ref){
+   requireScope(ref);
    return pool.withTenantSession(tenant,async session=>{
     const {rows}=await session.query(`SELECT ${COLUMNS} FROM object_metadata WHERE tenant_id=$1 AND object_id=$2 AND revision=$3`,[tenant,ref.objectId,ref.revision]);
     return rows.length?rowOf(rows[0]):null;
@@ -185,6 +195,13 @@ export function createPrivateObjectStore({backend,catalog,residency,encryptionKe
  const allowed=new Set(contentTypes);
 
  const objectKey=(tenantId,objectId,revision,attemptId)=>`namespaces/${namespace}/tenants/${tenantId}/objects/${objectId}/revisions/${revision}/${attemptId}`;
+ function assertCustody(meta,identity){
+  const prefix=objectKey(identity.tenantId,identity.objectId,identity.revision,'');
+  if(meta.tenantId!==identity.tenantId||meta.objectId!==identity.objectId||meta.revision!==identity.revision||
+   meta.namespace!==namespace||meta.provider!==backend.provider||meta.bucket!==(bucket||backend.bucket||'in-process')||
+   typeof meta.objectKey!=='string'||!meta.objectKey.startsWith(prefix)||!safePart(meta.objectKey.slice(prefix.length)))
+   persistenceFail(PERSISTENCE_CODES.VERIFICATION,'Stored object identity or provider custody does not match this installation.');
+ }
 
  function validateInput({tenantId,objectId,revision,bytes,contentType}){
   const tenant=assertTenantId(tenantId);
@@ -241,8 +258,10 @@ export function createPrivateObjectStore({backend,catalog,residency,encryptionKe
  }
 
  async function describe({tenantId,objectId,revision=1}){
-  const found=await catalog.find({tenantId:assertTenantId(tenantId),objectId,revision});
+  const identity={tenantId:assertTenantId(tenantId),objectId,revision};
+  const found=await catalog.find(identity);
   if(!found)persistenceFail(PERSISTENCE_CODES.NOT_FOUND,`Object ${objectId} revision ${revision} is not catalogued.`);
+  assertCustody(found,identity);
   return found;
  }
 
@@ -250,6 +269,7 @@ export function createPrivateObjectStore({backend,catalog,residency,encryptionKe
   const meta=await describe(ref);
   if(meta.state==='staged')persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'This revision was never confirmed as uploaded and is not readable.');
   if(meta.state==='deleted')persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'This revision has been deleted; only its metadata tombstone remains.');
+  if(meta.state==='deletion_confirming')persistenceFail(PERSISTENCE_CODES.CONFLICT,'Deletion confirmation is in progress; provider bytes may no longer exist.');
   const envelope=await backend.get(meta.objectKey,meta.providerVersion,commands);
   if(sha256(envelope)!==meta.ciphertextSha256)persistenceFail(PERSISTENCE_CODES.VERIFICATION,'Stored ciphertext checksum verification failed.');
   const content=decrypt(envelope);
@@ -262,6 +282,7 @@ export function createPrivateObjectStore({backend,catalog,residency,encryptionKe
  async function setLegalHold(ref,value){
   const meta=await describe(ref);
   if(meta.state==='deleted')persistenceFail(PERSISTENCE_CODES.CONFLICT,'A deleted revision cannot change its hold state.');
+  if(meta.state==='deletion_confirming')persistenceFail(PERSISTENCE_CODES.CONFLICT,'Deletion confirmation is in progress; a new hold cannot be recorded.');
   return catalog.update({tenantId:meta.tenantId,objectId:meta.objectId,revision:meta.revision},{legalHold:value===true});
  }
 
@@ -270,6 +291,7 @@ export function createPrivateObjectStore({backend,catalog,residency,encryptionKe
  async function setRetention(ref,retainUntil){
   if(!isDate(retainUntil))persistenceFail(PERSISTENCE_CODES.INVALID,'Retention dates are ISO calendar dates.');
   const meta=await describe(ref);
+  if(meta.state==='deletion_confirming')persistenceFail(PERSISTENCE_CODES.CONFLICT,'Deletion confirmation is in progress; retention cannot change.');
   if(meta.retainUntil&&retainUntil<meta.retainUntil)persistenceFail(PERSISTENCE_CODES.CONFLICT,`Retention can be extended but not shortened; ${meta.objectId} is retained until ${meta.retainUntil}.`);
   return catalog.update({tenantId:meta.tenantId,objectId:meta.objectId,revision:meta.revision},{retainUntil});
  }
@@ -285,10 +307,20 @@ export function createPrivateObjectStore({backend,catalog,residency,encryptionKe
 
  async function confirmDeletion(ref){
   const meta=await describe(ref);
-  if(meta.state!=='deletion_requested')persistenceFail(PERSISTENCE_CODES.CONFLICT,`Deletion must be requested before it is confirmed; ${meta.objectId} is ${meta.state}.`);
+  if(meta.state==='deleted')return meta;
+  if(!['deletion_requested','deletion_confirming'].includes(meta.state))persistenceFail(PERSISTENCE_CODES.CONFLICT,`Deletion must be requested before it is confirmed; ${meta.objectId} is ${meta.state}.`);
   if(meta.legalHold)persistenceFail(PERSISTENCE_CODES.CONFLICT,'A revision under legal hold cannot be deleted.');
-  await backend.remove(meta.objectKey,meta.providerVersion,commands);
-  return catalog.update({tenantId:meta.tenantId,objectId:meta.objectId,revision:meta.revision},{state:'deleted',deletedAt:clock().toISOString()});
+  if(meta.retainUntil&&meta.retainUntil>today())persistenceFail(PERSISTENCE_CODES.CONFLICT,`This revision is retained until ${meta.retainUntil}.`);
+  const identity={tenantId:meta.tenantId,objectId:meta.objectId,revision:meta.revision};
+  // The claim commits before external removal. All retries use the frozen provider reference returned by
+  // the authoritative catalogue, and an ambiguous provider or finalization failure leaves the claim intact.
+  const claimed=await catalog.update(identity,{state:'deletion_confirming'});
+  assertCustody(claimed,identity);
+  if(claimed.state==='deleted')return claimed;
+  if(claimed.state!=='deletion_confirming')persistenceFail(PERSISTENCE_CODES.CONFLICT,'Deletion confirmation could not be claimed.');
+  try{if(await backend.remove(claimed.objectKey,claimed.providerVersion,commands)!==true)throw new Error('Deletion was not acknowledged.');}
+  catch{persistenceFail(PERSISTENCE_CODES.UNAVAILABLE,'Private object deletion outcome could not be confirmed; retry this deletion confirmation.');}
+  return catalog.update(identity,{state:'deleted',deletedAt:clock().toISOString()});
  }
 
  return {

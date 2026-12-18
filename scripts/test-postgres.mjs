@@ -87,6 +87,11 @@ function runFile(file){
    const r={name,code,ms:Date.now()-started,tests:count(text,'tests'),pass:count(text,'pass'),fail:count(text,'fail'),skipped:count(text,'skipped'),cancelled:count(text,'cancelled'),todo:count(text,'todo'),peak:Math.max(0,...[...text.matchAll(/\[wimblo-pg\].*"peak":(\d+)/g)].map(m=>Number(m[1])))};
    // A process that died before its summary (for example the preload refusing) counts as one failure, never as nothing.
    if(r.tests===null){r.tests=1;r.pass=0;r.fail=1;r.skipped=r.cancelled=r.todo=0;r.crashed=true;}
+   // The runner is disposable in CI. Preserve the failure detail there as well as the local log.
+   if(r.fail||r.cancelled||code!==0){
+    const marker=text.lastIndexOf("✖ failing tests:");
+    console.error(`\n--- ${name} failure detail ---\n${(marker>=0?text.slice(marker):text).slice(-12000)}`);
+   }
    done(r);
   });
  });

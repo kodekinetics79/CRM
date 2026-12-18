@@ -30,6 +30,15 @@ test('worker runtime derives a heartbeat safely below the configured lease',asyn
  assert.ok(received.heartbeatIntervalMs<5_000);
 });
 
+test('worker runtime hands the configured idle poll interval to the polling loop and leaves the loop default when unset',async()=>{
+ const seen=[];
+ for(const limits of [{jobConcurrency:1,jobIdlePollMs:30_000},{jobConcurrency:1}]){
+  const runtime=await startWorkerRuntime({config:{processRole:'worker',limits},repository:{},handlers:{},tenantIds:[],signal:AbortSignal.abort(),run:async options=>{seen.push(options.pollIntervalMs);}});
+  await runtime.close();
+ }
+ assert.deepEqual(seen,[30_000,undefined]);
+});
+
 test('worker runtime refuses lease edges that cannot satisfy the production heartbeat contract',async()=>{
  for(const jobLeaseMs of [4_999,300_001,1.5,Number.NaN]){
   let polled=0;

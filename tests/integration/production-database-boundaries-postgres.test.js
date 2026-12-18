@@ -11,6 +11,10 @@ import {
   controlPlaneRoleGrants,
   createPostgresPool,
   createPostgresRepository,
+  createPostgresObjectCatalog,
+  createPrivateObjectStore,
+  createMemoryObjectBackend,
+  resolveResidency,
   createTenantBackup,
   restoreTenantBackup,
   verifyRestore
@@ -109,7 +113,7 @@ test('bypassing migration owner upgrades populated schemas while runtime roles r
     });
 
     await fixture.owner.withAdminSession(session=>applyMigrations(session));
-    assert.equal(SCHEMA_VERSION,18);
+    assert.equal(SCHEMA_VERSION,23);
     const lifecycle=await fixture.owner.withAdminSession(session=>session.query('SELECT status,lifecycle_version FROM tenants WHERE tenant_id=$1',[closedTenant]));
     assert.deepEqual(lifecycle.rows[0],{status:'closed',lifecycle_version:2});
     const backfill=await fixture.owner.withAdminSession(session=>session.query('SELECT subject_type,party_id::text FROM crm_subjects WHERE tenant_id=$1 AND subject_id=$2',[activeTenant,partyId]));
@@ -119,7 +123,7 @@ test('bypassing migration owner upgrades populated schemas while runtime roles r
     for(const sql of controlPlaneRoleGrants(fixture.controlRole))await fixture.owner.withAdminSession(session=>session.query(sql));
     const tenantPool=fixture.makeTenantPool(),controlPool=fixture.makeControlPool();
     const certified=await certifyProductionPools({tenantPool,controlPool});
-    assert.equal(certified.schemaVersion,18);
+    assert.equal(certified.schemaVersion,23);
 
     const state=await controlPool.withAdminSession(session=>session.query('SELECT status,lifecycle_version FROM wimblo_platform.tenant_state($1)',[closedTenant]));
     assert.deepEqual(state.rows[0],{status:'closed',lifecycle_version:2});
@@ -189,14 +193,16 @@ const CRM_RECOVERY_TABLES=Object.freeze([
  'parties','people','organizations','contact_points','relationships','party_events',
  'pipelines','pipeline_stages','leads','opportunities','opportunity_stage_events',
  'crm_subjects','crm_activities','crm_tasks','crm_task_events','crm_notes','crm_note_revisions','crm_attachment_links','crm_ownership_events',
- 'crm_saved_reports','crm_import_batches','crm_import_source_mappings'
+ 'crm_saved_reports','crm_import_batches','crm_import_source_mappings',
+ 'fundraising_settings','fundraising_receipt_profiles','fundraising_receipt_counters','fundraising_campaigns','fundraising_designations',
+ 'fundraising_pledges','fundraising_gifts','fundraising_gift_allocations','fundraising_receipts','fundraising_events'
 ]);
 const EXCLUDED_RECOVERY_TABLES=Object.freeze([
  'tenants','records','users','settings','audit_entries','gift_ledger','gift_allocations',
  'wimblo_platform.global_identities','wimblo_platform.memberships','wimblo_platform.module_catalog','wimblo_platform.control_audit'
 ]);
 
-test('tenant logical backup restores and verifies every production CRM and foundation table',async()=>{
+test('tenant logical backup restores and verifies every production CRM, fundraising and foundation table',async()=>{
  const source=await disposableDatabase({bypassRls:true}),target=await disposableDatabase({bypassRls:true});
  try{
   await source.owner.withAdminSession(session=>applyMigrations(session));
@@ -221,8 +227,15 @@ test('tenant logical backup restores and verifies every production CRM and found
    {kind:'null',payload:null}
   ].map(item=>({...item,jobId:randomUUID()}));
   const jobId=jobPayloadCases[0].jobId;
-  const sourceRepository=await createPostgresRepository({pool:sourcePool,tenantId,tenant:{name:'CRM recovery source'}});
-  const targetRepository=await createPostgresRepository({pool:targetPool,tenantId,tenant:{name:'CRM recovery target'}});
+  const parentDesignationId='f0000000-0000-4000-8000-000000000001',childDesignationId='10000000-0000-4000-8000-000000000002';
+  const campaignId=randomUUID(),pledgeId=randomUUID(),giftId=randomUUID(),receiptId='f0000000-0000-4000-8000-000000000003',replacementId='10000000-0000-4000-8000-000000000004';
+  const receiptSnapshot={amount:{cents:12500,currency:'USD'},allocations:[{designationId:childDesignationId,cents:12500}]};
+  // Tenant registration is an operator action; runtime repositories may only open existing tenants.
+  for(const fixture of [source,target])await fixture.owner.withAdminSession(session=>session.query(
+   "INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'CRM recovery fixture','north-america','us-east-1','us-east-1')",[tenantId]));
+  await assert.rejects(()=>createPostgresRepository({pool:sourcePool,tenantId:randomUUID()}),/tenant has not been provisioned/i);
+  const sourceRepository=await createPostgresRepository({pool:sourcePool,tenantId});
+  const targetRepository=await createPostgresRepository({pool:targetPool,tenantId});
   await source.owner.withAdminSession(async session=>{
    await session.query("INSERT INTO wimblo_platform.global_identities(identity_id,normalized_email,display_name,password_hash) VALUES($1,$2,'Recovery owner','x')",[identityId,`recovery-${source.database}@example.invalid`]);
    await session.query("INSERT INTO wimblo_platform.memberships(membership_id,tenant_id,identity_id,role,status) VALUES($1,$2,$3,'owner','active')",[randomUUID(),tenantId,identityId]);
@@ -238,6 +251,18 @@ test('tenant logical backup restores and verifies every production CRM and found
    await session.query("INSERT INTO crm_subjects(tenant_id,subject_id,subject_type,party_id,owner_identity_id) VALUES($1,$2,'party',$2,$3)",[tenantId,partyId,identityId]);
    await session.query("INSERT INTO crm_tasks(tenant_id,task_id,subject_id,title,owner_identity_id) VALUES($1,$2,$3,'JSON restore task',$4)",[tenantId,taskId,partyId,identityId]);
    await session.query("INSERT INTO crm_saved_reports(tenant_id,report_id,name,dataset,definition,owner_identity_id) VALUES($1,$2,'JSON restore report','parties',$3::jsonb,$4)",[tenantId,reportId,JSON.stringify({columns:['displayName'],filters:{active:true}}),identityId]);
+   await session.query("INSERT INTO fundraising_settings(tenant_id,base_currency) VALUES($1,'USD')",[tenantId]);
+   await session.query("INSERT INTO fundraising_receipt_profiles(tenant_id,profile_version,organization_name,address,tax_identifier,signature_label,approved_by_identity_id) VALUES($1,1,'Fixture charity','Fixture address','fixture-tax','Secretary',$2)",[tenantId,identityId]);
+   await session.query("INSERT INTO fundraising_receipt_counters(tenant_id,next_number) VALUES($1,3)",[tenantId]);
+   await session.query("INSERT INTO fundraising_campaigns(tenant_id,campaign_id,name,campaign_type,currency) VALUES($1,$2,'Fixture campaign','annual','USD')",[tenantId,campaignId]);
+   await session.query("INSERT INTO fundraising_designations(tenant_id,designation_id,name) VALUES($1,$2,'Parent')",[tenantId,parentDesignationId]);
+   await session.query("INSERT INTO fundraising_designations(tenant_id,designation_id,name,parent_designation_id) VALUES($1,$2,'Child',$3)",[tenantId,childDesignationId,parentDesignationId]);
+   await session.query("INSERT INTO fundraising_pledges(tenant_id,pledge_id,party_id,name,amount_cents,currency,start_date,installments,frequency,designation_id,campaign_id,created_by_identity_id) VALUES($1,$2,$3,'Recovered pledge',25000,'USD','2026-10-01',2,'monthly',$4,$5,$6)",[tenantId,pledgeId,partyId,childDesignationId,campaignId,identityId]);
+   await session.query("INSERT INTO fundraising_gifts(tenant_id,gift_id,party_id,gift_date,amount_cents,currency,gift_type,payment_method,pledge_id,campaign_id,recorded_by_identity_id) VALUES($1,$2,$3,'2026-10-01',12500,'USD','cash','check',$4,$5,$6)",[tenantId,giftId,partyId,pledgeId,campaignId,identityId]);
+   await session.query("INSERT INTO fundraising_gift_allocations(tenant_id,gift_id,designation_id,amount_cents,currency) VALUES($1,$2,$3,12500,'USD')",[tenantId,giftId,childDesignationId]);
+   await session.query("INSERT INTO fundraising_receipts(tenant_id,receipt_id,gift_id,party_id,status,receipt_number,profile_version,snapshot,snapshot_sha256,monetary_cents,currency,issue_date,issue_channel,printed,hand_signed,void_reason,prepared_by_identity_id,issued_by_identity_id,voided_by_identity_id) VALUES($1,$2,$3,$4,'voided','R-1',1,$5::jsonb,$6,12500,'USD','2026-10-03','print',true,true,'Corrected',$7,$7,$7)",[tenantId,receiptId,giftId,partyId,JSON.stringify(receiptSnapshot),'a'.repeat(64),identityId]);
+   await session.query("INSERT INTO fundraising_receipts(tenant_id,receipt_id,gift_id,party_id,status,receipt_number,profile_version,snapshot,snapshot_sha256,monetary_cents,currency,issue_date,issue_channel,printed,hand_signed,prior_receipt_id,reissue_reason,prepared_by_identity_id,issued_by_identity_id) VALUES($1,$2,$3,$4,'issued','R-2',1,$5::jsonb,$6,12500,'USD','2026-10-03','print',true,true,$7,'Corrected',$8,$8)",[tenantId,replacementId,giftId,partyId,JSON.stringify(receiptSnapshot),'a'.repeat(64),receiptId,identityId]);
+   await session.query("INSERT INTO fundraising_events(tenant_id,event_id,target_type,target_id,action,actor_identity_id,details) VALUES($1,$2,'receipt',$3,'issued',$4,$5::jsonb)",[tenantId,randomUUID(),replacementId,identityId,JSON.stringify({receipt:receiptSnapshot})]);
    await session.query("INSERT INTO wimblo_platform.tenant_modules(tenant_id,module_key,state,enabled_at) VALUES($1,'core','enabled',now())",[tenantId]);
    await session.query("INSERT INTO wimblo_platform.module_events(tenant_id,event_id,module_key,event_type,actor_identity_id,details) VALUES($1,$2,'core','enabled',$3,'{\"reason\":\"recovery\"}')",[tenantId,moduleEventId,identityId]);
    for(const item of jsonVariants){
@@ -260,6 +285,10 @@ test('tenant logical backup restores and verifies every production CRM and found
   for(const table of TENANT_FOUNDATION_TABLES)assert.ok(Object.hasOwn(backup.manifest.digest.tenantData,table),`${table} is absent from the backup manifest`);
   for(const table of EXCLUDED_RECOVERY_TABLES)assert.equal(Object.hasOwn(backup.manifest.digest.tenantData,table),false,`${table} crossed its explicit backup boundary`);
   assert.equal(backup.manifest.digest.tenantData.parties.count,1);
+  for(const table of CRM_RECOVERY_TABLES.filter(table=>table.startsWith('fundraising_')))assert.equal(backup.manifest.digest.tenantData[table].count,['fundraising_designations','fundraising_receipts'].includes(table)?2:1,table);
+  const sourceDump=await sourceRepository.exportTenant();
+  assert.equal(sourceDump.tenantData.fundraising_designations[0].designation_id,childDesignationId,'fixture must canonically order child before parent');
+  assert.equal(sourceDump.tenantData.fundraising_receipts[0].receipt_id,replacementId,'fixture must canonically order replacement before prior');
   for(const table of TENANT_FOUNDATION_TABLES){
    const expected=table==='wimblo_platform.durable_jobs'?jobPayloadCases.length:['wimblo_platform.tenant_modules','wimblo_platform.module_events'].includes(table)?jsonVariants.length+1:1;
    assert.equal(backup.manifest.digest.tenantData[table].count,expected,`${table} source rows were not captured`);
@@ -326,4 +355,153 @@ test('tenant logical backup restores and verifies every production CRM and found
  }finally{
   await Promise.all([source.cleanup(),target.cleanup()]);
  }
+});
+
+// Real PostgreSQL lifecycle authority; the in-memory provider isolates deletion ordering
+// from infrastructure. The CI verifier separately runs the same lifecycle on real S3.
+test('database retention authority rejects future app clocks and preserves provider bytes if retention is extended after a deletion request',{timeout:20_000},async()=>{
+ const fixture=await disposableDatabase({bypassRls:true});
+ try{
+  const tenantId=randomUUID();
+  await fixture.owner.withAdminSession(async session=>{
+   await applyMigrations(session);
+   for(const sql of applicationRoleGrants(fixture.tenantRole))await session.query(sql);
+   await session.query("INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'Object lifecycle verification','north-america','us-east-1','us-east-1')",[tenantId]);
+  });
+  const tenantPool=fixture.makeTenantPool();
+  const {rows:[dates]}=await tenantPool.withTenantSession(tenantId,session=>session.query("SELECT to_char(current_date-2,'YYYY-MM-DD') AS expired,to_char(current_date+2,'YYYY-MM-DD') AS retained,to_char(current_date+4,'YYYY-MM-DD') AS future"));
+  const backend=createMemoryObjectBackend(),catalog=createPostgresObjectCatalog({pool:tenantPool,tenantId});
+  const options={backend,catalog,residency:resolveResidency({databaseRegion:'us-east-1',storageRegion:'us-east-1'}),encryptionKey:'a'.repeat(64),namespace:'boundary'};
+  const store=createPrivateObjectStore(options),future=createPrivateObjectStore({...options,clock:()=>new Date(`${dates.future}T00:00:00.000Z`)});
+  const retained={tenantId,objectId:'retained-document',revision:1},expired={tenantId,objectId:'expired-document',revision:1};
+  const bytes=Buffer.from('%PDF-1.7\nSynthetic document');
+  await store.put({...retained,bytes,contentType:'application/pdf',retainUntil:dates.retained});
+  await assert.rejects(()=>future.requestDeletion(retained),error=>error.code===PERSISTENCE_CODES.INVALID&&error.detail?.pgCode==='23514'&&/inside its retention window/.test(error.message));
+  assert.equal((await store.describe(retained)).state,'active');
+  assert.deepEqual((await store.get(retained)).bytes,bytes);
+
+  await store.put({...expired,bytes,contentType:'application/pdf',retainUntil:dates.expired});
+  await store.requestDeletion(expired);
+  await store.setRetention(expired,dates.retained);
+  await assert.rejects(()=>future.confirmDeletion(expired),/retention window|retained until/);
+  assert.equal((await store.describe(expired)).state,'deletion_requested');
+  assert.deepEqual((await store.get(expired)).bytes,bytes,'refused deletion must retain the provider bytes');
+
+  // A hold transaction winning the row lock before confirmation must prevent removal,
+  // even if the application describe observed the earlier unheld snapshot.
+  const held={tenantId,objectId:'concurrent-hold',revision:1};
+  await store.put({...held,bytes,contentType:'application/pdf',retainUntil:dates.expired});
+  await store.requestDeletion(held);
+  let holdReady,releaseHold,claimReady;
+  const locked=new Promise(resolve=>{holdReady=resolve;}),holdGate=new Promise(resolve=>{releaseHold=resolve;}),claiming=new Promise(resolve=>{claimReady=resolve;});
+  const holdTransaction=tenantPool.withTransaction(tenantId,async session=>{
+   await session.query("SELECT state FROM wimblo_platform.object_lifecycle_update($1,$2,1,NULL,NULL,true,NULL,NULL)",[tenantId,held.objectId]);
+   holdReady();await holdGate;
+  });
+  holdTransaction.catch(()=>{});
+  let confirmation;
+  try{
+   await Promise.race([locked,holdTransaction.then(()=>{throw new Error('Hold transaction ended before claiming its lock');})]);
+   const contender=createPrivateObjectStore({...options,catalog:{...catalog,update(ref,patch){if(patch.state==='deletion_confirming')claimReady();return catalog.update(ref,patch);}}});
+   confirmation=contender.confirmDeletion(held);confirmation.catch(()=>{});
+   await Promise.race([claiming,confirmation.then(()=>{throw new Error('Confirmation completed before the protection lock');})]);
+  }finally{releaseHold();await holdTransaction;}
+  await assert.rejects(confirmation,/legal hold/);
+  assert.equal((await store.describe(held)).legalHold,true);
+  assert.deepEqual((await store.get(held)).bytes,bytes,'the winning legal hold preserved provider bytes');
+ }finally{await fixture.cleanup();}
+});
+
+test('provider deletion has a durable exclusive protection fence and exact retry after ambiguous removal and finalization failure',{timeout:20_000},async()=>{
+ const fixture=await disposableDatabase({bypassRls:true});
+ let releaseRemoval,pending,target;
+ try{
+  const tenantId=randomUUID();
+  await fixture.owner.withAdminSession(async session=>{
+   await applyMigrations(session);
+   for(const sql of applicationRoleGrants(fixture.tenantRole))await session.query(sql);
+   await session.query("INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'Object deletion race','north-america','us-east-1','us-east-1')",[tenantId]);
+  });
+  const tenantPool=fixture.makeTenantPool();
+  const {rows:[dates]}=await tenantPool.withTenantSession(tenantId,session=>session.query("SELECT to_char(current_date-2,'YYYY-MM-DD') AS expired,to_char(current_date+2,'YYYY-MM-DD') AS retained"));
+  const memory=createMemoryObjectBackend(),catalog=createPostgresObjectCatalog({pool:tenantPool,tenantId});
+  let enteredRemoval;const entered=new Promise(resolve=>{enteredRemoval=resolve;});
+  const gate=new Promise(resolve=>{releaseRemoval=resolve;});
+  const removals=[];
+  const backend={...memory,async remove(key,version){
+   removals.push([key,version]);
+   if(removals.length===1){enteredRemoval();await gate;await memory.remove(key,version);throw new Error('simulated ambiguous provider completion');}
+   return memory.remove(key,version);
+  }};
+  let failFinalization=true;
+  const retryCatalog={...catalog,async update(ref,patch){
+   if(patch.state==='deleted'&&failFinalization){failFinalization=false;throw new Error('simulated database finalization outage');}
+   return catalog.update(ref,patch);
+  }};
+  const options={backend,catalog:retryCatalog,residency:resolveResidency({databaseRegion:'us-east-1',storageRegion:'us-east-1'}),encryptionKey:'a'.repeat(64),namespace:'boundary'};
+  const store=createPrivateObjectStore(options),competitor=createPrivateObjectStore({...options,catalog});
+  const ref={tenantId,objectId:'race-document',revision:1};
+  const bytes=Buffer.from('%PDF-1.7\nSynthetic document');
+  const object=await store.put({...ref,bytes,contentType:'application/pdf',retainUntil:dates.expired});
+  await store.requestDeletion(ref);
+  await assert.rejects(()=>catalog.update(ref,{state:'deleted',deletedAt:new Date().toISOString()}),/Illegal object state transition/);
+  pending=store.confirmDeletion(ref);pending.catch(()=>{});
+  await Promise.race([entered,pending.then(()=>{throw new Error('Confirmation completed without calling the provider');})]);
+  assert.equal((await competitor.describe(ref)).state,'deletion_confirming');
+  await assert.rejects(()=>competitor.setLegalHold(ref,true),/confirming|confirmation/);
+  await assert.rejects(()=>competitor.setRetention(ref,dates.retained),/confirming|confirmation/);
+  await assert.rejects(()=>tenantPool.withTenantSession(tenantId,session=>session.query("UPDATE object_metadata SET provider_version='changed' WHERE object_id=$1",[ref.objectId])),/confirming|confirmation/);
+  await assert.rejects(()=>competitor.get(ref),/confirming|confirmation/);
+  releaseRemoval();
+  await assert.rejects(pending,error=>error.code===PERSISTENCE_CODES.UNAVAILABLE);
+  assert.equal((await competitor.describe(ref)).state,'deletion_confirming');
+  assert.equal(memory.size(),0,'provider removal may already have succeeded');
+  // A logical recovery retains the pending custody state and exact reference, but is not an authorization
+  // to activate a provider or automatically repeat an external operation.
+  target=await disposableDatabase({bypassRls:true});
+  await target.owner.withAdminSession(async session=>{
+   await applyMigrations(session);
+   for(const sql of applicationRoleGrants(target.tenantRole))await session.query(sql);
+   await session.query("INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'Recovered deletion confirmation','north-america','us-east-1','us-east-1')",[tenantId]);
+  });
+  const sourceRepository=await createPostgresRepository({pool:tenantPool,tenantId});
+  const backup=await createTenantBackup({repository:sourceRepository,encryptionKey:'d'.repeat(64)});
+  assert.equal(backup.manifest.digest.tenantData.object_metadata.count,1);
+  const restoredPool=target.makeTenantPool();
+  const restored=await restoreTenantBackup({archive:backup.archive,encryptionKey:'d'.repeat(64),expectedTenantId:tenantId,closeTarget:false,createTargetRepository:()=>createPostgresRepository({pool:restoredPool,tenantId})});
+  try{
+   assert.equal((await verifyRestore({restored:restored.repository,manifest:backup.manifest})).verified,true);
+   const recoveredStore=createPrivateObjectStore({...options,catalog:createPostgresObjectCatalog({pool:restoredPool,tenantId})});
+   assert.deepEqual(await recoveredStore.describe(ref),await store.describe(ref),'the unresolved deletion claim is restored exactly');
+   await assert.rejects(()=>recoveredStore.get(ref),/confirmation/);
+   await assert.rejects(()=>recoveredStore.setLegalHold(ref,true),/confirmation/);
+   assert.equal(removals.length,1,'logical recovery does not automatically invoke the provider');
+  }finally{await restored.repository.close();}
+  await assert.rejects(()=>store.confirmDeletion(ref),/simulated database finalization outage/);
+  assert.equal((await competitor.describe(ref)).state,'deletion_confirming');
+  const deleted=await store.confirmDeletion(ref);
+  assert.equal(deleted.state,'deleted');assert.ok(deleted.deletedAt);
+  assert.deepEqual(removals,Array.from({length:3},()=>[object.objectKey,object.providerVersion]),'every attempt targets exactly the originally claimed provider key and version');
+  assert.deepEqual(await competitor.confirmDeletion(ref),deleted,'terminal replay returns the existing receipt without another provider operation');
+  assert.equal(removals.length,3);
+ }finally{releaseRemoval?.();if(pending)await pending.catch(()=>{});await Promise.all([fixture.cleanup(),target?.cleanup()]);}
+});
+
+test('migration 23 expands a populated version 22 catalogue without changing existing object custody rows',async()=>{
+ const fixture=await disposableDatabase({bypassRls:true});
+ try{
+  const tenantId=randomUUID();
+  await fixture.owner.withAdminSession(async session=>{
+   await applyMigrations(session,{list:MIGRATIONS.slice(0,22)});
+   await session.query("INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'Object lifecycle upgrade','north-america','us-east-1','us-east-1')",[tenantId]);
+   await session.query(`INSERT INTO object_metadata(tenant_id,object_id,revision,object_key,provider,bucket,namespace,region,residency_profile,custody,content_type,size_bytes,sha256,ciphertext_sha256,encryption_algorithm,encryption_key_id,state,provider_version,legal_hold,retain_until,deleted_at)
+    SELECT $1,state,1,'key/'||state,'memory','private','fixture','us-east-1','us-ca','application-managed-key','application/pdf',5,$2,$2,'AES-256-GCM','fixture',state,'version-'||state,state='active',CASE WHEN state='active' THEN current_date+2 ELSE current_date-2 END,CASE WHEN state='deleted' THEN now() ELSE NULL END
+    FROM unnest(ARRAY['staged','active','deletion_requested','deleted']) AS state`,[tenantId,'a'.repeat(64)]);
+  });
+  const snapshot=()=>fixture.owner.withAdminSession(session=>session.query('SELECT to_jsonb(o) AS row FROM object_metadata o ORDER BY object_id')).then(result=>result.rows);
+  const before=await snapshot();
+  const result=await fixture.owner.withAdminSession(session=>applyMigrations(session,{list:MIGRATIONS.slice(0,23)}));
+  assert.deepEqual(result.applied.map(entry=>entry.version),[23]);
+  assert.deepEqual(await snapshot(),before,'migration preserves every existing metadata field and lifecycle state');
+ }finally{await fixture.cleanup();}
 });
