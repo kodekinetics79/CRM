@@ -42,10 +42,10 @@ function createRateLimit({clock,limit=10,windowMs=5*60_000,maxKeys=10_000,keyFor
  return (req,res,next)=>{
   const time=nowMs(clock),key=String(keyFor(req));let bucket=buckets.get(key);
   if(bucket?.resetAt<=time){buckets.delete(key);bucket=null;}
-  if(!bucket){for(const [candidate,value] of buckets)if(value.resetAt<=time)buckets.delete(candidate);if(buckets.size>=maxKeys){if(rejectAtCapacity){res.setHeader('RateLimit-Limit',String(limit));res.setHeader('RateLimit-Remaining','0');res.setHeader('RateLimit-Reset',String(Math.ceil((time+windowMs)/1000)));res.setHeader('Retry-After',String(Math.max(1,Math.ceil(windowMs/1000))));return res.status(429).json({error:'Too many authentication attempts.',code:'RATE_LIMITED'});}buckets.delete(buckets.keys().next().value);}bucket={count:0,resetAt:time+windowMs};buckets.set(key,bucket);}
+  if(!bucket){for(const [candidate,value] of buckets)if(value.resetAt<=time)buckets.delete(candidate);if(buckets.size>=maxKeys){if(rejectAtCapacity){res.setHeader('RateLimit-Limit',String(limit));res.setHeader('RateLimit-Remaining','0');res.setHeader('RateLimit-Reset',String(Math.ceil((time+windowMs)/1000)));res.setHeader('Retry-After',String(Math.max(1,Math.ceil(windowMs/1000))));return res.status(429).json({error:'Too many requests. Please try again shortly.',code:'RATE_LIMITED'});}buckets.delete(buckets.keys().next().value);}bucket={count:0,resetAt:time+windowMs};buckets.set(key,bucket);}
   bucket.count++;
   res.setHeader('RateLimit-Limit',String(limit));res.setHeader('RateLimit-Remaining',String(Math.max(0,limit-bucket.count)));res.setHeader('RateLimit-Reset',String(Math.ceil(bucket.resetAt/1000)));
-  if(bucket.count>limit){res.setHeader('Retry-After',String(Math.max(1,Math.ceil((bucket.resetAt-time)/1000))));return res.status(429).json({error:'Too many authentication attempts.',code:'RATE_LIMITED'});}
+  if(bucket.count>limit){res.setHeader('Retry-After',String(Math.max(1,Math.ceil((bucket.resetAt-time)/1000))));return res.status(429).json({error:'Too many requests. Please try again shortly.',code:'RATE_LIMITED'});}
   next();
  };
 }

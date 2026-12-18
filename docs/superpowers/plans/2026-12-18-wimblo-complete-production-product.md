@@ -58,8 +58,9 @@ The supervisor's section 4.1 review identified these remaining scope items; they
 - [ ] Transactional duplicate review/merge with retained lineage.
 - [x] Private document upload, revisions, authorized downloads, access scope and retention UI: verified locally with PostgreSQL/MinIO, populated recovery and desktop/mobile journeys. Hosted provider acceptance remains open.
 - [x] Saved-task editing, reassignment, due/reminder dates and clearing, status transitions and conflict recovery: local desktop/mobile and durable-job evidence.
-- [ ] Complete task creation options and scheduled report preparation; deployed reminder acceptance remains open.
-- [ ] Configurable CSV column mapping; current source-key mapping uses a fixed people template.
+- [x] Task creation details, owner, due/reminder dates and explicit recovery for uncertain requests: locally verified persisted version-1 tasks/jobs, identical-ID retry after a checked absence, independent draft ownership, viewer denial and desktop/mobile accessibility. Reminder delivery and deployed acceptance remain separate.
+- [ ] Scheduled report preparation; deployed reminder acceptance remains open.
+- [x] Configurable four-field people CSV column mapping: original file bytes, reviewed conflicts, replay, default-template compatibility and tenant/role isolation verified with real PostgreSQL and desktop/mobile browser journeys. Organization/custom-field imports remain outside this increment.
 - [ ] Custom fields, tags, lists, saved record views and reviewed bulk actions.
 - [ ] User/access administration, teams, configurable permissions, enrollment/recovery and lifecycle browser coverage.
 - [ ] General audit viewer, workspace settings, branding and locale/currency/time-zone editing and use.
@@ -67,7 +68,7 @@ The supervisor's section 4.1 review identified these remaining scope items; they
 - [ ] Reconcile Sales-owned pipeline configuration/forecast, catalog/proposal/commitment and enabled transaction requirements with universal Core scope.
 - [ ] Verify each complete module at its deployed revision and record provider/customer acceptance separately.
 
-Current continuation adds migration 30 for private documents, encrypted exact-version storage, scan/quarantine, revision access and retention, plus saved-task editing and typed relationship lifecycle. Tests exercise real disposable PostgreSQL and MinIO; the browser scanner is explicitly synthetic, with a separate actual ClamAV clean/EICAR smoke. No hosted scanner-signature freshness or provider acceptance is implied. Core as a whole remains open; no other module is promoted by this increment. Next bounded Core slices are configurable CSV column mapping and duplicate review/merge. Published migrations 1–29 remain unchanged; reconcile all unshipped module migration reservations after Core migration 30 before integrating them.
+Commit `6b9aceea957bbba0d53a3c7fd0ee2717f86336ac` published migration 30 for private documents, encrypted exact-version storage, scan/quarantine, revision access and retention, plus saved-task editing and typed relationship lifecycle. Its GitHub Actions run `50335190758` passed. Tests exercise real disposable PostgreSQL and MinIO; the browser scanner is explicitly synthetic, with a separate actual ClamAV clean/EICAR smoke. No hosted scanner-signature freshness or provider acceptance is implied. The next increment adds configurable people CSV mapping and task creation options; implementation and local acceptance remain distinct from its future commit/CI. Core as a whole remains open; no other module is promoted. Duplicate review/merge is the next bounded Core workflow under investigation. Published migrations 1–30 remain unchanged; reconcile all unshipped module migration reservations after Core migration 30 before integrating them.
 
 Catalog availability, local checks, CI, main publication, deployment and customer acceptance are separate states. Do not turn this checklist into an inferred completion percentage or close missing workflows from a narrow passing test.
 

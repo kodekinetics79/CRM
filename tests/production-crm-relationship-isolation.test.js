@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import * as taskDates from '../src/production/taskDateTime.js';
 import {transformSync} from 'esbuild';
 import React from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
@@ -11,7 +12,7 @@ function harness(path){
  let index=0,state=[],effects=[],cleanups=[];
  const mock={...React,useState(initial){const i=index++;if(!(i in state))state[i]=typeof initial==='function'?initial():initial;return [state[i],value=>state[i]=typeof value==='function'?value(state[i]):value];},useRef(initial){const i=index++;return state[i]??=({current:initial});},useEffect(fn){index++;effects.push(fn);}};
  const module={exports:{}},code=transformSync(readFileSync(new URL(path,root),'utf8'),{loader:'jsx',format:'cjs'}).code;
- new Function('require','module','exports',code)(id=>id==='react'?mock:{__esModule:true,default:()=>null},module,module.exports);
+ new Function('require','module','exports',code)(id=>id==='react'?mock:id==='./taskDateTime.js'?taskDates:{__esModule:true,default:()=>null},module,module.exports);
  return {render(props){index=0;effects=[];return module.exports.default(props);},commit(){for(const cleanup of cleanups)cleanup?.();cleanups=effects.map(effect=>effect());}};
 }
 const find=(node,predicate)=>{if(!node||typeof node!=='object')return null;if(predicate(node))return node;for(const child of React.Children.toArray(node.props?.children)){const match=find(child,predicate);if(match)return match;}return null;};
@@ -31,14 +32,15 @@ test('selected party identity keys the relationship workspace remount',()=>{
 });
 
 test('switching parties clears every record-scoped draft, task, note and error state',async()=>{
- const taskId='60000000-0000-4000-8000-000000000001',noteId='70000000-0000-4000-8000-000000000001';
- const client={request:async(path,options={})=>{if(path.endsWith('/tasks'))return {task:{taskId,title:'Party A task',status:'open',ownerIdentityId:member.identityId,version:1}};if(path.endsWith('/notes'))return {note:{noteId,title:'Party A note',version:1}};throw Object.assign(new Error('Party A contact error'),{status:503});}};
+ const noteId='70000000-0000-4000-8000-000000000001';
+ const client={request:async(path,options={})=>{if(path.endsWith('/tasks'))return {task:{...options.body,subjectId:partyA.partyId,status:'open',version:1}};if(path.endsWith('/notes'))return {note:{noteId,title:'Party A note',version:1}};throw Object.assign(new Error('Party A contact error'),{status:503});}};
  const h=harness('src/production/RelationshipWorkspace.jsx');let tree=h.render(seeded(partyA,client));
  byName(tree,'displayName').props.onChange({target:{value:'Party A draft name'}});
  for(const [name,value] of [['activitySummary','A activity'],['taskTitle','Party A task'],['noteTitle','Party A note'],['noteBody','Party A body']]){tree=h.render(seeded(partyA,client));byName(tree,name).props.onChange({target:{name,value}});}
  tree=h.render(seeded(partyA,client));find(byForm(tree,'Add contact'),node=>node.type==='input'&&node.props.required).props.onChange({target:{value:'a@example.invalid'}});
  tree=h.render(seeded(partyA,client));await byForm(tree,'Create task').props.onSubmit({preventDefault(){}});await flush();tree=h.render(seeded(partyA,client));await byForm(tree,'Write note').props.onSubmit({preventDefault(){}});await flush();
  tree=h.render(seeded(partyA,client));await byForm(tree,'Add contact').props.onSubmit({preventDefault(){}});await flush();
+ tree=h.render(seeded(partyA,client));assert.ok(byButton(tree,'Start task'));assert.ok(byButton(tree,'Save note revision'));
  tree=h.render(seeded(partyB,client));h.commit();tree=h.render(seeded(partyB,client));const markup=html(tree);
  assert.match(markup,/Party B/);assert.doesNotMatch(markup,/Party A task|Party A note|Party A contact error|Party A draft name|A activity|Party A body|a\.pdf|party-a-object/);
  assert.equal(byButton(tree,'Start task'),null);assert.equal(byButton(tree,'Save note revision'),null);
@@ -59,15 +61,16 @@ test('late Party A load cannot overwrite loaded Party B',async()=>{
 
 test('late Party A mutations and onSaved cannot affect Party B or expose A-ID actions',async()=>{
  const partySave=deferred(),taskSave=deferred(),calls=[],saved=[];
- const taskId='60000000-0000-4000-8000-000000000001';
- const client={request(path,options={}){calls.push([path,options]);if(path===`/crm/parties/${partyA.partyId}`)return partySave.promise;if(path===`/crm/subjects/${partyA.partyId}/tasks`)return taskSave.promise;if(path===`/crm/subjects/${partyB.partyId}/tasks`)return Promise.resolve({task:{taskId:'60000000-0000-4000-8000-000000000002',title:'Party B task',status:'open',ownerIdentityId:member.identityId,version:1}});throw new Error(`unexpected request ${path}`);}};
- const h=harness('src/production/RelationshipWorkspace.jsx'),onSaved=value=>saved.push(value);let tree=h.render(seeded(partyA,client,onSaved));const staleContactSubmit=byForm(tree,'Add contact').props.onSubmit;
- const partyPending=byForm(tree,'Edit relationship').props.onSubmit({preventDefault(){}});tree=h.render(seeded(partyA,client,onSaved));byName(tree,'taskTitle').props.onChange({target:{name:'taskTitle',value:'Late A task'}});tree=h.render(seeded(partyA,client,onSaved));const taskPending=byForm(tree,'Create task').props.onSubmit({preventDefault(){}});
- tree=h.render(seeded(partyB,client,onSaved));h.commit();tree=h.render(seeded(partyB,client,onSaved));assert.doesNotMatch(html(tree),/Saving confirmed changes|Late A task/);
- const postSwitchStart=calls.length;await staleContactSubmit({preventDefault(){}});byName(tree,'taskTitle').props.onChange({target:{name:'taskTitle',value:'Party B task'}});tree=h.render(seeded(partyB,client,onSaved));await byForm(tree,'Create task').props.onSubmit({preventDefault(){}});await flush();
+ const client={request(path,options={}){calls.push([path,options]);if(path===`/crm/parties/${partyA.partyId}`)return partySave.promise;if(path===`/crm/subjects/${partyA.partyId}/tasks`)return taskSave.promise;if(path===`/crm/subjects/${partyB.partyId}/tasks`)return Promise.resolve({task:{...options.body,subjectId:partyB.partyId,status:'open',version:1}});throw new Error(`unexpected request ${path}`);}};
+ const h=harness('src/production/RelationshipWorkspace.jsx'),onSaved=value=>saved.push(value);let tree=h.render(seeded(partyA,client,onSaved));h.commit();tree=h.render(seeded(partyA,client,onSaved));const staleContactSubmit=byForm(tree,'Add contact').props.onSubmit;
+ byName(tree,'taskTitle').props.onChange({target:{name:'taskTitle',value:'Late A task'}});tree=h.render(seeded(partyA,client,onSaved));const staleTaskSubmit=byForm(tree,'Create task').props.onSubmit,taskPending=staleTaskSubmit({preventDefault(){}});tree=h.render(seeded(partyA,client,onSaved));const partyPending=byForm(tree,'Edit relationship').props.onSubmit({preventDefault(){}});
+ assert.equal(calls.filter(([path])=>path===`/crm/subjects/${partyA.partyId}/tasks`).length,1,'Exercise a real pending A task request before switching');
+ const taskRequest=calls.find(([path])=>path===`/crm/subjects/${partyA.partyId}/tasks`)[1],taskId=taskRequest.body.taskId;
+ tree=h.render(seeded(partyB,client,onSaved));h.commit();tree=h.render(seeded(partyB,client,onSaved));assert.doesNotMatch(html(tree),/Saving confirmed changes|Late A task/);assert.equal(taskRequest.signal.aborted,true);
+ const postSwitchStart=calls.length;await staleContactSubmit({preventDefault(){}});await staleTaskSubmit({preventDefault(){}});byName(tree,'taskTitle').props.onChange({target:{name:'taskTitle',value:'Party B task'}});tree=h.render(seeded(partyB,client,onSaved));await byForm(tree,'Create task').props.onSubmit({preventDefault(){}});await flush();
  assert.deepEqual(calls.slice(postSwitchStart).map(([path])=>path),[`/crm/subjects/${partyB.partyId}/tasks`]);
- partySave.resolve({party:{...partyA,displayName:'Late Party A response',version:2}});taskSave.resolve({task:{taskId,title:'Late A task',status:'open',ownerIdentityId:member.identityId,version:1}});await Promise.all([partyPending,taskPending]);await flush();
- tree=h.render(seeded(partyB,client,onSaved));const markup=html(tree);assert.match(markup,/Party B|Party B task/);assert.doesNotMatch(markup,/Late Party A response|Late A task|Relationship updated/);assert.deepEqual(saved,[]);
+ partySave.resolve({party:{...partyA,displayName:'Late Party A response',version:2}});taskSave.resolve({task:{...taskRequest.body,subjectId:partyA.partyId,status:'open',version:1}});await Promise.all([partyPending,taskPending]);await flush();
+ tree=h.render(seeded(partyB,client,onSaved));const markup=html(tree);assert.match(markup,/Party B task/);assert.match(markup,/Task created\./);assert.ok(byButton(tree,'Start task'));assert.doesNotMatch(markup,/Late Party A response|Late A task|Relationship updated/);assert.deepEqual(saved,[]);
  assert.equal(byButton(tree,'Save note revision'),null);
  const afterSwitch=calls.slice(postSwitchStart).map(([path])=>path);assert.equal(afterSwitch.some(path=>path.includes(taskId)||path.includes(partyA.partyId)),false);
 });

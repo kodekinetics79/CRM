@@ -95,3 +95,46 @@ test('task details: actual edits, reassignment, durable scheduling and conflicts
  }
  assert.equal(result.journeys.find(item=>item.viewport==='mobile').crossTenant,true);console.log(JSON.stringify(result));assert.doesNotMatch(stderr,/Product E2E failed/);
 });
+
+
+test('people CSV mapping: actual file columns, exact hashes, reviewed conflicts and isolation at desktop/mobile',async()=>{
+ const {stdout,stderr}=await run(process.execPath,['scripts/product-e2e.mjs','--core-import-mapping'],{...options,timeout:360_000,env:{...process.env,PRODUCT_E2E_CHECK_ONLY:'0'}});
+ const line=stdout.split('\n').find(line=>line.startsWith('CORE_IMPORT_MAPPING_RESULT '));assert.ok(line,'CSV mapping requires executed browser evidence');
+ const result=JSON.parse(line.slice('CORE_IMPORT_MAPPING_RESULT '.length));assert.equal(result.mode,'journey');assert.equal(result.scope,'core-import-mapping');assert.equal(result.cleanup,true);
+ assert.equal(result.productionRateLimitsUnchanged,true);assert.equal(result.phases.mappedImportFixtures,2);
+ const compatibility=result.phases.malformedMappingAndFixedTemplate;assert.equal(compatibility.separateFixture,true);
+ for(const viewport of ['desktop','mobile']){
+  const phase=compatibility.journeys.find(item=>item.viewport===viewport);assert.ok(phase,`${viewport}: compatibility phase`);
+  assert.deepEqual(phase.malformedMappingStatuses,[400,400,400]);
+  for(const key of ['validCsrf','negativeNonmutation','fixedTemplate','exactDatabaseNamesKeysAndHashes','audit','reload'])assert.equal(phase[key],true,`${viewport}: compatibility ${key}`);
+  const row=result.journeys.find(item=>item.viewport===viewport);assert.ok(row,viewport);
+  for(const key of ['exactUtf8Bytes','mappingValidation','mappingInvalidatesApproval','exactDatabaseNamesKeysAndHashes','audit','replay','reload','selectedKeyReconciliation','fixedTemplate'])assert.equal(row[key],true,`${viewport}: ${key}`);
+  for(const key of ['changedMappingCommit','staleCommit','staleSignedReview'])assert.equal(row[key],409);
+  assert.deepEqual(row.crossTenant,[404,200,409]);assert.equal(row.viewerDenied.length,4);
+  for(const denied of row.viewerDenied){assert.equal(denied.status,403);assert.equal(denied.validCsrf,true);}
+  assert.deepEqual(row.noOverflowWidths,viewport==='mobile'?[320,390]:[1440]);assert.deepEqual(row.axe.violations,[]);assert.deepEqual(row.axe.incomplete,[]);
+ }
+ console.log(JSON.stringify(result));assert.doesNotMatch(stderr,/Product E2E failed/);
+});
+
+test('task creation: persisted options, real ambiguous-request recovery and independent draft ownership at desktop/mobile',async()=>{
+ const {stdout,stderr}=await run(process.execPath,['scripts/product-e2e.mjs','--core-task-create'],{...options,timeout:360_000,env:{...process.env,PRODUCT_E2E_CHECK_ONLY:'0'}});
+ const line=stdout.split('\n').find(line=>line.startsWith('CORE_TASK_CREATE_RESULT '));assert.ok(line,'Task creation requires executed browser evidence');
+ const result=JSON.parse(line.slice('CORE_TASK_CREATE_RESULT '.length));assert.equal(result.mode,'journey');assert.equal(result.scope,'core-task-create-workflows');assert.equal(result.cleanup,true);
+ assert.ok(result.schemaVersion>=30);
+ for(const viewport of ['desktop','mobile']){
+  const row=result.journeys.find(item=>item.viewport===viewport);assert.ok(row,viewport);
+  for(const key of ['details','ownerAssignment','exactIso','persistedReload','committedAbortRecovery','preDispatchAbortRetry','sameIdRetry','noAutomaticRetry','viewerReadOnly','noOverflow'])assert.equal(row[key],true,`${viewport}: ${key}`);
+  assert.equal(row.version,1);assert.equal(row.taskRows,3);assert.equal(row.viewerWriteStatus,403);assert.equal(row.reminderDeliveryExecuted,false);assert.equal(row.keyboard,'title-to-owner');
+  assert.equal(row.durableReminder.state,'ready');assert.equal(row.durableReminder.expectedTaskVersion,1);assert.equal(row.durableReminder.attempts,0);
+  assert.equal(row.recovery.length,2);
+  for(const mode of ['committed-abort','pre-dispatch-abort']){
+   const recovery=row.recovery.find(item=>item.mode===mode);assert.ok(recovery,mode);
+   assert.equal(recovery.backendStatus,mode==='committed-abort'?201:null);assert.equal(recovery.checkStatus,mode==='committed-abort'?200:404);
+   assert.equal(recovery.postAttempts,mode==='committed-abort'?1:2);assert.equal(recovery.taskRows,1);assert.equal(recovery.version,1);
+   assert.equal(recovery.draftPreserved,true);assert.equal(recovery.selectedTaskOwnerIndependent,true);assert.equal(recovery.durableReminder.state,'ready');
+  }
+  assert.ok(row.axe.length>=4);for(const audit of row.axe){assert.equal(audit.violations,0);assert.equal(audit.incomplete,0);}
+ }
+ console.log(JSON.stringify(result));assert.doesNotMatch(stderr,/Product E2E failed/);
+});

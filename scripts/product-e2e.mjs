@@ -17,7 +17,13 @@ if(process.argv.includes('--check')||process.env.PRODUCT_E2E_CHECK_ONLY==='1'||p
  process.exit(0);
 }
 try{
- if(process.argv.includes('--core-tasks')){
+ if(process.argv.includes('--core-task-create')){
+  const {runCoreTaskCreate}=await import('../tests/e2e/core-task-create-workflows.mjs');
+  console.log(`CORE_TASK_CREATE_RESULT ${JSON.stringify(await runCoreTaskCreate({root,chrome}))}`);
+ }else if(process.argv.includes('--core-import-mapping')){
+  const {runCoreImportMapping}=await import('../tests/e2e/core-import-mapping-workflows.mjs');
+  console.log(`CORE_IMPORT_MAPPING_RESULT ${JSON.stringify(await runCoreImportMapping({root,chrome}))}`);
+ }else if(process.argv.includes('--core-tasks')){
   const {runCoreTasks}=await import('../tests/e2e/core-task-workflows.mjs');
   console.log(`CORE_TASKS_RESULT ${JSON.stringify(await runCoreTasks({root,chrome}))}`);
  }else if(process.argv.includes('--core-documents')){
