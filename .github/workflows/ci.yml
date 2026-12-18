@@ -27,8 +27,11 @@ jobs:
       # scripts/test-postgres.mjs, tests/postgres/harness/preload.mjs, and the
       # tests/postgres/*.test.js files (tests/ci-workflow.test.js checks they agree).
       postgres-harness:
-        image: postgres:17-alpine
+        # The SQLite parity suite contrasts byte order with a non-C glibc locale.
+        # Alpine/musl is not that test fixture; keep the production-boundary DB separate.
+        image: postgres:17-bookworm
         env:
+          POSTGRES_INITDB_ARGS: "--locale=en_US.utf8"
           POSTGRES_USER: wimblo
           POSTGRES_PASSWORD: wimblo-dev
           POSTGRES_DB: wimblo_dev
@@ -48,6 +51,7 @@ jobs:
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high
       - run: npm run test:discipline
+      - run: npm run check:delivery-order
       - run: npm run build
       # Replaces the in-test `npm run build` that used to live in tests/production-crm-recovery.test.js.
       - run: npm run check:bundle-provenance

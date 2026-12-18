@@ -30,7 +30,7 @@ All data was synthetic and PostgreSQL was disposable and loopback-only. Dependen
 
 ## Product roadmap — universal nonprofit scope
 
-The production CRM and fundraising pack are a meaningful foundation, but legacy evaluator features are not proof of production SaaS parity. Next production milestones, with their own security, data and UAT gates:
+The production CRM and fundraising pack are a meaningful foundation, but legacy evaluator features are not proof of production SaaS parity. The versioned dependency ledger in `docs/engineering/delivery-order.json` is the authoritative development order and milestone-state record. Run `npm run check:delivery-order` before starting the next module. The following is a high-level scope summary; each milestone has its own security, data and UAT gates:
 
 1. Donor and gift imports with preview, validation, duplicate resolution and reconciliation; year-end and extended receipt/export workflows.
 2. Recurring giving, online checkout, processor reconciliation, refunds and donor portal.

@@ -85,3 +85,10 @@ test('the backup/restore verifier gets the PostgreSQL and MinIO endpoints it rea
 test('the job timeout leaves room for the added PostgreSQL steps',()=>{
  assert.ok(Number(workflow.match(/timeout-minutes:\s*(\d+)/)?.[1])>=20);
 });
+
+test('legacy DDL collation test runs on a glibc PostgreSQL service with an explicit non-C locale',()=>{
+ const service=workflow.match(/\n      postgres-harness:\s*\n([\s\S]*?)\n    steps:/)?.[1];
+ assert.ok(service,'the independent legacy harness service must exist');
+ assert.match(service,/image:\s*postgres:17-bookworm/);
+ assert.match(service,/POSTGRES_INITDB_ARGS:\s*["']?--locale=en_US\.utf8/);
+});
