@@ -54,7 +54,7 @@ const probability=value=>{
   return value;
 };
 
-const normalizeContact=(type,value)=>{
+export const normalizeContact=(type,value)=>{
   const raw=text(value,'Contact value',500);
   if(type==='email')return raw.toLowerCase();
   if(type==='phone')return raw.replace(/[^\d+]/g,'').toLowerCase();

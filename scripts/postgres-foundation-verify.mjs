@@ -105,9 +105,9 @@ async function main(){
   const controlPool=createPostgresPool({connectionString:databaseUrl(database,controlRole,controlPassword),max:2,applicationName:'wimblo-foundation-control'});
   pools.push(owner,tenantPool,controlPool);
 
-  await runStep('explicit migrations apply versions 1 through 22 with a non-superuser BYPASSRLS owner',async()=>{
+  await runStep('explicit migrations apply versions 1 through 23 with a non-superuser BYPASSRLS owner',async()=>{
     const result=await owner.withAdminSession(session=>applyMigrations(session));
-    assert(result.currentVersion===22&&SCHEMA_VERSION===22,'schema did not reach version 22');
+    assert(result.currentVersion===23&&SCHEMA_VERSION===23,'schema did not reach version 23');
     assert(result.applied.map(entry=>entry.version).join(',')===MIGRATIONS.map(entry=>entry.version).join(','),'migration order differs');
     for(const sql of applicationRoleGrants(tenantRole))await owner.withAdminSession(session=>session.query(sql));
     for(const sql of controlPlaneRoleGrants(controlRole))await owner.withAdminSession(session=>session.query(sql));

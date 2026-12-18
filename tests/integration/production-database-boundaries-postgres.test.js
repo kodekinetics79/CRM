@@ -109,7 +109,7 @@ test('bypassing migration owner upgrades populated schemas while runtime roles r
     });
 
     await fixture.owner.withAdminSession(session=>applyMigrations(session));
-    assert.equal(SCHEMA_VERSION,22);
+    assert.equal(SCHEMA_VERSION,23);
     const lifecycle=await fixture.owner.withAdminSession(session=>session.query('SELECT status,lifecycle_version FROM tenants WHERE tenant_id=$1',[closedTenant]));
     assert.deepEqual(lifecycle.rows[0],{status:'closed',lifecycle_version:2});
     const backfill=await fixture.owner.withAdminSession(session=>session.query('SELECT subject_type,party_id::text FROM crm_subjects WHERE tenant_id=$1 AND subject_id=$2',[activeTenant,partyId]));
@@ -119,7 +119,7 @@ test('bypassing migration owner upgrades populated schemas while runtime roles r
     for(const sql of controlPlaneRoleGrants(fixture.controlRole))await fixture.owner.withAdminSession(session=>session.query(sql));
     const tenantPool=fixture.makeTenantPool(),controlPool=fixture.makeControlPool();
     const certified=await certifyProductionPools({tenantPool,controlPool});
-    assert.equal(certified.schemaVersion,22);
+    assert.equal(certified.schemaVersion,23);
 
     const state=await controlPool.withAdminSession(session=>session.query('SELECT status,lifecycle_version FROM wimblo_platform.tenant_state($1)',[closedTenant]));
     assert.deepEqual(state.rows[0],{status:'closed',lifecycle_version:2});
@@ -207,6 +207,8 @@ test('tenant logical backup restores and verifies every production CRM, fundrais
   for(const sql of applicationRoleGrants(target.tenantRole))await target.owner.withAdminSession(session=>session.query(sql));
   const sourcePool=source.makeTenantPool(),targetPool=target.makeTenantPool(),tenantId=randomUUID(),partyId=randomUUID(),identityId=randomUUID();
   const pipelineId=randomUUID(),stageId=randomUUID(),leadId=randomUUID(),opportunityId=randomUUID(),moduleEventId=randomUUID(),taskId=randomUUID(),reportId=randomUUID();
+  const organizationId=randomUUID(),contactId=randomUUID(),relationshipId=randomUUID();
+  const importRecords={people:partyId,organizations:organizationId,contacts:contactId,relationships:relationshipId};
   const jsonVariants=[
    {kind:'array',value:['retained',{nested:[1,true,null]}]},
    {kind:'string',value:'retained string'},
@@ -245,6 +247,16 @@ test('tenant logical backup restores and verifies every production CRM, fundrais
    await session.query("INSERT INTO opportunities(tenant_id,opportunity_id,party_id,pipeline_id,stage_id,lead_id,name,amount_cents,currency,probability,expected_close_date,status,owner_identity_id) VALUES($1,$2,$3,$4,$5,$6,'Recovered opportunity',12500,'USD',100,'2026-12-01','won',$7)",[tenantId,opportunityId,partyId,pipelineId,stageId,leadId,identityId]);
    await session.query("UPDATE leads SET status='converted',converted_opportunity_id=$3 WHERE tenant_id=$1 AND lead_id=$2",[tenantId,leadId,opportunityId]);
    await session.query("INSERT INTO crm_subjects(tenant_id,subject_id,subject_type,party_id,owner_identity_id) VALUES($1,$2,'party',$2,$3)",[tenantId,partyId,identityId]);
+   await session.query("INSERT INTO parties(tenant_id,party_id,party_type,display_name) VALUES($1,$2,'organization','Recovered organization')",[tenantId,organizationId]);
+   await session.query("INSERT INTO organizations(tenant_id,party_id,legal_name) VALUES($1,$2,'Recovered organization')",[tenantId,organizationId]);
+   await session.query("INSERT INTO crm_subjects(tenant_id,subject_id,subject_type,party_id) VALUES($1,$2,'party',$2)",[tenantId,organizationId]);
+   await session.query("INSERT INTO contact_points(tenant_id,contact_id,party_id,type,normalized_value,display_value) VALUES($1,$2,$3,'email','restored@example.invalid','restored@example.invalid')",[tenantId,contactId,partyId]);
+   await session.query("INSERT INTO relationships(tenant_id,relationship_id,from_party_id,to_party_id,type,effective_from) VALUES($1,$2,$3,$4,'member','2026-01-01')",[tenantId,relationshipId,partyId,organizationId]);
+   for(const [entityType,id] of Object.entries(importRecords)){
+    const batchId=randomUUID(),hash='a'.repeat(64);
+    await session.query("INSERT INTO crm_import_batches(tenant_id,batch_id,idempotency_key,source_system,entity_type,source_sha256,mapping_sha256,preview_sha256,byte_count,row_count,valid_count,invalid_count,inserted_count,actor_identity_id,expires_at,status,committed_at) VALUES($1,$2,$3,'recovery',$3,$4,$4,$4,100,1,1,0,1,$5,now()+interval '1 hour','committed',now())",[tenantId,batchId,entityType,hash,identityId]);
+    await session.query("INSERT INTO crm_import_source_mappings(tenant_id,source_system,entity_type,external_key,target_subject_id,source_row_hash,target_version,last_batch_id) VALUES($1,'recovery',$2,$2,$3,$4,1,$5)",[tenantId,entityType,id,hash,batchId]);
+   }
    await session.query("INSERT INTO crm_tasks(tenant_id,task_id,subject_id,title,owner_identity_id) VALUES($1,$2,$3,'JSON restore task',$4)",[tenantId,taskId,partyId,identityId]);
    await session.query("INSERT INTO crm_saved_reports(tenant_id,report_id,name,dataset,definition,owner_identity_id) VALUES($1,$2,'JSON restore report','parties',$3::jsonb,$4)",[tenantId,reportId,JSON.stringify({columns:['displayName'],filters:{active:true}}),identityId]);
    await session.query("INSERT INTO fundraising_settings(tenant_id,base_currency) VALUES($1,'USD')",[tenantId]);
@@ -280,7 +292,9 @@ test('tenant logical backup restores and verifies every production CRM, fundrais
   for(const table of CRM_RECOVERY_TABLES)assert.ok(Object.hasOwn(backup.manifest.digest.tenantData,table),`${table} is absent from the backup manifest`);
   for(const table of TENANT_FOUNDATION_TABLES)assert.ok(Object.hasOwn(backup.manifest.digest.tenantData,table),`${table} is absent from the backup manifest`);
   for(const table of EXCLUDED_RECOVERY_TABLES)assert.equal(Object.hasOwn(backup.manifest.digest.tenantData,table),false,`${table} crossed its explicit backup boundary`);
-  assert.equal(backup.manifest.digest.tenantData.parties.count,1);
+  assert.equal(backup.manifest.digest.tenantData.parties.count,2);
+  assert.equal(backup.manifest.digest.tenantData.crm_import_batches.count,4);
+  assert.equal(backup.manifest.digest.tenantData.crm_import_source_mappings.count,4);
   for(const table of CRM_RECOVERY_TABLES.filter(table=>table.startsWith('fundraising_')))assert.equal(backup.manifest.digest.tenantData[table].count,['fundraising_designations','fundraising_receipts'].includes(table)?2:1,table);
   const sourceDump=await sourceRepository.exportTenant();
   assert.equal(sourceDump.tenantData.fundraising_designations[0].designation_id,childDesignationId,'fixture must canonically order child before parent');
@@ -320,7 +334,10 @@ test('tenant logical backup restores and verifies every production CRM, fundrais
    assert.equal(restored.verification.verified,true);
    const evidence=await verifyRestore({manifest:backup.manifest,source:sourceRepository,restored:restored.repository});
    assert.equal(evidence.verified,true);
-   assert.equal(evidence.tenantData.parties.count,1);
+   assert.equal(evidence.tenantData.parties.count,2);
+   assert.equal(evidence.tenantData.crm_import_source_mappings.count,4);
+   const mapped=await targetPool.withTenantSession(tenantId,session=>session.query("SELECT entity_type,target_subject_id FROM crm_import_source_mappings"));
+   assert.deepEqual(Object.fromEntries(mapped.rows.map(row=>[row.entity_type,row.target_subject_id])),importRecords);
    const rows=await targetPool.withTenantSession(tenantId,session=>session.query(`SELECT
     (SELECT count(*) FROM parties)::int AS parties,
     (SELECT count(*) FROM people)::int AS people,
@@ -332,7 +349,7 @@ test('tenant logical backup restores and verifies every production CRM, fundrais
     (SELECT count(*) FROM wimblo_platform.durable_jobs)::int AS durable_jobs,
     (SELECT count(*) FROM wimblo_platform.durable_job_attempts)::int AS durable_job_attempts,
     (SELECT count(*) FROM wimblo_platform.dead_letter_jobs)::int AS dead_letter_jobs`,[leadId]));
-   assert.deepEqual(rows.rows[0],{parties:1,people:1,subjects:1,converted_leads:1,linked_opportunities:1,tenant_modules:jsonVariants.length+1,module_events:jsonVariants.length+1,durable_jobs:jobPayloadCases.length,durable_job_attempts:1,dead_letter_jobs:1});
+   assert.deepEqual(rows.rows[0],{parties:2,people:1,subjects:2,converted_leads:1,linked_opportunities:1,tenant_modules:jsonVariants.length+1,module_events:jsonVariants.length+1,durable_jobs:jobPayloadCases.length,durable_job_attempts:1,dead_letter_jobs:1});
    const restoredJobs=await targetPool.withTenantSession(tenantId,session=>session.query('SELECT job_id::text,payload FROM wimblo_platform.durable_jobs ORDER BY idempotency_key'));
    const payloadById=new Map(restoredJobs.rows.map(row=>[row.job_id,row.payload]));
    for(const item of jobPayloadCases)assert.deepEqual(payloadById.get(item.jobId),item.payload,`${item.kind} JSON payload changed during restore`);
@@ -351,4 +368,85 @@ test('tenant logical backup restores and verifies every production CRM, fundrais
  }finally{
   await Promise.all([source.cleanup(),target.cleanup()]);
  }
+});
+
+test('constituent import migration upgrades existing people mappings, enforces exact typed tenant references, and preserves logical restore',async()=>{
+ const fixture=await disposableDatabase({bypassRls:true});
+ const ctx=()=>({tenant:randomUUID(),actor:randomUUID(),person:randomUUID(),organization:randomUUID(),contact:randomUUID(),relationship:randomUUID(),peopleBatch:randomUUID(),organizationsBatch:randomUUID(),contactsBatch:randomUUID(),relationshipsBatch:randomUUID()});
+ const a=ctx(),b=ctx(),hash='a'.repeat(64),types=['people','organizations','contacts','relationships'];
+ const target=(item,type)=>item[({people:'person',organizations:'organization',contacts:'contact',relationships:'relationship'})[type]];
+ const ownerQuery=(sql,values)=>fixture.owner.withAdminSession(session=>session.query(sql,values));
+ const insertBatch=(session,item,type,source='legacy')=>session.query(
+  "INSERT INTO crm_import_batches(tenant_id,batch_id,idempotency_key,source_system,entity_type,source_sha256,mapping_sha256,preview_sha256,byte_count,row_count,valid_count,invalid_count,inserted_count,actor_identity_id,expires_at) VALUES($1,$2,$3,$4,$5,$6,$6,$6,100,1,1,0,1,$7,now()+interval '1 hour')",
+  [item.tenant,item[type+'Batch'],type,source,type,hash,item.actor]);
+ const insertMapping=(session,item,type,recordId=target(item,type),externalKey=type,source='legacy',batchId=item[type+'Batch'])=>session.query(
+  'INSERT INTO crm_import_source_mappings(tenant_id,source_system,entity_type,external_key,target_subject_id,source_row_hash,target_version,last_batch_id) VALUES($1,$2,$3,$4,$5,$6,1,$7)',
+  [item.tenant,source,type,externalKey,recordId,hash,batchId]);
+ try{
+  await fixture.owner.withAdminSession(s=>applyMigrations(s,{list:MIGRATIONS.slice(0,22)}));
+  await fixture.owner.withAdminSession(async s=>{
+   for(const item of [a,b]){
+    await s.query("INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'Typed import','north-america','us-east-1','us-east-1')",[item.tenant]);
+    await s.query("INSERT INTO wimblo_platform.global_identities(identity_id,normalized_email,display_name,password_hash) VALUES($1,$2,'Importer','x')",[item.actor,`${item.actor}@example.invalid`]);
+    await s.query("INSERT INTO wimblo_platform.memberships(membership_id,tenant_id,identity_id,role,status) VALUES(gen_random_uuid(),$1,$2,'owner','active')",[item.tenant,item.actor]);
+    await s.query("INSERT INTO parties(tenant_id,party_id,party_type,display_name) VALUES($1,$2,'person','Person'),($1,$3,'organization','Organization')",[item.tenant,item.person,item.organization]);
+    await s.query("INSERT INTO people(tenant_id,party_id,first_name,last_name) VALUES($1,$2,'Test','Person')",[item.tenant,item.person]);
+    await s.query("INSERT INTO organizations(tenant_id,party_id,legal_name) VALUES($1,$2,'Organization')",[item.tenant,item.organization]);
+    await s.query("INSERT INTO crm_subjects(tenant_id,subject_id,subject_type,party_id) VALUES($1,$2,'party',$2),($1,$3,'party',$3)",[item.tenant,item.person,item.organization]);
+    await s.query("INSERT INTO contact_points(tenant_id,contact_id,party_id,type,normalized_value,display_value) VALUES($1,$2,$3,'email','test@example.invalid','test@example.invalid')",[item.tenant,item.contact,item.person]);
+    await s.query("INSERT INTO relationships(tenant_id,relationship_id,from_party_id,to_party_id,type,effective_from) VALUES($1,$2,$3,$4,'member','2026-01-01')",[item.tenant,item.relationship,item.person,item.organization]);
+    await insertBatch(s,item,'people');await insertMapping(s,item,'people');
+   }
+  });
+  // Version 22 permitted a manually mis-scoped source/batch pair. Do not silently rewrite it during upgrade.
+  await fixture.owner.withAdminSession(s=>insertMapping(s,a,'people',a.person,'legacy-invalid','other-source'));
+  await assert.rejects(()=>fixture.owner.withAdminSession(s=>applyMigrations(s)),error=>error.code===PERSISTENCE_CODES.MIGRATION&&/rolled back/.test(error.message));
+  const rolledBack=await fixture.owner.withAdminSession(s=>applyMigrations(s,{dryRun:true}));
+  assert.equal(rolledBack.currentVersion,22);
+  const unchanged=await ownerQuery("SELECT source_system,target_subject_id FROM crm_import_source_mappings WHERE tenant_id=$1 AND external_key='legacy-invalid'",[a.tenant]);
+  assert.deepEqual(unchanged.rows,[{source_system:'other-source',target_subject_id:a.person}]);
+  // Disposable fixture only: resolve the malformed legacy row before retrying the migration.
+  await ownerQuery("DELETE FROM crm_import_source_mappings WHERE tenant_id=$1 AND external_key='legacy-invalid'",[a.tenant]);
+  const result=await fixture.owner.withAdminSession(s=>applyMigrations(s));
+  assert.deepEqual(result.applied.map(m=>m.version),[23]);
+  const old=await ownerQuery('SELECT target_subject_id,source_row_hash,entity_type FROM crm_import_source_mappings WHERE tenant_id=$1',[a.tenant]);
+  assert.deepEqual(old.rows,[{target_subject_id:a.person,source_row_hash:hash,entity_type:'people'}]);
+  await fixture.owner.withAdminSession(async s=>{
+   for(const item of [a,b])for(const type of types.slice(1)){await insertBatch(s,item,type);await insertMapping(s,item,type);}
+  });
+  const refuse=(fn,code)=>assert.rejects(()=>fixture.owner.withAdminSession(fn),error=>error.detail?.pgCode===code);
+  for(const type of types){
+   for(const badType of types.filter(candidate=>candidate!==type))
+    await refuse(s=>insertMapping(s,a,type,target(a,badType),`wrong-${type}-${badType}`),'23503');
+   await refuse(s=>insertMapping(s,a,type,target(b,type),`cross-${type}`),'23503');
+   await refuse(s=>insertMapping(s,a,type,target(a,type),`source-${type}`,'other-source'),'23503');
+   await refuse(s=>insertMapping(s,a,type,target(a,type),`batch-${type}`,'legacy',a[types.find(candidate=>candidate!==type)+'Batch']),'23503');
+   await refuse(s=>insertMapping(s,a,type,target(a,type),`cross-batch-${type}`,'legacy',b[type+'Batch']),'23503');
+  }
+  await refuse(s=>s.query("UPDATE crm_import_source_mappings SET target_subject_id=$2 WHERE tenant_id=$1 AND entity_type='people'",[a.tenant,a.organization]),'23514');
+  await refuse(s=>s.query("UPDATE crm_import_source_mappings SET entity_type='organizations' WHERE tenant_id=$1 AND entity_type='people'",[a.tenant]),'23514');
+  await refuse(s=>s.query("UPDATE crm_import_source_mappings SET external_key='new' WHERE tenant_id=$1 AND entity_type='people'",[a.tenant]),'23514');
+  // The source and kind referenced by an existing mapping cannot be edited after the fact.
+  await refuse(s=>s.query("UPDATE crm_import_batches SET source_system='changed' WHERE tenant_id=$1 AND batch_id=$2",[a.tenant,a.peopleBatch]),'23503');
+  await refuse(s=>s.query("DELETE FROM contact_points WHERE tenant_id=$1 AND contact_id=$2",[a.tenant,a.contact]),'23503');
+  await refuse(s=>s.query("DELETE FROM relationships WHERE tenant_id=$1 AND relationship_id=$2",[a.tenant,a.relationship]),'23503');
+  for(const sql of applicationRoleGrants(fixture.tenantRole))await fixture.owner.withAdminSession(s=>s.query(sql));
+  const tenantPool=fixture.makeTenantPool();
+  const seen=await tenantPool.withTenantSession(a.tenant,s=>s.query('SELECT tenant_id,entity_type FROM crm_import_source_mappings ORDER BY entity_type'));
+  assert.deepEqual(seen.rows,types.slice().sort().map(entity_type=>({tenant_id:a.tenant,entity_type})));
+  await assert.rejects(()=>tenantPool.withTransaction(a.tenant,s=>insertMapping(s,b,'people',b.person,'unauthorized')),error=>error.code===PERSISTENCE_CODES.ISOLATION);
+  // The generic backup row format can be reinserted verbatim; no generated-column assignments can fail restore.
+  const dumped=await ownerQuery('SELECT * FROM crm_import_source_mappings WHERE tenant_id=$1',[a.tenant]);
+  const row=dumped.rows.find(entry=>entry.entity_type==='organizations');
+  await fixture.owner.withAdminSession(async s=>{
+   await s.query('BEGIN');
+   try{
+    await s.query('DELETE FROM crm_import_source_mappings WHERE tenant_id=$1 AND source_system=$2 AND entity_type=$3 AND external_key=$4',[row.tenant_id,row.source_system,row.entity_type,row.external_key]);
+    const columns=Object.keys(row);
+    await s.query(`INSERT INTO crm_import_source_mappings(${columns.join(',')}) VALUES(${columns.map((_,i)=>'$'+(i+1)).join(',')})`,columns.map(column=>row[column]));
+    const restored=await s.query('SELECT * FROM crm_import_source_mappings WHERE tenant_id=$1 AND source_system=$2 AND entity_type=$3 AND external_key=$4',[row.tenant_id,row.source_system,row.entity_type,row.external_key]);
+    assert.deepEqual(restored.rows[0],row);
+   }finally{await s.query('ROLLBACK');}
+  });
+ }finally{await fixture.cleanup();}
 });

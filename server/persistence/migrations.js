@@ -1447,6 +1447,55 @@ export const MIGRATIONS=Object.freeze([
   `ALTER TABLE crm_saved_reports RENAME CONSTRAINT crm_saved_reports_dataset_expand_check TO crm_saved_reports_dataset_check`,
   // No membership pack exists, so a nonprofit could never enable fundraising. Packs already enabled are unaffected.
   `UPDATE wimblo_platform.module_catalog SET dependencies = '["core"]'::jsonb, updated_at = now() WHERE module_key = 'fundraising'`
+ ]),
+ migration(23,'constituent-import-mappings',[
+  // Extend the existing importer. Old writer SQL and existing people mappings retain their record UUID.
+  `ALTER TABLE crm_import_batches ADD CONSTRAINT crm_import_batches_type_expand_check CHECK (entity_type IN ('people','organizations','contacts','relationships')) NOT VALID`,
+  `ALTER TABLE crm_import_batches VALIDATE CONSTRAINT crm_import_batches_type_expand_check`,
+  `ALTER TABLE crm_import_batches DROP CONSTRAINT crm_import_batches_entity_type_check`,
+  `ALTER TABLE crm_import_batches RENAME CONSTRAINT crm_import_batches_type_expand_check TO crm_import_batches_entity_type_check`,
+  `ALTER TABLE crm_import_source_mappings ADD CONSTRAINT crm_import_mappings_type_expand_check CHECK (entity_type IN ('people','organizations','contacts','relationships')) NOT VALID`,
+  `ALTER TABLE crm_import_source_mappings VALIDATE CONSTRAINT crm_import_mappings_type_expand_check`,
+  `ALTER TABLE crm_import_source_mappings DROP CONSTRAINT crm_import_source_mappings_entity_type_check`,
+  `ALTER TABLE crm_import_source_mappings RENAME CONSTRAINT crm_import_mappings_type_expand_check TO crm_import_source_mappings_entity_type_check`,
+  // Every mapping's last batch must be in the same tenant, source and entity type.
+  `ALTER TABLE crm_import_batches ADD CONSTRAINT crm_import_batches_source_kind_key UNIQUE (tenant_id,batch_id,source_system,entity_type)`,
+  `ALTER TABLE crm_import_source_mappings ADD CONSTRAINT crm_import_mappings_batch_scope_fk FOREIGN KEY (tenant_id,last_batch_id,source_system,entity_type) REFERENCES crm_import_batches(tenant_id,batch_id,source_system,entity_type) ON DELETE RESTRICT`,
+  `ALTER TABLE crm_import_source_mappings DROP CONSTRAINT crm_import_source_mappings_tenant_id_last_batch_id_fkey`,
+  // Real nullable FK columns, not generated columns: ordinary logical exports/restores include the complete row.
+  // The trigger derives them from the existing public identity and cannot retarget a mapped source key.
+  `ALTER TABLE crm_import_source_mappings ADD COLUMN party_subject_id uuid, ADD COLUMN person_target_id uuid, ADD COLUMN organization_target_id uuid, ADD COLUMN contact_target_id uuid, ADD COLUMN relationship_target_id uuid`,
+  `CREATE FUNCTION wimblo_crm_import_mapping_target() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    BEGIN
+     IF TG_OP='UPDATE' AND (NEW.tenant_id,NEW.source_system,NEW.entity_type,NEW.external_key,NEW.target_subject_id)
+         IS DISTINCT FROM (OLD.tenant_id,OLD.source_system,OLD.entity_type,OLD.external_key,OLD.target_subject_id) THEN
+      RAISE EXCEPTION 'An import mapping cannot move to another source key or target' USING ERRCODE='23514', CONSTRAINT='crm_import_mapping_target_immutable';
+     END IF;
+     NEW.party_subject_id := CASE WHEN NEW.entity_type IN ('people','organizations') THEN NEW.target_subject_id ELSE NULL END;
+     NEW.person_target_id := CASE WHEN NEW.entity_type='people' THEN NEW.target_subject_id ELSE NULL END;
+     NEW.organization_target_id := CASE WHEN NEW.entity_type='organizations' THEN NEW.target_subject_id ELSE NULL END;
+     NEW.contact_target_id := CASE WHEN NEW.entity_type='contacts' THEN NEW.target_subject_id ELSE NULL END;
+     NEW.relationship_target_id := CASE WHEN NEW.entity_type='relationships' THEN NEW.target_subject_id ELSE NULL END;
+     RETURN NEW;
+    END
+   $fn$`,
+  `CREATE TRIGGER crm_import_mapping_target BEFORE INSERT OR UPDATE ON crm_import_source_mappings FOR EACH ROW EXECUTE FUNCTION wimblo_crm_import_mapping_target()`,
+  // Backfill from the old constrained people identity without changing historical source hashes or versions.
+  `UPDATE crm_import_source_mappings SET party_subject_id=target_subject_id, person_target_id=target_subject_id`,
+  `ALTER TABLE crm_import_source_mappings ADD CONSTRAINT crm_import_mapping_typed_targets CHECK (
+    party_subject_id IS NOT DISTINCT FROM CASE WHEN entity_type IN ('people','organizations') THEN target_subject_id ELSE NULL END
+    AND person_target_id IS NOT DISTINCT FROM CASE WHEN entity_type='people' THEN target_subject_id ELSE NULL END
+    AND organization_target_id IS NOT DISTINCT FROM CASE WHEN entity_type='organizations' THEN target_subject_id ELSE NULL END
+    AND contact_target_id IS NOT DISTINCT FROM CASE WHEN entity_type='contacts' THEN target_subject_id ELSE NULL END
+    AND relationship_target_id IS NOT DISTINCT FROM CASE WHEN entity_type='relationships' THEN target_subject_id ELSE NULL END
+   )`,
+  `ALTER TABLE crm_import_source_mappings ADD CONSTRAINT crm_import_mapping_subject_fk FOREIGN KEY (tenant_id,party_subject_id) REFERENCES crm_subjects(tenant_id,subject_id) ON DELETE RESTRICT`,
+  `ALTER TABLE crm_import_source_mappings ADD CONSTRAINT crm_import_mapping_person_fk FOREIGN KEY (tenant_id,person_target_id) REFERENCES people(tenant_id,party_id) ON DELETE RESTRICT`,
+  `ALTER TABLE crm_import_source_mappings ADD CONSTRAINT crm_import_mapping_organization_fk FOREIGN KEY (tenant_id,organization_target_id) REFERENCES organizations(tenant_id,party_id) ON DELETE RESTRICT`,
+  `ALTER TABLE crm_import_source_mappings ADD CONSTRAINT crm_import_mapping_contact_fk FOREIGN KEY (tenant_id,contact_target_id) REFERENCES contact_points(tenant_id,contact_id) ON DELETE RESTRICT`,
+  `ALTER TABLE crm_import_source_mappings ADD CONSTRAINT crm_import_mapping_relationship_fk FOREIGN KEY (tenant_id,relationship_target_id) REFERENCES relationships(tenant_id,relationship_id) ON DELETE RESTRICT`,
+  // Drop the old people-only FKs only after their conditional replacements are validated.
+  `ALTER TABLE crm_import_source_mappings DROP CONSTRAINT crm_import_source_mappings_tenant_id_target_subject_id_fkey, DROP CONSTRAINT crm_import_source_mappings_tenant_id_target_subject_id_fkey1`
  ])
 ]);
 
@@ -1489,7 +1538,7 @@ export function planMigrations(applied=[],list=MIGRATIONS){
 }
 
 export const MIGRATION_LOCK_TIMEOUT_SQL="SET LOCAL lock_timeout = '3s'";
-const GLOBAL_FORCED_RLS_BACKFILLS=new Set([9,15]);
+const GLOBAL_FORCED_RLS_BACKFILLS=new Set([9,15,23]);
 const migrationRequiresRlsBypass=entry=>GLOBAL_FORCED_RLS_BACKFILLS.has(entry.version)||entry.statements.some(statement=>/FORCE ROW LEVEL SECURITY|SECURITY DEFINER/.test(statement));
 
 export async function assertMigrationOwnerCanBypassRls(session){
