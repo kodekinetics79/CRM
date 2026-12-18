@@ -1,0 +1,17 @@
+# Binary assets must survive line-ending conversion unchanged.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.avif binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.mp4 binary
+*.mov binary
+
+package-lock.json text eol=lf

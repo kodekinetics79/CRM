@@ -41,6 +41,8 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check repository payload
+        run: node scripts/check-repository-payload.mjs
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
@@ -51,6 +53,8 @@ jobs:
       - run: npm run build
       # Replaces the in-test `npm run build` that used to live in tests/production-crm-recovery.test.js.
       - run: npm run check:bundle-provenance
+      - run: npm run check:capability-admission
+      - run: npm run test:e2e
       - run: npm test
       # axe-core over every screen in a real browser (the runner's preinstalled Chrome), plus 320px reflow.
       # Starts its own throwaway API and Vite servers; see scripts/a11y-audit.mjs.

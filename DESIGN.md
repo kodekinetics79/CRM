@@ -222,7 +222,7 @@ Controls use 6px corners; record panels and overview/context strips use 8px. Abo
 
 ## Components
 
-`Brand.jsx` owns mark and wordmark composition. `public/brand/wimblo-gather.png` is the common generated raster, used by navigation, login, About, and favicon. Asset provenance is in BRAND-ASSETS.md. Explicit image dimensions reserve geometry.
+`Brand.jsx` owns mark and wordmark composition. `public/brand/wimblo-gather-{48,128,320,640}.webp` are responsive runtime rasters with a 32 px PNG favicon; the full-resolution source remains a local provenance master and is not tracked. Asset provenance is in BRAND-ASSETS.md. Explicit image dimensions reserve geometry.
 
 Buttons follow one ladder: primary (filled indigo, one per region), secondary (outlined), danger (outlined red), and text (accent text with a hover surface). Heights are 36px by default, 28px for row-level and small actions, 44px at 700px and below. Row actions inside tables use a quieter outline so they do not compete with the page's primary action. Disabled controls use a neutral surface, never reduced opacity. A keyboard-shortcut chip is not shown inside buttons. `src/design-system.css` loads last and owns this layer.
 

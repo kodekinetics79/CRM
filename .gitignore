@@ -34,3 +34,17 @@ work/
 
 # graphify knowledge-graph output (local analysis)
 graphify-out/
+
+# Local scanner/tool caches
+.codesight/
+
+# Generated UI and test artifacts
+coverage/
+playwright-report/
+test-results/
+.vite/
+*.tgz
+
+# Retired full-resolution runtime and inspiration-only concept rasters
+public/brand/wimblo-gather.png
+design/dashboard-concept.png

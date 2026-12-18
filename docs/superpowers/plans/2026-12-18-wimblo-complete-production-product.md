@@ -149,7 +149,7 @@
 
 - [ ] **Step 1:** Write failing tests for event create, ticket types, registration, waitlist, check-in and cancellation.
 - [ ] **Step 2:** Write failing tests for opportunity, shift, signup, hour claim, approval and retained history.
-- [ ] **Step 3:** Add migration 27 with typed tenant tables and guards; no cross-event ticket/registration references.
+- [ ] **Step 3:** Add migration 30 for Events and migration 31 for Volunteer with typed tenant tables and guards; no cross-event ticket/registration references.
 - [ ] **Step 4:** Implement repositories, services and routes with role/module gates and optimistic versions.
 - [ ] **Step 5:** Build production screens for event and volunteer work; remove dead route fallbacks.
 - [ ] **Step 6:** Run real PostgreSQL tests and desktop/mobile browser journeys including denied roles, empty, conflict and reload.
@@ -184,7 +184,7 @@
 
 - [ ] **Step 1:** Add failing tests for membership plans, terms, renewals, status history and eligible member read/write scope.
 - [ ] **Step 2:** Add failing tests for service cases, queues, assignments, SLA due dates, transitions and retained history.
-- [ ] **Step 3:** Implement migration 28 and real repository/service/routes.
+- [ ] **Step 3:** Implement migrations 32-34 and real repository/service/routes.
 - [ ] **Step 4:** Build production screens; no placeholder capability route.
 - [ ] **Step 5:** Add denied-viewer, stale-version, tenant-crossing and restart tests.
 - [ ] **Step 6:** Run E2E including mobile navigation and conflict recovery.
@@ -199,7 +199,7 @@
 
 - [ ] **Step 1:** Add failing tests for payment intent, provider event idempotency, refund/dispute, unmatched settlement and manual posting.
 - [ ] **Step 2:** Add failing tests that deterministic intelligence reads real tenant records, cites sources, refuses stale facts and never mutates.
-- [ ] **Step 3:** Implement typed payment and intelligence tables plus services/routes.
+- [ ] **Step 3:** Implement typed payment and intelligence tables in migrations 35-36 plus services/routes.
 - [ ] **Step 4:** Build truthful provider-disabled and operator-review UI.
 - [ ] **Step 5:** Reject stored card data, cross-tenant source IDs and duplicate settlement effects.
 - [ ] **Step 6:** Run PostgreSQL/browser journeys and provider sandbox tests only when credentials are explicitly supplied.

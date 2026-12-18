@@ -27,7 +27,9 @@
     "verify:postgres-boundaries": "node --test tests/integration/production-database-boundaries-postgres.test.js tests/integration/production-foundation-e2e.test.js tests/integration/production-fundraising-schema-postgres.test.js tests/integration/production-fundraising-api-postgres.test.js tests/integration/production-fundraising-receipts-postgres.test.js tests/integration/production-fundraising-annual-receipts-postgres.test.js tests/integration/production-fundraising-reporting-postgres.test.js tests/integration/production-grants-schema-postgres.test.js tests/integration/production-grants-api-postgres.test.js tests/integration/production-index-plans-postgres.test.js",
     "check:production-foundation": "node scripts/production-foundation-check.mjs",
     "certify:production-foundation:local": "npm run test:production-foundation && npm run build && npm audit --audit-level=high",
-    "certify:crm:local": "node scripts/crm-production-certify.mjs"
+    "certify:crm:local": "node scripts/crm-production-certify.mjs",
+    "test:e2e": "node tests/e2e/product.spec.mjs && node scripts/product-e2e.mjs --evidence-check",
+    "check:capability-admission": "node --test tests/production-capability-admission.test.js"
   },
   "engines": {
     "node": ">=24.0.0 <25.0.0"
