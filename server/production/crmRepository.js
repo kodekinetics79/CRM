@@ -31,7 +31,7 @@ const optionalText=(value,label,max)=>{
 };
 const oneOf=(value,allowed,label)=>{if(!allowed.has(value))fail(`${label} is invalid.`);return value;};
 const date=(value,label)=>{
-  if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(value)||Number.isNaN(Date.parse(value)))fail(`${label} must be an ISO calendar date.`);
+  if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(value)||Number.isNaN(Date.parse(value))||new Date(value).toISOString().slice(0,10)!==value)fail(`${label} must be an ISO calendar date.`);
   return value;
 };
 const optionalDate=(value,label)=>value===undefined||value===null?null:date(value,label);
@@ -387,12 +387,14 @@ export function createCrmRepository({tenantPool,jobRepository=null,auditService=
     if(fromPartyId===toPartyId)persistenceFail(PERSISTENCE_CODES.INVALID,'A relationship cannot link the same party.');
     const type=oneOf(input.type,RELATIONSHIP_TYPES,'Relationship type'),effectiveFrom=date(input.effectiveFrom,'Effective from');
     const status=input.status===undefined?'active':oneOf(input.status,RELATIONSHIP_STATUSES,'Relationship status'),effectiveTo=optionalDate(input.effectiveTo,'Effective to'),actor=uuid(input.actorIdentityId,'Actor identity ID');
+    if(status==='merged')fail('A new relationship cannot claim a merge.');
+    if(status==='ended'&&!effectiveTo||effectiveTo&&effectiveTo<effectiveFrom)fail('Relationship end date must be on or after its start date.');
     return tenantPool.withTransaction(tenant,async session=>{
       await requireActiveMembership(session,tenant,actor);
       const {rows:[row]}=await session.query(
         `/*relationship:insert*/ INSERT INTO relationships(tenant_id,relationship_id,from_party_id,to_party_id,type,status,effective_from,effective_to,created_at,updated_at)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::timestamptz,$9::timestamptz)
-         RETURNING tenant_id,relationship_id,from_party_id,to_party_id,type,status,effective_from,effective_to,version,created_at,updated_at`,
+         RETURNING tenant_id,relationship_id,from_party_id,to_party_id,type,status,effective_from::text,effective_to::text,version,created_at,updated_at`,
         [tenant,relationshipId,fromPartyId,toPartyId,type,status,effectiveFrom,effectiveTo,now()]
       );
       await appendEvent(session,{tenantId:tenant,targetType:'relationship',targetId:relationshipId,action:'relationship.created',actorIdentityId:actor,details:{type,fromPartyId,toPartyId}});
@@ -400,11 +402,31 @@ export function createCrmRepository({tenantPool,jobRepository=null,auditService=
     });
   }
 
+  async function updateRelationship(input){
+    const tenant=uuid(input.tenantId,'Tenant ID'),id=uuid(input.relationshipId,'Relationship ID'),actor=uuid(input.actorIdentityId,'Actor identity ID'),expected=version(input.expectedVersion);
+    const status=oneOf(input.status,new Set(['active','ended']),'Relationship status'),effectiveTo=optionalDate(input.effectiveTo,'Effective to'),reason=text(input.reason,'Change reason',1000);
+    if(reason.length<10)fail('Change reason must contain at least 10 characters.');
+    if(status==='ended'&&!effectiveTo||status==='active'&&effectiveTo)fail('Ended relationships require an end date; reactivation clears it.');
+    return tenantPool.withTransaction(tenant,async session=>{
+      await requireActiveMembership(session,tenant,actor);
+      const {rows:[current]}=await session.query(`/*relationship:lock*/ SELECT tenant_id,relationship_id,from_party_id,to_party_id,type,status,effective_from::text,effective_to::text,version,created_at,updated_at FROM relationships WHERE tenant_id=$1 AND relationship_id=$2 FOR UPDATE`,[tenant,id]);
+      if(!current)persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'Relationship was not found.');
+      if(Number(current.version)!==expected)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Relationship version conflict. Reload and review the saved record.');
+      if(current.status==='merged')persistenceFail(PERSISTENCE_CODES.CONFLICT,'Merged relationship history cannot be changed.');
+      if(current.status===status)fail('The relationship already has this status.');
+      if(effectiveTo&&effectiveTo<current.effective_from)fail('Relationship end date must be on or after its start date.');
+      const {rows:[updated]}=await session.query(`/*relationship:update*/ UPDATE relationships SET status=$4,effective_to=$5::date,version=version+1,updated_at=$6::timestamptz WHERE tenant_id=$1 AND relationship_id=$2 AND version=$3 RETURNING tenant_id,relationship_id,from_party_id,to_party_id,type,status,effective_from::text,effective_to::text,version,created_at,updated_at`,[tenant,id,expected,status,effectiveTo,now()]);
+      if(!updated)persistenceFail(PERSISTENCE_CODES.CONFLICT,'Relationship version conflict.');
+      await appendEvent(session,{tenantId:tenant,targetType:'relationship',targetId:id,action:'relationship.updated',actorIdentityId:actor,details:{reason,fromStatus:current.status,toStatus:status,fromEffectiveTo:current.effective_to,toEffectiveTo:effectiveTo,fromVersion:expected,toVersion:Number(updated.version)}});
+      return mapRelationship(updated);
+    });
+  }
+
   async function listRelationships(tenantId,{partyId=null,direction='both',limit=50,offset=0}={}){
     const tenant=uuid(tenantId,'Tenant ID'),take=count(limit,'Limit',100),skip=safeOffset(offset),party=partyId===null?null:uuid(partyId,'Party ID');
     if(!['both','from','to'].includes(direction))fail('Relationship direction is invalid.');
     const {rows}=await tenantPool.withTenantSession(tenant,session=>session.query(
-      `/*relationship:list*/ SELECT tenant_id,relationship_id,from_party_id,to_party_id,type,status,effective_from,effective_to,version,created_at,updated_at
+      `/*relationship:list*/ SELECT tenant_id,relationship_id,from_party_id,to_party_id,type,status,effective_from::text,effective_to::text,version,created_at,updated_at
        FROM relationships WHERE tenant_id=$1 AND ($2::uuid IS NULL OR (from_party_id=$2 AND $3::text IN ('from','both')) OR (to_party_id=$2 AND $3::text IN ('to','both')))
        ORDER BY effective_from DESC,relationship_id LIMIT $4 OFFSET $5`,
       [tenant,party,direction,take,skip]
@@ -800,8 +822,10 @@ export function createCrmRepository({tenantPool,jobRepository=null,auditService=
     const objectId=text(input.objectId,'Object ID',500),objectRevision=version(input.objectRevision),fileName=text(input.fileName,'File name',255);
     return tenantPool.withTransaction(tenant,async session=>{
       await getSubjectWithSession(session,tenant,subjectId);await requireActiveMembership(session,tenant,actor);
-      const {rows:[object]}=await session.query(`/*object:active*/ SELECT tenant_id,object_id,revision,content_type,size_bytes,state FROM object_metadata WHERE tenant_id=$1 AND object_id=$2 AND revision=$3 AND state='active' FOR SHARE`,[tenant,objectId,objectRevision]);
+      const {rows:[object]}=await session.query(`/*object:active*/ SELECT tenant_id,object_id,revision,content_type,size_bytes,state FROM object_metadata WHERE tenant_id=$1 AND object_id=$2 AND revision=$3 AND state='active' FOR UPDATE`,[tenant,objectId,objectRevision]);
       if(!object)persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'Active object revision was not found.');
+      const {rows:[managed]}=await session.query(`/*object:managed-document*/ SELECT 1 AS managed WHERE EXISTS(SELECT 1 FROM crm_document_revisions WHERE tenant_id=$1 AND object_id=$2 AND object_revision=$3) OR EXISTS(SELECT 1 FROM crm_document_scans WHERE tenant_id=$1 AND object_id=$2 AND object_revision=$3)`,[tenant,objectId,objectRevision]);
+      if(managed)persistenceFail(PERSISTENCE_CODES.ISOLATION,'Private document objects cannot be linked through legacy attachment metadata.');
       const {rows:[row]}=await session.query(`/*attachment:insert*/ INSERT INTO crm_attachment_links(tenant_id,link_id,subject_id,object_id,object_revision,file_name,content_type,size_bytes,actor_identity_id,occurred_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::timestamptz) RETURNING *`,[tenant,linkId,subjectId,objectId,objectRevision,fileName,object.content_type,object.size_bytes,actor,now()]);
       return mapAttachment(row);
     });
@@ -856,5 +880,5 @@ export function createCrmRepository({tenantPool,jobRepository=null,auditService=
     });
   }
 
-  return Object.freeze({createPerson,createOrganization,getParty,listParties,updateParty,createContact,listContacts,createRelationship,listRelationships,ensureDefaultPipeline,createLead,convertLead,changeOpportunityStage,listPipelines,listLeads,listOpportunities,getSubject,getSubjectType,getTaskSubject,listTasks,getTask,getNoteSubject,listNotes,createActivity,createTask,updateTask,processTaskReminder,createNote,getNote,reviseNote,linkAttachment,changeSubjectOwner,listTimeline});
+  return Object.freeze({createPerson,createOrganization,getParty,listParties,updateParty,createContact,listContacts,createRelationship,updateRelationship,listRelationships,ensureDefaultPipeline,createLead,convertLead,changeOpportunityStage,listPipelines,listLeads,listOpportunities,getSubject,getSubjectType,getTaskSubject,listTasks,getTask,getNoteSubject,listNotes,createActivity,createTask,updateTask,processTaskReminder,createNote,getNote,reviseNote,linkAttachment,changeSubjectOwner,listTimeline});
 }

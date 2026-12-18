@@ -29,7 +29,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {verifyPopulatedHistoryRecovery} from '../tests/fixtures/postgres-history-recovery.mjs';
 import {redactCertificationDiagnostic} from './certification-redaction.mjs';
-import {S3Client,PutObjectCommand,GetObjectCommand,DeleteObjectCommand,CreateBucketCommand,HeadBucketCommand} from '@aws-sdk/client-s3';
+import {S3Client,PutObjectCommand,GetObjectCommand,DeleteObjectCommand,CreateBucketCommand,HeadBucketCommand,PutBucketVersioningCommand,GetBucketVersioningCommand,ListObjectVersionsCommand,DeleteObjectsCommand,DeleteBucketCommand} from '@aws-sdk/client-s3';
 import {
  createPostgresPool,applyMigrations,planMigrations,readSchemaVersion,MIGRATIONS,SCHEMA_VERSION,MIGRATION_LEDGER_TABLE,
  createPostgresRepository,createSqliteRepository,runRepositoryConformance,
@@ -97,7 +97,11 @@ async function main(){
  }
  const s3=new S3Client({region:'us-east-1',endpoint:S3_ENDPOINT,forcePathStyle:true,credentials:{accessKeyId:S3_ACCESS_KEY,secretAccessKey:S3_SECRET_KEY},maxAttempts:1});
  const bucket=`wimblo-verify-${STAMP}`;
- try{await s3.send(new CreateBucketCommand({Bucket:bucket}));await s3.send(new HeadBucketCommand({Bucket:bucket}));}
+ try{
+  await s3.send(new CreateBucketCommand({Bucket:bucket}));await s3.send(new HeadBucketCommand({Bucket:bucket}));
+  await s3.send(new PutBucketVersioningCommand({Bucket:bucket,VersioningConfiguration:{Status:'Enabled'}}));
+  equal((await s3.send(new GetBucketVersioningCommand({Bucket:bucket}))).Status,'Enabled','private test bucket versioning');
+ }
  catch(e){
   line(`\nFATAL: no S3-compatible object store at the configured target. Start the dedicated MinIO container documented at the top of this file.\n  ${e.message}\n`);
   await admin.end().catch(()=>{});
@@ -511,7 +515,7 @@ async function main(){
    return {size:stored.size,sha256:stored.sha256.slice(0,16)+'…',contentType:stored.contentType,encryption:stored.encryptionAlgorithm,custody:stored.custody,region:stored.region,providerVersion:stored.providerVersion};
   });
   await step('the bytes actually held by the object store are ciphertext, not the document',async()=>{
-   const raw=await s3.send(new GetObjectCommand({Bucket:bucket,Key:stored.objectKey}));
+   const raw=await s3.send(new GetObjectCommand({Bucket:bucket,Key:stored.objectKey,VersionId:stored.providerVersion}));
    const chunks=[];for await(const part of raw.Body)chunks.push(Buffer.from(part));
    const onDisk=Buffer.concat(chunks);
    assert(!onDisk.includes(Buffer.from('%PDF-1.7')),'plaintext document header found in the stored object');
@@ -564,7 +568,7 @@ async function main(){
    const requested=await store.requestDeletion(deletionRef,{reason:'synthetic verification'});
    const deleted=await store.confirmDeletion(deletionRef);
    await throws(()=>store.get(deletionRef),PERSISTENCE_CODES.NOT_FOUND,'read after deletion');
-   const gone=await (async()=>{try{await s3.send(new GetObjectCommand({Bucket:bucket,Key:deletionObject.objectKey}));return false;}catch{return true;}})();
+   const gone=await (async()=>{try{await s3.send(new GetObjectCommand({Bucket:bucket,Key:deletionObject.objectKey,VersionId:deletionObject.providerVersion}));return false;}catch{return true;}})();
    assert(gone,'the object bytes are still present in the store after a confirmed deletion');
    assert((await store.get({tenantId:tenantA,objectId:'grant-agreement',revision:1})).bytes.equals(document),'the retained original must survive the deletion check');
    return {states:['active',requested.state,deleted.state],deletedAt:deleted.deletedAt,bytesRemoved:gone,tombstoneRetained:true};
@@ -583,7 +587,17 @@ async function main(){
    await s.query(`DROP ROLE IF EXISTS ${APP_ROLE}`);
   }).catch(()=>{});
   await admin.end().catch(()=>{});
-  s3.destroy?.();
+  try{
+   // Only this run's generated bucket; remove exact versions and delete markers.
+   for(;;){
+    const page=await s3.send(new ListObjectVersionsCommand({Bucket:bucket,MaxKeys:1000}));
+    const Objects=[...(page.Versions||[]),...(page.DeleteMarkers||[])].map(({Key,VersionId})=>({Key,VersionId}));
+    if(!Objects.length)break;
+    const removed=await s3.send(new DeleteObjectsCommand({Bucket:bucket,Delete:{Objects,Quiet:true}}));
+    if(removed.Errors?.length)throw new Error('Private verification bucket cleanup was incomplete.');
+   }
+   await s3.send(new DeleteBucketCommand({Bucket:bucket}));
+  }finally{s3.destroy?.();}
  }
 
  const passed=results.filter(r=>r.passed).length;

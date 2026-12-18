@@ -87,6 +87,11 @@ export function resolveSaasRuntimeConfig(env=process.env,root=process.cwd()){
  if(!tenantUrl||!controlUrl)fail('SaaS production database URLs must authenticate certificates and hostnames with sslmode=verify-full and cannot override authority host or port.');
  if(tenantUrl.username.toLowerCase()===controlUrl.username.toLowerCase())fail('SaaS tenant and control databases require distinct runtime roles.');
  if(rejectedLegacySetting(env))fail('SaaS production rejects evaluator, demo, temporary-storage and synchronous PostgreSQL settings.');
+ if(env.DOCUMENT_ENCRYPTION_KEY!==undefined){
+  if(!key32(env.DOCUMENT_ENCRYPTION_KEY))fail('SaaS production DOCUMENT_ENCRYPTION_KEY must be a valid 32-byte key.');
+  const decode=value=>Buffer.from(value,/^[a-f0-9]{64}$/i.test(value)?'hex':'base64');
+  if([env.MFA_ENCRYPTION_KEY,env.BACKUP_ENCRYPTION_KEY].some(value=>key32(value)&&decode(value).equals(decode(env.DOCUMENT_ENCRYPTION_KEY))))fail('SaaS production DOCUMENT_ENCRYPTION_KEY must be separate from MFA and backup encryption keys.');
+ }
  if(!key32(env.MFA_ENCRYPTION_KEY))fail('SaaS production requires a valid 32-byte MFA_ENCRYPTION_KEY.');
  if(typeof env.SESSION_SECRET!=='string'||Buffer.byteLength(env.SESSION_SECRET,'utf8')<32)fail('SaaS production requires SESSION_SECRET with at least 32 bytes.');
  if(!key32(env.BACKUP_ENCRYPTION_KEY))fail('SaaS production requires a valid 32-byte BACKUP_ENCRYPTION_KEY.');
@@ -115,10 +120,22 @@ export function resolveSaasRuntimeConfig(env=process.env,root=process.cwd()){
   provider:storageProvider,bucket:env.DOCUMENT_STORAGE_BUCKET,namespace:env.DOCUMENT_STORAGE_NAMESPACE,region:env.AWS_REGION,endpoint:documentEndpoint,privateConfirmed:true,
   credentials:Object.freeze({accessKeyId:env.AWS_ACCESS_KEY_ID,secretAccessKey:env.AWS_SECRET_ACCESS_KEY,...(env.AWS_SESSION_TOKEN?{sessionToken:env.AWS_SESSION_TOKEN}:{})})
  });
+ let documentScanner=null;
+ if(env.CLAMAV_SOCKET_PATH!==undefined||env.CLAMAV_HOST!==undefined||env.CLAMAV_PORT!==undefined){
+  if(env.CLAMAV_SOCKET_PATH!==undefined){
+   if(!isAbsolute(env.CLAMAV_SOCKET_PATH)||env.CLAMAV_SOCKET_PATH.includes('\0')||env.CLAMAV_HOST!==undefined||env.CLAMAV_PORT!==undefined)fail('SaaS document scanner requires an absolute CLAMAV_SOCKET_PATH or loopback host and port.');
+   documentScanner={socketPath:env.CLAMAV_SOCKET_PATH};
+  }else{
+   if(!['127.0.0.1','::1'].includes(env.CLAMAV_HOST)||env.CLAMAV_PORT===undefined)fail('SaaS document scanner CLAMAV_HOST must be a literal loopback address with CLAMAV_PORT.');
+   documentScanner={host:env.CLAMAV_HOST,port:integer(env,'CLAMAV_PORT',{min:1,max:65535,defaultValue:3310})};
+  }
+  documentScanner=Object.freeze({...documentScanner,timeoutMs:integer(env,'CLAMAV_TIMEOUT_MS',{min:1,max:30000,defaultValue:5000})});
+ }
  const publicMetadata=()=>Object.freeze({mode:'saas',processRole:env.PROCESS_ROLE,appOrigin,cookieName,objectStorage:Object.freeze({provider:storageProvider,region:env.AWS_REGION,privateConfirmed:true}),http,limits});
  return Object.freeze({
   mode:'saas',root:resolve(root),processRole:env.PROCESS_ROLE,appOrigin,cookieName,
   tenantDatabaseUrl:env.DATABASE_URL,controlDatabaseUrl:env.CONTROL_DATABASE_URL,
+  documentScanner,documentEncryptionKey:env.DOCUMENT_ENCRYPTION_KEY||null,documentResidencyConfirmed:env.DATA_RESIDENCY_CONFIRMED==='true',
   mfaEncryptionKey:env.MFA_ENCRYPTION_KEY,sessionSecret:env.SESSION_SECRET,backupEncryptionKey:env.BACKUP_ENCRYPTION_KEY,
   objectStorage,backupStorage:Object.freeze({provider:backupProvider,bucket:env.BACKUP_STORAGE_BUCKET,namespace:env.BACKUP_STORAGE_NAMESPACE,region:env.BACKUP_AWS_REGION||env.AWS_REGION,endpoint:backupEndpoint,privateConfirmed:true}),network,
   http,limits,publicMetadata

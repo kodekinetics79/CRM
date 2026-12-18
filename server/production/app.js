@@ -1,3 +1,6 @@
+import {createCrmDocumentRepository} from './crmDocumentRepository.js';
+import {createCrmDocumentService} from './crmDocumentService.js';
+import {installCrmDocumentRoutes} from './crmDocumentRoutes.js';
 import express from 'express';
 import helmet from 'helmet';
 import {join} from 'node:path';
@@ -47,7 +50,7 @@ function createRateLimit({clock,limit=10,windowMs=5*60_000,maxKeys=10_000,keyFor
  };
 }
 
-function defaultServices({config,controlPool,tenantPool,clock}){
+function defaultServices({config,controlPool,tenantPool,clock,objectStoreForTenant,scanDocument}){
  const repository=createControlRepository({pool:controlPool,clock:()=>new Date(nowMs(clock))});
  const controlRepository=createControlRepository({pool:controlPool,clock:()=>new Date(nowMs(clock))});
  const identityService=createIdentityService({repository,passwordHash,verifyPassword,invitationSecret:derivedSecret(config.sessionSecret,'invitation-signing'),clock:()=>new Date(nowMs(clock))});
@@ -72,6 +75,7 @@ function defaultServices({config,controlPool,tenantPool,clock}){
   // Grants reads gifts only through the fundraising service (which authorizes fundraising itself); without it, links are forbidden and reconciliation is unavailable.
   grantsService:createGrantsService({repository:grantsRepository,moduleService,giftReader:giftReaderFor(fundraisingService),summary:createGrantsSummary({tenantPool,moduleService,clock:()=>new Date(nowMs(clock))}),clock:()=>new Date(nowMs(clock))}),
   fundraisingReceiptInstaller:(router,{guards})=>installFundraisingReceiptRoutes(router,{receiptService:createFundraisingReceiptService({tenantPool,moduleService,auditService,clock:()=>new Date(nowMs(clock))}),annualReceiptService:createAnnualReceiptService({tenantPool,moduleService,auditService,clock:()=>new Date(nowMs(clock))}),guards}),
+  crmDocumentService:createCrmDocumentService({repository:createCrmDocumentRepository({tenantPool,auditService}),moduleService,objectStoreForTenant,scanDocument}),
   crmService:createCrmService({repository:crmRepository,moduleService,memberDirectory:identityService}),
   crmReportingService:createCrmReportingService({tenantPool,moduleService,auditService,clock:()=>new Date(nowMs(clock))}),
   crmImportService:createCrmImportService({tenantPool,moduleService,reconciliationSecret:derivedSecret(config.sessionSecret,'crm-import-reconciliation'),auditService,clock:()=>new Date(nowMs(clock))})
@@ -83,14 +87,14 @@ const ipKey=req=>`ip:${req.ip||'unknown'}`;
 const accountKey=req=>{const email=req.body?.email;return typeof email==='string'&&email.trim()?`account:${email.trim().toLowerCase().slice(0,320)}`:ipKey(req);};
 const challengeKey=req=>{const token=req.body?.challengeToken;return typeof token==='string'&&token?`challenge:${createHash('sha256').update(token.slice(0,4096)).digest('base64url')}`:ipKey(req);};
 const stderrSink=line=>process.stderr.write(`${JSON.stringify(line)}\n`);
-const BULK_PATHS=['/api/crm/exports','/api/crm/reports/execute','/api/crm/imports','/api/crm/imports/*path'];
+const BULK_PATHS=['/api/crm/subjects/:subjectId/documents','/api/crm/subjects/:subjectId/documents/:documentId/revisions','/api/crm/exports','/api/crm/reports/execute','/api/crm/imports','/api/crm/imports/*path'];
 
-export function createProductionApp({config,controlPool,tenantPool,clock=()=>new Date(),services=null,log=stderrSink}={}){
+export function createProductionApp({config,controlPool,tenantPool,clock=()=>new Date(),services=null,objectStoreForTenant=null,scanDocument=null,log=stderrSink}={}){
  if(!config||config.processRole!=='web')throw new TypeError('Production application requires the web process role.');
  if(!controlPool||typeof controlPool.healthy!=='function'||!tenantPool||typeof tenantPool.healthy!=='function')throw new TypeError('Production application requires isolated control and tenant pools.');
  const renderProxy=config.network?.trustedProxyProvider==='render';
  if(!renderProxy&&(!Array.isArray(config.network?.trustedProxyCidrs)||!config.network.trustedProxyCidrs.length))throw new TypeError('Production application requires an explicit trusted proxy allowlist.');
- const app=express(),resolved=services||defaultServices({config,controlPool,tenantPool,clock});
+ const app=express(),resolved=services||defaultServices({config,controlPool,tenantPool,clock,objectStoreForTenant,scanDocument});
  app.disable('x-powered-by');app.set('trust proxy',renderProxy?1:config.network.trustedProxyCidrs);
  // Render shortcut: trust exactly the one platform hop, so req.ip is the address that hop appended, never a client-supplied leftmost value.
  app.use(helmet({contentSecurityPolicy:{directives:{defaultSrc:["'self'"],baseUri:["'none'"],frameAncestors:["'none'"],objectSrc:["'none'"],scriptSrc:["'self'"],styleSrc:["'self'"],imgSrc:["'self'",'data:'],connectSrc:["'self'"]}},crossOriginEmbedderPolicy:{policy:'require-corp'}}));
@@ -133,6 +137,7 @@ export function createProductionApp({config,controlPool,tenantPool,clock=()=>new
  app.locals.moduleService=resolved.moduleService;if(resolved.auditService)installOperatorAuditRoutes(app,{auditService:resolved.auditService,requireTenantSession:auth.requireTenantSession,requireRecentAuthentication:auth.requireRecentAuthentication});installModuleRoutes(app,{moduleService:resolved.moduleService,requireTenantSession:auth.requireTenantSession,requireCsrf:auth.requireCsrf,requireRecentAuthentication:auth.requireRecentAuthentication});
  if(resolved.fundraisingService)installFundraisingRoutes(app,{fundraisingService:resolved.fundraisingService,requireTenantSession:auth.requireTenantSession,requireCsrf:auth.requireCsrf,requireRecentAuthentication:auth.requireRecentAuthentication,requireModule,receiptInstaller:resolved.fundraisingReceiptInstaller??null});
  if(resolved.grantsService)installGrantsRoutes(app,{grantsService:resolved.grantsService,requireTenantSession:auth.requireTenantSession,requireCsrf:auth.requireCsrf,requireRecentAuthentication:auth.requireRecentAuthentication,requireModule});
+ if(resolved.crmDocumentService)installCrmDocumentRoutes(app,{documentService:resolved.crmDocumentService,requireTenantSession:auth.requireTenantSession,requireCsrf:auth.requireCsrf,requireRecentAuthentication:auth.requireRecentAuthentication});
  if(resolved.crmService)installCrmRoutes(app,{crmService:resolved.crmService,crmReportingService:resolved.crmReportingService,crmImportService:resolved.crmImportService,requireTenantSession:auth.requireTenantSession,requireCsrf:auth.requireCsrf,requireRecentAuthentication:auth.requireRecentAuthentication});
  if(typeof config.root==='string')app.use(express.static(join(config.root,'dist'),{dotfiles:'deny',fallthrough:true,index:'index.html'}));
  app.use((req,res)=>res.status(404).json({error:'Not found.',code:'NOT_FOUND'}));

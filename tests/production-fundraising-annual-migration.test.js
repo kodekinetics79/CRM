@@ -67,8 +67,8 @@ test('migration 24 is appended after 23, history 1-23 is checksum-pinned except 
  const history=MIGRATIONS.filter(entry=>entry.version<=23&&entry.version!==20).map(entry=>entry.checksum);
  assert.equal(history.length,22);
  assert.equal(createHash('sha256').update(history.join('\n')).digest('hex'),'c6e888e68888f689f95b7fe629cc7c36eea8b3b7b2a457194f12301d6d8ef112');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,23))).pending.map(entry=>entry.version),[VERSION,25,26,27,28,29],'a v23 database upgrades by applying this migration and later forward migrations');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,21))).pending.map(entry=>entry.version),[22,23,VERSION,25,26,27,28,29]);
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,23))).pending.map(entry=>entry.version),[VERSION,25,26,27,28,29,30],'a v23 database upgrades by applying this migration and later forward migrations');
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,21))).pending.map(entry=>entry.version),[22,23,VERSION,25,26,27,28,29,30]);
 });
 
 test('exactly two tables are created with the contracted column names, tenant_id first, referencing tenants',()=>{
@@ -267,12 +267,12 @@ test('applying it runs after a bounded lock wait in one transaction, requires a 
   return {rows:[],rowCount:0};
  }};
  const result=await applyMigrations(session);
- assert.deepEqual(result.applied.map(entry=>entry.version),[VERSION,25,26,27,28,29]);
+ assert.deepEqual(result.applied.map(entry=>entry.version),[VERSION,25,26,27,28,29,30]);
  const begin=log.indexOf('BEGIN');
  assert.equal(log[begin+1],"SET LOCAL lock_timeout = '3s'");
  assert.deepEqual(log.slice(begin+2,begin+2+migration().statements.length),migration().statements);
  assert.ok(log.some(sql=>sql.includes('FROM pg_roles')));
- assert.equal(log.filter(sql=>sql.startsWith(`INSERT INTO ${MIGRATION_LEDGER_TABLE}`)).length,6);
+ assert.equal(log.filter(sql=>sql.startsWith(`INSERT INTO ${MIGRATION_LEDGER_TABLE}`)).length,7);
  assert.equal(log.at(-1),'COMMIT');
 });
 

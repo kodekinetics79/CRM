@@ -46,6 +46,35 @@ const organizationRow=(partyId,version=1)=>({
   created_at:now,updated_at:now
 });
 
+test('relationship lifecycle is versioned and retains trusted actor, prior state and reason',async()=>{
+ const relationshipId=randomUUID(),fromPartyId=randomUUID(),toPartyId=randomUUID();
+ let saved={tenant_id:tenantId,relationship_id:relationshipId,from_party_id:fromPartyId,to_party_id:toPartyId,type:'employee',status:'active',effective_from:'2026-01-01',effective_to:null,version:1,created_at:now,updated_at:now};
+ const f=scriptedPool((sql,values)=>{
+  if(sql.includes('relationship:lock'))return {rows:[{...saved}],rowCount:1};
+  if(sql.includes('relationship:update')){assert.deepEqual(values.slice(0,3),[tenantId,relationshipId,saved.version]);saved={...saved,status:values[3],effective_to:values[4],version:saved.version+1};return {rows:[saved],rowCount:1};}
+  if(sql.includes('party-event:insert'))return {rows:[],rowCount:1};
+ });
+ const repository=createCrmRepository({tenantPool:f.pool,clock}),base={tenantId,relationshipId,actorIdentityId,reason:'Confirmed employment ended'};
+ const ended=await repository.updateRelationship({...base,status:'ended',effectiveTo:'2026-02-01',expectedVersion:1});
+ assert.equal(ended.version,2);assert.equal(ended.status,'ended');assert.equal(ended.effectiveTo,'2026-02-01');
+ await assert.rejects(()=>repository.updateRelationship({...base,status:'active',effectiveTo:null,expectedVersion:1}),/version|conflict/i);
+ const reopened=await repository.updateRelationship({...base,status:'active',effectiveTo:null,expectedVersion:2,reason:'Confirmed employment resumed'});
+ assert.equal(reopened.version,3);assert.equal(reopened.effectiveTo,null);
+ const events=f.calls.filter(call=>call.sql.includes('party-event:insert'));
+ assert.equal(events.length,2);
+ for(const event of events){assert.ok(event.values.includes(actorIdentityId));assert.ok(event.values.includes('relationship.updated'));}
+ const detail=JSON.parse(events[0].values.find(value=>typeof value==='string'&&value.startsWith('{')));
+ assert.equal(detail.reason,base.reason);assert.equal(detail.fromStatus,'active');assert.equal(detail.toStatus,'ended');assert.equal(detail.fromVersion,1);assert.equal(detail.toVersion,2);
+});
+
+test('relationship changes refuse invalid calendar dates, forged merge states and missing reasons',async()=>{
+ const f=scriptedPool(()=>{throw new Error('Validation must precede database access');}),repository=createCrmRepository({tenantPool:f.pool,clock});
+ const base={tenantId,relationshipId:randomUUID(),actorIdentityId,expectedVersion:1,status:'ended',effectiveTo:'2026-02-01',reason:'Confirmed relationship ended'};
+ for(const patch of [{effectiveTo:'2026-02-30'},{effectiveTo:null},{status:'merged'},{status:'active',effectiveTo:'2026-02-01'},{reason:'short'},{expectedVersion:0}])await assert.rejects(()=>repository.updateRelationship({...base,...patch}),error=>error instanceof PersistenceError&&error.code===PERSISTENCE_CODES.INVALID);
+ for(const effectiveFrom of ['2026-02-30','2026-13-01'])await assert.rejects(()=>repository.createRelationship({tenantId,actorIdentityId,fromPartyId:randomUUID(),toPartyId:randomUUID(),type:'employee',effectiveFrom}),error=>error.code===PERSISTENCE_CODES.INVALID);
+ assert.equal(f.calls.length,0);
+});
+
 test('repository creates one person party and its typed subtype in one transaction',async()=>{
   const partyId=randomUUID();
   const f=scriptedPool(sql=>sql.includes('INSERT INTO parties')?{rows:[personRow(partyId)],rowCount:1}:sql.includes('INSERT INTO people')?{rows:[{first_name:'Ada',middle_name:null,last_name:'Lovelace',preferred_name:null,birth_date:'1985-12-10',is_deceased:false}],rowCount:1}:{rows:[],rowCount:0});

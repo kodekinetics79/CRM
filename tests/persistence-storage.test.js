@@ -143,6 +143,20 @@ test('a failed upload leaves a staged, unreadable revision instead of a readable
  });
 });
 
+test('versionless upload acknowledgements stay staged and previously unpinned objects cannot be read',async()=>{
+ for(const version of [undefined,null,'','null','undefined','  ',42]){
+  const catalog=createMemoryObjectCatalog(),backend=createMemoryObjectBackend(),put=backend.put;
+  backend.put=async(...args)=>{await put(...args);return {version};};
+  const s=store({backend,catalog}),ref={tenantId:TENANT,objectId:'unpinned',revision:1};
+  await assert.rejects(()=>s.put({...ref,bytes:document,contentType:'application/pdf'}),/provider version/);
+  assert.equal((await s.describe(ref)).state,'staged');
+  await catalog.update(ref,{state:'active',providerVersion:version});
+  let reads=0;backend.get=async()=>{reads++;return document;};
+  await assert.rejects(()=>s.get(ref),/provider version/);
+  assert.equal(reads,0,'never fall back to the latest object');
+ }
+});
+
 test('retention extends but never shortens, holds block deletion, and deletion is two-step with a tombstone',async()=>{
  let today=new Date('2026-09-15T00:00:00.000Z');
  const backend=createMemoryObjectBackend();
@@ -153,6 +167,7 @@ test('retention extends but never shortens, holds block deletion, and deletion i
  await assert.rejects(()=>s.setRetention(ref,'2027-01-01'),/extended but not shortened/);
  assert.equal((await s.setRetention(ref,'2031-06-30')).retainUntil,'2031-06-30');
  await assert.rejects(async()=>s.setRetention(ref,'30 June 2031'),/ISO calendar dates/);
+ await assert.rejects(()=>s.setRetention(ref,'2031-02-30'),/ISO calendar dates/);
  await assert.rejects(()=>s.requestDeletion(ref),error=>{
   assert.equal(error.code,PERSISTENCE_CODES.CONFLICT);
   assert.match(error.message,/retained until 2031-06-30/);
@@ -296,4 +311,26 @@ test('a tampered archive, a wrong key, a wrong tenant and a non-empty target are
   await assert.rejects(()=>createTenantBackup({repository:source,encryptionKey:'too-short'}),/32-byte hex or base64 key/);
   await assert.rejects(()=>verifyRestore({restored:seeded()}),/needs a manifest or a live source/);
  }finally{source.close();}
+});
+
+test('catalogue tampering cannot redirect private reads to another tenant or deployment namespace',async()=>{
+ const catalog=createMemoryObjectCatalog(),backend=createMemoryObjectBackend(),s=store({catalog,backend});
+ const own={tenantId:TENANT,objectId:'own',revision:1},foreign={tenantId:OTHER,objectId:'other',revision:1};
+ await s.put({...own,bytes:document,contentType:'application/pdf'});
+ const privateBytes=Buffer.from('%PDF-1.7\nOther tenant secret\n'),other=await s.put({...foreign,bytes:privateBytes,contentType:'application/pdf'});
+ await catalog.update(own,{objectKey:other.objectKey,providerVersion:other.providerVersion,sha256:other.sha256,ciphertextSha256:other.ciphertextSha256,size:other.size});
+ await assert.rejects(()=>s.get(own),/tenant|namespace|custody/);
+ const sameTenant=await s.put({tenantId:TENANT,objectId:'different',bytes:document,contentType:'application/pdf'});
+ await catalog.update(own,{objectKey:sameTenant.objectKey});
+ await assert.rejects(()=>s.get(own),/tenant|namespace|custody/);
+});
+
+
+test('invalid private object references are refused before any catalogue or provider access',async()=>{
+ let lookups=0,reads=0;
+ const s=store({catalog:{...createMemoryObjectCatalog(),async find(){lookups++;return null;}},backend:{...createMemoryObjectBackend(),async get(){reads++;return Buffer.alloc(0);}}});
+ const refs=[...['bad/../id','','bad%2fid','a'.repeat(101),null].map(objectId=>({tenantId:TENANT,objectId,revision:1})),...[0,-1,1.5,'1',Number.MAX_SAFE_INTEGER+1,null].map(revision=>({tenantId:TENANT,objectId:'doc',revision}))];
+ for(const ref of refs)for(const operation of ['describe','get','setLegalHold','setRetention','requestDeletion','confirmDeletion'])
+  await assert.rejects(()=>s[operation](ref,...(operation==='setRetention'?['2030-01-01']:[])),error=>error.code===PERSISTENCE_CODES.INVALID,`${operation}: ${JSON.stringify(ref)}`);
+ assert.equal(lookups,0);assert.equal(reads,0);
 });

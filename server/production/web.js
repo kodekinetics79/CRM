@@ -1,3 +1,5 @@
+import {createClamAvDocumentScanner} from './crmDocumentScanner.js';
+import {createCrmDocumentStoreFactory} from './crmDocumentStorage.js';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {resolveSaasRuntimeConfig} from './runtimeConfig.js';
@@ -27,7 +29,7 @@ export async function certifyWebDependencies({tenantPool,controlPool,documentSto
 
 export async function main(env=process.env){
  const config=resolveSaasRuntimeConfig(env,process.cwd()),overrides={max:config.limits.dbPoolMax};
- const tenantPool=poolFromEnv(env,overrides),controlPool=controlPoolFromEnv(env,overrides),documentStorage=createObjectStorageFromEnv(env),backupStorage=createBackupStorageFromEnv(env),app=createProductionApp({config,controlPool,tenantPool});
+ const tenantPool=poolFromEnv(env,overrides),controlPool=controlPoolFromEnv(env,overrides),documentStorage=createObjectStorageFromEnv(env),backupStorage=createBackupStorageFromEnv(env),objectStoreForTenant=createCrmDocumentStoreFactory({config,tenantPool,documentStorage}),app=createProductionApp({config,controlPool,tenantPool,objectStoreForTenant,scanDocument:config.documentScanner?createClamAvDocumentScanner(config.documentScanner):null});
  const runtime=await startWebRuntime({config,app,pools:[controlPool,tenantPool],verify:()=>certifyWebDependencies({tenantPool,controlPool,documentStorage,backupStorage}),listen:value=>new Promise((resolveListen,reject)=>{const server=value.listen(config.http.port,config.http.host,()=>resolveListen(server));server.once('error',reject);})});
  const shutdown=()=>runtime.close().catch(error=>{process.stderr.write(`Wimblo web shutdown failed: ${error.message}\n`);process.exitCode=1;});process.once('SIGTERM',shutdown);process.once('SIGINT',shutdown);
  return runtime;

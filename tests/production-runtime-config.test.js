@@ -95,3 +95,18 @@ test('idle job polling interval defaults to one second, is configurable, and ref
  assert.equal(resolveSaasRuntimeConfig({...validEnv(),JOB_IDLE_POLL_MS:'30000'},'/srv/wimblo').limits.jobIdlePollMs,30000);
  for(const bad of ['249','60001','1.5','abc'])assert.throws(()=>resolveSaasRuntimeConfig({...validEnv(),JOB_IDLE_POLL_MS:bad},'/srv/wimblo'),/JOB_IDLE_POLL_MS/);
 });
+
+test('document encryption uses a separately configured key and never public metadata',()=>{
+ const env=validEnv();assert.equal(resolveSaasRuntimeConfig(env,'/srv/wimblo').documentEncryptionKey,null);
+ for(const key of ['bad',env.MFA_ENCRYPTION_KEY,env.BACKUP_ENCRYPTION_KEY])assert.throws(()=>resolveSaasRuntimeConfig({...env,DOCUMENT_ENCRYPTION_KEY:key},'/srv/wimblo'),/DOCUMENT_ENCRYPTION_KEY/);
+ const key='c'.repeat(64),config=resolveSaasRuntimeConfig({...env,DOCUMENT_ENCRYPTION_KEY:key},'/srv/wimblo');
+ assert.equal(config.documentEncryptionKey,key);assert.equal(JSON.stringify(config.publicMetadata()).includes(key),false);
+});
+
+test('document scanner is optional but configured endpoints must be local and bounded',()=>{
+ const env=validEnv();assert.equal(resolveSaasRuntimeConfig(env,'/srv/wimblo').documentScanner,null);
+ assert.deepEqual(resolveSaasRuntimeConfig({...env,CLAMAV_SOCKET_PATH:'/run/clamav/clamd.sock'},'/srv/wimblo').documentScanner,{socketPath:'/run/clamav/clamd.sock',timeoutMs:5000});
+ assert.deepEqual(resolveSaasRuntimeConfig({...env,CLAMAV_HOST:'127.0.0.1',CLAMAV_PORT:'3310'},'/srv/wimblo').documentScanner,{host:'127.0.0.1',port:3310,timeoutMs:5000});
+ for(const bad of [{CLAMAV_SOCKET_PATH:'relative.sock'},{CLAMAV_HOST:'scanner.example',CLAMAV_PORT:'3310'},{CLAMAV_HOST:'127.0.0.1'},{CLAMAV_HOST:'127.0.0.1',CLAMAV_PORT:'0'},{CLAMAV_SOCKET_PATH:'/run/clamd.sock',CLAMAV_HOST:'127.0.0.1'},{CLAMAV_SOCKET_PATH:'/run/clamd.sock',CLAMAV_TIMEOUT_MS:'30001'}])assert.throws(()=>resolveSaasRuntimeConfig({...env,...bad},'/srv/wimblo'),/scanner|CLAMAV/);
+ const configured=resolveSaasRuntimeConfig({...env,CLAMAV_SOCKET_PATH:'/run/clamav/clamd.sock'},'/srv/wimblo');assert.equal(JSON.stringify(configured.publicMetadata()).includes('/run/clamav'),false);
+});

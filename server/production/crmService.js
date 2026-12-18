@@ -49,6 +49,7 @@ export function createCrmService({repository,moduleService,memberDirectory=null}
     updateParty:async input=>{await writeContext(input.tenantId,input.actorRole);return repository.updateParty(input);},
     createContact:async input=>{await writeContext(input.tenantId,input.actorRole);return repository.createContact(input);},
     createRelationship:async input=>{await writeContext(input.tenantId,input.actorRole);return repository.createRelationship(input);},
+    updateRelationship:async input=>{await writeContext(input.tenantId,input.actorRole);return repository.updateRelationship(input);},
     getParty:async input=>{await readContext(input.tenantId,input.actorRole);return repository.getParty(input.tenantId,input.partyId);},
     listParties:async input=>{await readContext(input.tenantId,input.actorRole);return repository.listParties(input.tenantId,input);},
     listContacts:async input=>{await readContext(input.tenantId,input.actorRole);return repository.listContacts(input.tenantId,input);},

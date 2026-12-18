@@ -35,18 +35,19 @@ export function localDatabaseUrl(value=process.env.WIMBLO_FOUNDATION_VERIFY_PG_U
 }
 
 // Only identities, memberships and core entitlement are provisioned. All business records start empty.
-export async function createProductionHarness(root,onCleanupReady=()=>{}){
+export async function createProductionHarness(root,onCleanupReady=()=>{},{configureDocuments=null}={}){
  const base=localDatabaseUrl();
  const stamp=`${process.pid}_${randomBytes(8).toString('hex')}`;
  const database=`wimblo_browser_${stamp}`,tenantRole=`wimblo_browser_t_${stamp}`,controlRole=`wimblo_browser_c_${stamp}`;
  const rolePassword=randomBytes(24).toString('hex'),mfaKey=randomBytes(32).toString('hex');
  const admin=createPostgresPool({connectionString:base.toString(),acquireAttempts:1,connectionTimeoutMs:3000,max:1});
- const pools=[],createdRoles=[];
+ const pools=[],createdRoles=[],documentCleanups=[];
  let directory,server,databaseCreated=false,cleanupPromise;
  const cleanup=()=>cleanupPromise??=(async()=>{
   const errors=[];
   const attempt=async action=>{try{await action();}catch(error){errors.push(error);}};
   if(server)await attempt(()=>new Promise((resolve,reject)=>{server.close(error=>error?reject(error):resolve());server.closeAllConnections();}));
+  for(const cleanupDocument of documentCleanups.reverse())await attempt(cleanupDocument);
   for(const pool of pools.reverse())await attempt(()=>pool.end());
   if(databaseCreated)await attempt(()=>admin.withAdminSession(session=>session.query(`DROP DATABASE ${identifier(database)} WITH (FORCE)`)));
   for(const role of createdRoles.reverse())await attempt(()=>admin.withAdminSession(session=>session.query(`DROP ROLE ${identifier(role)}`)));
@@ -115,7 +116,8 @@ export async function createProductionHarness(root,onCleanupReady=()=>{}){
    sessionSecret:randomBytes(48).toString('hex'),network:{trustedProxyCidrs:['127.0.0.1/32']},
    limits:{dbPoolMax:4,jobConcurrency:2,jobLeaseMs:30_000},http:{host:'127.0.0.1',port:server.address().port}};
   const securityEvents=[];
-  server.on('request',createProductionApp({config,controlPool,tenantPool,log:event=>securityEvents.push(event)}));
+  const documents=configureDocuments?await configureDocuments({tenantPool,registerCleanup:action=>documentCleanups.push(action)}):{};
+  server.on('request',createProductionApp({config,controlPool,tenantPool,objectStoreForTenant:documents.objectStoreForTenant,scanDocument:documents.scanDocument,log:event=>securityEvents.push(event)}));
   return {origin,accounts,tenantPool,securityEvents,database,schemaVersion:SCHEMA_VERSION,cleanup,
    grantMembership:input=>repository.createMembership({...input,membershipId:randomUUID()}),
    revokeSessions:input=>repository.revokeSessions(input)};

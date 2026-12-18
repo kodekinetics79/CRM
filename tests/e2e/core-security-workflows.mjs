@@ -9,7 +9,7 @@ export async function runCoreSecurityWorkflows({page,harness,account,mobile,part
   const statuses=[];
   for(const token of [null,'forged-token']){
    const headers={'Content-Type':'application/json'};if(token)headers['X-CSRF-Token']=token;
-   statuses.push((await fetch(`/api/crm/parties/${partyId}`,{method:'PATCH',headers,body:JSON.stringify({displayName:'Unauthorized change',expectedVersion:1})})).status);
+   const response=await fetch(`/api/crm/parties/${partyId}`,{method:'PATCH',headers,body:JSON.stringify({displayName:'Unauthorized change',expectedVersion:1})});statuses.push(response.status);await response.arrayBuffer();
   }
   return statuses;
  },party.partyId);
@@ -36,6 +36,7 @@ export async function runCoreSecurityWorkflows({page,harness,account,mobile,part
   const me=await fetch('/api/auth/me').then(r=>r.json());
   const read=await fetch(`/api/crm/parties/${partyId}`);
   const write=await fetch(`/api/crm/parties/${partyId}`,{method:'PATCH',headers:{'Content-Type':'application/json','X-CSRF-Token':me.csrfToken},body:JSON.stringify({displayName:'Cross tenant write',expectedVersion:1})});
+  await Promise.all([read.arrayBuffer(),write.arrayBuffer()]);
   const list=await fetch('/api/crm/parties').then(r=>r.json());
   return {read:read.status,write:write.status,ids:list.parties.map(p=>p.partyId)};
  },party.partyId);
@@ -51,12 +52,15 @@ export async function runCoreSecurityWorkflows({page,harness,account,mobile,part
  const after=await harness.tenantPool.withTenantSession(account.tenantId,async session=>(await session.query('SELECT party_id,display_name,version FROM parties ORDER BY party_id')).rows);
  assert.deepEqual(after,before,'Refused writes and tenant switching do not mutate business records');
  await noOverflow(page);
+ // Finish the restored workspace reads before deliberately revoking its session.
+ await page.waitForLoadState('networkidle');
  await harness.revokeSessions({identityId:account.owner.identityId,tenantId:account.tenantId});
  // Trigger the central 401 handler in the already-open customer screen before any reload.
- const refused=responseFor(page,'/api/crm/reports','GET');
- if(mobile)await page.getByRole('button',{name:'Menu, open navigation',exact:true}).click();
- await page.getByRole('navigation').getByRole('button',{name:'Reports & data',exact:true}).click();
- assert.equal((await refused).status(),401);
+ const [refused]=await Promise.all([responseFor(page,'/api/crm/reports','GET'),(async()=>{
+  if(mobile)await page.getByRole('button',{name:'Menu, open navigation',exact:true}).click();
+  await page.getByRole('navigation').getByRole('button',{name:'Reports & data',exact:true}).click();
+ })()]);
+ assert.equal(refused.status(),401);
  await page.getByRole('heading',{name:'Sign in to Wimblo',exact:true}).waitFor();
  assert.equal(await page.locator('.party-workspace').count(),0,'Revoked sessions clear customer workspace');
  assert.equal(await page.locator('.production-shell').count(),0);

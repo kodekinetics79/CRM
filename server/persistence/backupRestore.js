@@ -32,6 +32,7 @@ export const MAX_ARCHIVE_BYTES=128*1024*1024;
 const MEMBERSHIP_REFERENCES=Object.freeze({
  leads:['owner_identity_id'],opportunities:['owner_identity_id'],opportunity_stage_events:['actor_identity_id'],
  crm_subjects:['owner_identity_id'],crm_activities:['actor_identity_id'],crm_tasks:['owner_identity_id'],crm_task_events:['actor_identity_id'],
+ crm_document_scans:['actor_identity_id'],crm_document_revisions:['actor_identity_id'],
  crm_note_revisions:['actor_identity_id'],crm_attachment_links:['actor_identity_id'],
  crm_ownership_events:['from_owner_identity_id','to_owner_identity_id','actor_identity_id'],
  crm_saved_reports:['owner_identity_id'],crm_import_batches:['actor_identity_id']

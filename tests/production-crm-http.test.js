@@ -12,6 +12,17 @@ const refuse=(req,res)=>res.status(403).json({error:'refused',code:'MIDDLEWARE_R
 const session=(role='staff')=>(req,res,next)=>{req.productionSession={tenantId,identityId:randomUUID(),membership:{role}};next();};
 const party={tenantId,partyId:randomUUID(),partyType:'person',displayName:'Ada Lovelace',status:'active',version:1,person:{firstName:'Ada',lastName:'Lovelace'}};
 
+test('relationship lifecycle route is strict, tenant-derived and guarded for every mutation',async()=>{
+ const relationshipId=randomUUID(),calls=[],service={updateRelationship:async input=>{calls.push(input);return {relationshipId,status:input.status,version:2};}};
+ const path=`/api/crm/relationships/${relationshipId}`,body={status:'ended',effectiveTo:'2026-12-18',expectedVersion:1,reason:'Confirmed relationship ended'};
+ const response=await request(buildApp(service),path,{method:'PATCH',body});
+ assert.equal(response.status,200);assert.equal((await response.json()).relationship.version,2);
+ assert.equal(calls.length,1);assert.equal(calls[0].tenantId,tenantId);assert.equal(calls[0].relationshipId,relationshipId);assert.ok(calls[0].actorIdentityId);
+ for(const options of [{actor:'viewer'},{csrf:refuse},{recent:refuse}])assert.equal((await request(buildApp(service,options),path,{method:'PATCH',body})).status,403);
+ for(const forged of [{tenantId:randomUUID()},{actorIdentityId:randomUUID()},{fromPartyId:randomUUID()},{status:'merged'},{reason:'short'}])assert.equal((await request(buildApp(service),path,{method:'PATCH',body:{...body,...forged}})).status,400);
+ assert.equal(calls.length,1,'Rejected changes never reach the service');
+});
+
 function buildApp(service,{csrf=pass,recent=pass,actor='staff'}={}){
   const app=express();
   app.use(express.json({limit:'16kb',strict:true,type:'application/json'}));

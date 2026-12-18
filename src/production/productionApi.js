@@ -15,7 +15,7 @@ const mutation=method=>!['GET','HEAD','OPTIONS'].includes(method);
 export async function productionRequest(path,{method='GET',body,headers={},signal,response='json'}={}){
  const verb=String(method).toUpperCase(),requestHeaders={...headers};
  let payload=body;
- if(body!==undefined&&typeof body!=='string'&&!(typeof FormData!=='undefined'&&body instanceof FormData)){
+ if(body!==undefined&&typeof body!=='string'&&!(body instanceof ArrayBuffer)&&!ArrayBuffer.isView(body)&&!(typeof Blob!=='undefined'&&body instanceof Blob)&&!(typeof FormData!=='undefined'&&body instanceof FormData)){
   requestHeaders['Content-Type']='application/json';payload=JSON.stringify(body);
  }
  if(mutation(verb)&&csrfToken)requestHeaders['X-CSRF-Token']=csrfToken;
@@ -24,7 +24,7 @@ export async function productionRequest(path,{method='GET',body,headers={},signa
  catch(error){if(error?.name==='AbortError')throw error;throw new ProductionApiError('The workspace could not be reached.',{code:'NETWORK_ERROR'});}
  const type=result.headers.get('content-type')||'';
  let data=null;
- try{data=response==='text'||type.includes('text/csv')?await result.text():result.status===204?null:await result.json();}
+ try{data=response==='blob'&&result.ok?await result.blob():response==='text'||type.includes('text/csv')?await result.text():result.status===204?null:await result.json();}
  catch{throw new ProductionApiError('The server returned an unreadable response.',{status:result.status,code:'UNREADABLE_RESPONSE'});}
  if(!result.ok){if(result.status===401){clearProductionSession();for(const listener of sessionListeners)listener({type:'expired'});}throw new ProductionApiError(data?.error||'Request was refused.',{status:result.status,code:data?.code||'REQUEST_REFUSED'});}
  if(data?.csrfToken)setProductionCsrf(data.csrfToken);
@@ -37,4 +37,7 @@ export async function restoreProductionSession({signal}={}){
  setProductionCsrf(session.csrfToken);return session;
 }
 
-export const productionApi=Object.freeze({request:productionRequest,restore:restoreProductionSession,setCsrf:setProductionCsrf,clear:clearProductionSession,subscribeSession:subscribeProductionSession,synthetic:false});
+const uploadDocument=(path,{bytes,query={},signal}={})=>productionRequest(`${path}?${new URLSearchParams(query)}`,{method:'POST',body:bytes,headers:{'Content-Type':'application/octet-stream'},signal});
+const downloadDocument=(path,{signal}={})=>productionRequest(path,{response:'blob',signal});
+
+export const productionApi=Object.freeze({request:productionRequest,upload:uploadDocument,download:downloadDocument,restore:restoreProductionSession,setCsrf:setProductionCsrf,clear:clearProductionSession,subscribeSession:subscribeProductionSession,synthetic:false});

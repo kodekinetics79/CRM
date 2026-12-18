@@ -80,6 +80,8 @@ test('the backup/restore verifier gets the PostgreSQL and MinIO endpoints it rea
  assert.match(workflow,/WIMBLO_VERIFY_PG_URL:\s*postgres:\/\/wimblo_admin:wimblo-foundation@127\.0\.0\.1:57733\//,'verify:postgres must be pointed at the CI PostgreSQL service');
  const minio=workflow.indexOf('MINIO_ROOT_USER'),verify=workflow.indexOf('npm run verify:postgres\n');
  assert.ok(minio>=0&&verify>minio,'MinIO must be started before verify:postgres runs');
+ assert.ok(workflow.indexOf('npm run test:e2e')>minio,'Private-document browser journeys require MinIO before E2E');
+ assert.ok(workflow.indexOf('npm run verify:postgres-boundaries')>minio,'Private-document integration requires MinIO before PostgreSQL boundary checks');
 });
 
 test('the job timeout leaves room for the added PostgreSQL steps',()=>{

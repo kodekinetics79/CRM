@@ -36,7 +36,8 @@ export const OBJECT_STATES=Object.freeze(['staged','active','deletion_requested'
 export const ENCRYPTION_ALGORITHM='AES-256-GCM';
 
 const safePart=v=>typeof v==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(v);
-const isDate=v=>typeof v==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&!Number.isNaN(Date.parse(v));
+const pinnedVersion=v=>typeof v==='string'&&v.trim()===v&&v.length>0&&v.length<=1024&&!['null','undefined'].includes(v.toLowerCase());
+const isDate=v=>typeof v==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&!Number.isNaN(Date.parse(v))&&new Date(v).toISOString().slice(0,10)===v;
 
 export function parseObjectKey(value){
  if(typeof value!=='string')persistenceFail(PERSISTENCE_CODES.INVALID,'An object encryption key must be a 32-byte hex or base64 value.');
@@ -86,9 +87,11 @@ export function createS3ObjectBackend({client,bucket}={}){
    return {version:typeof result.VersionId==='string'&&result.VersionId?result.VersionId:null,serverSideEncryption:result.ServerSideEncryption||null};
   },
   async get(key,version,commands){
+   if(!pinnedVersion(version))persistenceFail(PERSISTENCE_CODES.VERIFICATION,'An exact provider version is required for private reads.');
    let result;
    try{result=await client.send(new commands.GetObjectCommand({Bucket:bucket,Key:key,...(version?{VersionId:version}:{})}));}
    catch{persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'The exact private object version is unavailable.');}
+   if(result.VersionId!==version){result.Body?.destroy?.();persistenceFail(PERSISTENCE_CODES.VERIFICATION,'Private object provider version did not match the requested version.');}
    const chunks=[];let length=0;
    for await(const part of result.Body){const chunk=Buffer.from(part);length+=chunk.length;if(length>OBJECT_MAX_BYTES+64)persistenceFail(PERSISTENCE_CODES.VERIFICATION,'Private object exceeded its expected byte bound while downloading.');chunks.push(chunk);}
    return Buffer.concat(chunks,length);
@@ -116,12 +119,12 @@ export function createMemoryObjectCatalog(){
 /** Catalogue backed by the migrated object_metadata table. */
 export function createPostgresObjectCatalog({pool,tenantId}){
  const tenant=assertTenantId(tenantId);
- const COLUMNS='tenant_id,object_id,revision,object_key,provider,bucket,namespace,region,residency_profile,custody,content_type,size_bytes,sha256,ciphertext_sha256,encryption_algorithm,encryption_key_id,provider_version,state,legal_hold,retain_until,created_at,state_changed_at,deleted_at';
+ const COLUMNS='tenant_id,object_id,revision,object_key,provider,bucket,namespace,region,residency_profile,custody,content_type,size_bytes,sha256,ciphertext_sha256,encryption_algorithm,encryption_key_id,provider_version,state,legal_hold,retain_until::text,created_at,state_changed_at,deleted_at';
  const rowOf=row=>row&&({
   tenantId:row.tenant_id,objectId:row.object_id,revision:Number(row.revision),objectKey:row.object_key,provider:row.provider,bucket:row.bucket,namespace:row.namespace,
   region:row.region,residencyProfile:row.residency_profile,custody:row.custody,contentType:row.content_type,size:Number(row.size_bytes),sha256:row.sha256.trim(),
   ciphertextSha256:row.ciphertext_sha256.trim(),encryptionAlgorithm:row.encryption_algorithm,encryptionKeyId:row.encryption_key_id,providerVersion:row.provider_version,
-  state:row.state,legalHold:row.legal_hold,retainUntil:row.retain_until?new Date(row.retain_until).toISOString().slice(0,10):null,
+  state:row.state,legalHold:row.legal_hold,retainUntil:row.retain_until??null,
   createdAt:new Date(row.created_at).toISOString(),stateChangedAt:new Date(row.state_changed_at).toISOString(),deletedAt:row.deleted_at?new Date(row.deleted_at).toISOString():null
  });
  return {
@@ -230,13 +233,19 @@ export function createPrivateObjectStore({backend,catalog,residency,encryptionKe
   let uploaded;
   try{uploaded=await backend.put(meta.objectKey,envelope,'application/octet-stream',commands);}
   catch(e){persistenceFail(PERSISTENCE_CODES.UNAVAILABLE,`Private object upload failed; the revision stays staged and unreadable: ${e.message}`,{objectKey:meta.objectKey,state:'staged'});}
+  if(!pinnedVersion(uploaded?.version))persistenceFail(PERSISTENCE_CODES.VERIFICATION,'Private upload did not acknowledge an exact provider version; it remains staged and unreadable.',{objectKey:meta.objectKey,state:'staged'});
   const activated=await catalog.update({tenantId:tenant,objectId,revision},{state:'active',providerVersion:uploaded?.version??null});
   return {...meta,...activated,state:'active',providerVersion:uploaded?.version??null};
  }
 
  async function describe({tenantId,objectId,revision=1}){
+  if(!safePart(objectId))persistenceFail(PERSISTENCE_CODES.INVALID,'An explicit object identity is required.');
+  if(!Number.isSafeInteger(revision)||revision<1)persistenceFail(PERSISTENCE_CODES.INVALID,'Object revisions are positive integers.');
   const found=await catalog.find({tenantId:assertTenantId(tenantId),objectId,revision});
   if(!found)persistenceFail(PERSISTENCE_CODES.NOT_FOUND,`Object ${objectId} revision ${revision} is not catalogued.`);
+  const prefix=`namespaces/${namespace}/tenants/${assertTenantId(tenantId)}/objects/${objectId}/revisions/${revision}/`;
+  if(found.tenantId!==assertTenantId(tenantId)||found.objectId!==objectId||found.revision!==revision||found.namespace!==namespace||found.provider!==backend.provider||found.bucket!==(bucket||backend.bucket||'in-process')||typeof found.objectKey!=='string'||!found.objectKey.startsWith(prefix)||!safePart(found.objectKey.slice(prefix.length)))
+   persistenceFail(PERSISTENCE_CODES.ISOLATION,'Private object custody does not match its tenant, identity and deployment namespace.');
   return found;
  }
 
@@ -244,6 +253,7 @@ export function createPrivateObjectStore({backend,catalog,residency,encryptionKe
   const meta=await describe(ref);
   if(meta.state==='staged')persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'This revision was never confirmed as uploaded and is not readable.');
   if(meta.state==='deleted')persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'This revision has been deleted; only its metadata tombstone remains.');
+  if(!pinnedVersion(meta.providerVersion))persistenceFail(PERSISTENCE_CODES.VERIFICATION,'Private object has no exact provider version and cannot be read.');
   const envelope=await backend.get(meta.objectKey,meta.providerVersion,commands);
   if(sha256(envelope)!==meta.ciphertextSha256)persistenceFail(PERSISTENCE_CODES.VERIFICATION,'Stored ciphertext checksum verification failed.');
   const content=decrypt(envelope);
@@ -281,6 +291,7 @@ export function createPrivateObjectStore({backend,catalog,residency,encryptionKe
   const meta=await describe(ref);
   if(meta.state!=='deletion_requested')persistenceFail(PERSISTENCE_CODES.CONFLICT,`Deletion must be requested before it is confirmed; ${meta.objectId} is ${meta.state}.`);
   if(meta.legalHold)persistenceFail(PERSISTENCE_CODES.CONFLICT,'A revision under legal hold cannot be deleted.');
+  if(!pinnedVersion(meta.providerVersion))persistenceFail(PERSISTENCE_CODES.VERIFICATION,'Private object has no exact provider version and cannot be deleted.');
   await backend.remove(meta.objectKey,meta.providerVersion,commands);
   return catalog.update({tenantId:meta.tenantId,objectId:meta.objectId,revision:meta.revision},{state:'deleted',deletedAt:clock().toISOString()});
  }

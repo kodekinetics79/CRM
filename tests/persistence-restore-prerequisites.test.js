@@ -5,11 +5,11 @@ import {createTenantBackup,restoreTenantBackup,PersistenceError,PERSISTENCE_CODE
 
 const KEY='e'.repeat(64);
 
-async function referencedArchive(){
+async function referencedArchive(table='crm_tasks',column='owner_identity_id'){
  const tenantId=randomUUID(),identityId=randomUUID();
  const repository={
   tenantId,kind:'fixture',
-  async exportTenant(){return {format:'wimblo-persistence-tenant-dump',version:1,tenantId,tenantData:{crm_tasks:[{tenant_id:tenantId,owner_identity_id:identityId}]}};},
+  async exportTenant(){return {format:'wimblo-persistence-tenant-dump',version:1,tenantId,tenantData:{[table]:[{tenant_id:tenantId,[column]:identityId}]}};},
   async snapshotDigest(){return {tenantId,schemaVersion:22,collections:{},financial:{},totals:{},users:{},audit:{},settings:{},tenantData:{}};},
   async schemaVersion(){return 22;}
  };
@@ -43,4 +43,15 @@ test('authoritative missing identity or membership confirmation is an isolation 
   return true;
  });
  assert.equal(factoryCalls,0);
+});
+
+test('document-only scan and revision actors require tenant memberships before opening a restore target',async()=>{
+ for(const table of ['crm_document_scans','crm_document_revisions']){
+  const fixture=await referencedArchive(table,'actor_identity_id');let validated=false,opened=false;
+  await assert.rejects(()=>restoreTenantBackup({archive:fixture.archive,encryptionKey:KEY,
+   validateControlPlanePrerequisites:async required=>{validated=true;assert.deepEqual(required.identityIds,[fixture.identityId]);assert.deepEqual(required.membershipIdentityIds,[fixture.identityId]);return {identityIds:[fixture.identityId],membershipIdentityIds:[]};},
+   createTargetRepository:()=>{opened=true;throw new Error('target must stay closed');}
+  }),e=>e.code===PERSISTENCE_CODES.ISOLATION);
+  assert.equal(validated,true,table);assert.equal(opened,false,table);
+ }
 });

@@ -35,15 +35,16 @@ test('switching parties clears every record-scoped draft, task, note and error s
  const client={request:async(path,options={})=>{if(path.endsWith('/tasks'))return {task:{taskId,title:'Party A task',status:'open',ownerIdentityId:member.identityId,version:1}};if(path.endsWith('/notes'))return {note:{noteId,title:'Party A note',version:1}};throw Object.assign(new Error('Party A contact error'),{status:503});}};
  const h=harness('src/production/RelationshipWorkspace.jsx');let tree=h.render(seeded(partyA,client));
  byName(tree,'displayName').props.onChange({target:{value:'Party A draft name'}});
- for(const [name,value] of [['activitySummary','A activity'],['taskTitle','Party A task'],['noteTitle','Party A note'],['noteBody','Party A body'],['attachmentName','a.pdf'],['objectId','party-a-object'],['objectRevision','7']]){tree=h.render(seeded(partyA,client));byName(tree,name).props.onChange({target:{name,value}});}
+ for(const [name,value] of [['activitySummary','A activity'],['taskTitle','Party A task'],['noteTitle','Party A note'],['noteBody','Party A body']]){tree=h.render(seeded(partyA,client));byName(tree,name).props.onChange({target:{name,value}});}
  tree=h.render(seeded(partyA,client));find(byForm(tree,'Add contact'),node=>node.type==='input'&&node.props.required).props.onChange({target:{value:'a@example.invalid'}});
  tree=h.render(seeded(partyA,client));await byForm(tree,'Create task').props.onSubmit({preventDefault(){}});await flush();tree=h.render(seeded(partyA,client));await byForm(tree,'Write note').props.onSubmit({preventDefault(){}});await flush();
  tree=h.render(seeded(partyA,client));await byForm(tree,'Add contact').props.onSubmit({preventDefault(){}});await flush();
  tree=h.render(seeded(partyB,client));h.commit();tree=h.render(seeded(partyB,client));const markup=html(tree);
  assert.match(markup,/Party B/);assert.doesNotMatch(markup,/Party A task|Party A note|Party A contact error|Party A draft name|A activity|Party A body|a\.pdf|party-a-object/);
  assert.equal(byButton(tree,'Start task'),null);assert.equal(byButton(tree,'Save note revision'),null);
- for(const name of ['activitySummary','taskTitle','noteTitle','noteBody','attachmentName','objectId'])assert.equal(byName(tree,name).props.value,'',name);
- assert.equal(byName(tree,'objectRevision').props.value,'1');
+ for(const name of ['activitySummary','taskTitle','noteTitle','noteBody'])assert.equal(byName(tree,name).props.value,'',name);
+ assert.ok(find(tree,node=>node.props?.subjectId===partyB.partyId),'document workspace switches to the new subject');
+ assert.equal(find(tree,node=>node.props?.subjectId===partyA.partyId),null);
 });
 
 test('late Party A load cannot overwrite loaded Party B',async()=>{

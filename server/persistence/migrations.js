@@ -2040,8 +2040,68 @@ export const MIGRATIONS=Object.freeze([
   `CREATE TRIGGER party_event_no_truncate BEFORE TRUNCATE ON party_events FOR EACH STATEMENT EXECUTE FUNCTION wimblo_party_event_append_only()`,
   `CREATE TRIGGER opportunity_stage_event_no_truncate BEFORE TRUNCATE ON opportunity_stage_events FOR EACH STATEMENT EXECUTE FUNCTION wimblo_opportunity_stage_event_append_only()`,
   ...['crm_activities','crm_task_events','crm_note_revisions','crm_attachment_links','crm_ownership_events'].map(table=>`CREATE TRIGGER ${table}_no_truncate BEFORE TRUNCATE ON ${table} FOR EACH STATEMENT EXECUTE FUNCTION wimblo_crm_work_append_only()`)
+ ]),
+ migration(30,'core-private-documents-revisions-and-scan-custody',[
+  `CREATE TABLE crm_documents (
+ tenant_id uuid NOT NULL, document_id uuid NOT NULL, subject_id uuid NOT NULL,
+ access_scope text NOT NULL CHECK (access_scope IN ('tenant','administrators')),
+ current_revision integer NOT NULL CHECK (current_revision > 0),
+ version integer NOT NULL DEFAULT 1 CHECK (version > 0),
+ legal_hold boolean NOT NULL DEFAULT false, retain_until date,
+ created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY (tenant_id, document_id),
+ FOREIGN KEY (tenant_id, subject_id) REFERENCES crm_subjects(tenant_id,subject_id) ON DELETE RESTRICT
+)`,
+  `CREATE TABLE crm_document_scans (
+ tenant_id uuid NOT NULL, scan_id uuid NOT NULL, subject_id uuid NOT NULL,
+ object_id text NOT NULL, object_revision integer NOT NULL CHECK (object_revision > 0),
+ file_name text NOT NULL CHECK (char_length(file_name) BETWEEN 1 AND 180),
+ status text NOT NULL CHECK (status IN ('pending','clean','quarantined','unavailable')),
+ sha256 char(64) NOT NULL CHECK (sha256 ~ '^[a-f0-9]{64}$'),
+ engine text CHECK (char_length(engine) BETWEEN 1 AND 120),
+ actor_identity_id uuid NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY (tenant_id,scan_id),
+ UNIQUE (tenant_id,object_id,object_revision,scan_id,status),
+ CHECK (status NOT IN ('clean','quarantined') OR engine IS NOT NULL),
+ FOREIGN KEY (tenant_id,subject_id) REFERENCES crm_subjects(tenant_id,subject_id) ON DELETE RESTRICT,
+ FOREIGN KEY (tenant_id,object_id,object_revision) REFERENCES object_metadata(tenant_id,object_id,revision) ON DELETE RESTRICT,
+ FOREIGN KEY (tenant_id,actor_identity_id) REFERENCES wimblo_platform.memberships(tenant_id,identity_id) ON DELETE RESTRICT
+)`,
+  `CREATE INDEX crm_document_scans_subject_idx ON crm_document_scans(tenant_id,subject_id,created_at DESC)`,
+  `ALTER TABLE crm_document_scans ENABLE ROW LEVEL SECURITY`,
+  `ALTER TABLE crm_document_scans FORCE ROW LEVEL SECURITY`,
+  `CREATE POLICY crm_document_scans_tenant_isolation ON crm_document_scans USING (tenant_id=wimblo_current_tenant()) WITH CHECK (tenant_id=wimblo_current_tenant())`,
+  `CREATE TABLE crm_document_revisions (
+ tenant_id uuid NOT NULL, document_id uuid NOT NULL, revision integer NOT NULL CHECK (revision > 0),
+ object_id text NOT NULL, object_revision integer NOT NULL CHECK (object_revision > 0),
+ file_name text NOT NULL CHECK (char_length(file_name) BETWEEN 1 AND 180),
+ access_scope text NOT NULL CHECK (access_scope IN ('tenant','administrators')),
+ actor_identity_id uuid NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY (tenant_id,document_id,revision),
+ UNIQUE (tenant_id,object_id,object_revision),
+ FOREIGN KEY (tenant_id,document_id) REFERENCES crm_documents(tenant_id,document_id) ON DELETE RESTRICT,
+ FOREIGN KEY (tenant_id,object_id,object_revision) REFERENCES object_metadata(tenant_id,object_id,revision) ON DELETE RESTRICT,
+ FOREIGN KEY (tenant_id,actor_identity_id) REFERENCES wimblo_platform.memberships(tenant_id,identity_id) ON DELETE RESTRICT
+)`,
+  `ALTER TABLE crm_documents ADD CONSTRAINT crm_documents_current_revision_fk FOREIGN KEY (tenant_id,document_id,current_revision) REFERENCES crm_document_revisions(tenant_id,document_id,revision) DEFERRABLE INITIALLY DEFERRED`,
+  `CREATE INDEX crm_documents_subject_idx ON crm_documents(tenant_id,subject_id,created_at DESC,document_id)`,
+  `ALTER TABLE crm_documents ENABLE ROW LEVEL SECURITY`,
+  `ALTER TABLE crm_documents FORCE ROW LEVEL SECURITY`,
+  `CREATE POLICY crm_documents_tenant_isolation ON crm_documents USING (tenant_id=wimblo_current_tenant()) WITH CHECK (tenant_id=wimblo_current_tenant())`,
+  `ALTER TABLE crm_document_revisions ENABLE ROW LEVEL SECURITY`,
+  `ALTER TABLE crm_document_revisions FORCE ROW LEVEL SECURITY`,
+  `CREATE POLICY crm_document_revisions_tenant_isolation ON crm_document_revisions USING (tenant_id=wimblo_current_tenant()) WITH CHECK (tenant_id=wimblo_current_tenant())`,
+  `CREATE FUNCTION wimblo_crm_document_history_immutable() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN RAISE EXCEPTION 'Document revision history is immutable' USING ERRCODE='42501'; END $fn$`,
+  `CREATE TRIGGER crm_document_revision_no_change BEFORE UPDATE OR DELETE ON crm_document_revisions FOR EACH ROW EXECUTE FUNCTION wimblo_crm_document_history_immutable()`,
+  `CREATE TRIGGER crm_document_revision_no_truncate BEFORE TRUNCATE ON crm_document_revisions FOR EACH STATEMENT EXECUTE FUNCTION wimblo_crm_document_history_immutable()`,
+  `CREATE TRIGGER crm_document_no_delete BEFORE DELETE ON crm_documents FOR EACH ROW EXECUTE FUNCTION wimblo_crm_document_history_immutable()`,
+  `CREATE TRIGGER crm_document_no_truncate BEFORE TRUNCATE ON crm_documents FOR EACH STATEMENT EXECUTE FUNCTION wimblo_crm_document_history_immutable()`,
+  `ALTER TABLE crm_document_revisions ADD COLUMN scan_id uuid NOT NULL`,
+  `ALTER TABLE crm_document_revisions ADD COLUMN scan_status text NOT NULL DEFAULT 'clean' CHECK (scan_status='clean')`,
+  `ALTER TABLE crm_document_revisions ADD CONSTRAINT crm_document_revision_clean_scan_fk FOREIGN KEY (tenant_id,object_id,object_revision,scan_id,scan_status) REFERENCES crm_document_scans(tenant_id,object_id,object_revision,scan_id,status) ON DELETE RESTRICT`,
+  `CREATE TRIGGER crm_document_scan_no_change BEFORE UPDATE OR DELETE ON crm_document_scans FOR EACH ROW EXECUTE FUNCTION wimblo_crm_document_history_immutable()`,
+  `CREATE TRIGGER crm_document_scan_no_truncate BEFORE TRUNCATE ON crm_document_scans FOR EACH STATEMENT EXECUTE FUNCTION wimblo_crm_document_history_immutable()`
  ])
-
 ]);
 export const SCHEMA_VERSION=MIGRATIONS[MIGRATIONS.length-1].version;
 

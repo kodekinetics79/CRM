@@ -18,8 +18,8 @@ const entry=(code,name,dependencies=[],evidence=implementation.unavailable('Oper
 };
 export const CAPABILITY_CATALOG=Object.freeze([
  entry('core','CRM Core',[],implementation.available({
-  migrations:['1-22'],routes:['/api/crm/*','/api/auth/*','/api/modules/*'],tables:['parties','people','organizations','contact_points','relationships','crm_*'],
-  ui:['src/production/CrmWorkspace.jsx','src/production/RelationshipWorkspace.jsx'],e2e:'tests/e2e/product.spec.mjs'
+  migrations:['1-22','30'],routes:['/api/crm/*','/api/auth/*','/api/modules/*'],tables:['parties','people','organizations','contact_points','relationships','crm_*'],
+  ui:['src/production/CrmWorkspace.jsx','src/production/RelationshipWorkspace.jsx','src/production/RelationshipLinks.jsx','src/production/RelationshipDocuments.jsx'],e2e:'tests/e2e/product.spec.mjs'
  })),
  entry('sales','Sales',['core'],implementation.available({
   migrations:['14'],routes:['/api/crm/pipelines','/api/crm/leads','/api/crm/opportunities'],tables:['pipelines','pipeline_stages','leads','opportunities','opportunity_stage_events'],

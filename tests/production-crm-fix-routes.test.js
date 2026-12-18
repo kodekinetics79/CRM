@@ -113,7 +113,8 @@ test('party writes take the actor from the session, never from the request body'
   await request(app,'/api/crm/organizations',{method:'POST',body:{displayName:'Ada',legalName:'Ada LLC',...spoofed}});
   await request(app,`/api/crm/parties/${partyId}`,{method:'PATCH',body:{displayName:'B',expectedVersion:1,...spoofed}});
   await request(app,`/api/crm/parties/${partyId}/contacts`,{method:'POST',body:{type:'email',value:'a@b.invalid',...spoofed}});
-  await request(app,'/api/crm/relationships',{method:'POST',body:{fromPartyId:partyId,toPartyId:other,type:'other',effectiveFrom:'2026-01-02',...spoofed}});
+  assert.equal((await request(app,'/api/crm/relationships',{method:'POST',body:{fromPartyId:partyId,toPartyId:other,type:'other',effectiveFrom:'2026-01-02',...spoofed}})).status,400);
+  await request(app,'/api/crm/relationships',{method:'POST',body:{fromPartyId:partyId,toPartyId:other,type:'other',effectiveFrom:'2026-01-02'}});
   assert.equal(calls.length,5);
   for(const [name,input] of calls){
     assert.equal(input.actorIdentityId,identityId,name);

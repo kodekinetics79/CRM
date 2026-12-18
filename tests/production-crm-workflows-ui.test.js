@@ -20,8 +20,9 @@ test('viewer relationship detail contains escaped facts but no mutation workflow
 
 test('staff relationship detail exposes complete labelled core and work workflows',()=>{
  const h=harness('src/production/RelationshipWorkspace.jsx'),tree=h.render(ready({client:{request:async()=>({})},writable:true})),markup=html(tree);
- for(const label of ['Edit relationship','Add contact','Record activity','Create task','Write note','Link attachment','Change owner'])assert.match(markup,new RegExp(label));
- assert.match(markup,/expected saved version 3/i);assert.doesNotMatch(markup,/dangerouslySetInnerHTML/);
+ for(const label of ['Edit relationship','Add contact','Record activity','Create task','Write note','Change owner'])assert.match(markup,new RegExp(label));
+ assert.equal(find(tree,node=>node.props?.subjectId===party.partyId&&node.props?.writable===true)!==null,true,'private-document workspace receives the current subject and write authority');
+ assert.doesNotMatch(markup,/Object ID|Link attachment/);assert.match(markup,/expected saved version 3/i);assert.doesNotMatch(markup,/dangerouslySetInnerHTML/);
  assert.equal(find(tree,node=>node.props?.name==='taskOwner').props.value,signedInId);assert.equal(find(tree,node=>node.props?.name==='ownerId').props.value,signedInId);
 });
 

@@ -174,3 +174,16 @@ test('work service requires core and sales capabilities for opportunity subjects
  await assert.rejects(()=>service.getTask({tenantId,taskId:randomUUID(),actorRole:'viewer'}),error=>error.code===PERSISTENCE_CODES.ISOLATION);
  assert.deepEqual(calls.map(call=>call.code),['core','sales']);
 });
+
+test('legacy attachment linking cannot expose a managed private document or pending scan object',async()=>{
+ let inserted=false;
+ const f=scriptedPool(sql=>{
+  if(sql.includes('/*subject:get*/'))return {rows:[{tenant_id:tenantId,subject_id:subjectId,subject_type:'party',version:1}]};
+  if(sql.includes('/*membership:active*/'))return {rows:[{active:true}]};
+  if(sql.includes('/*object:active*/'))return {rows:[{tenant_id:tenantId,object_id:'private',revision:1,content_type:'application/pdf',size_bytes:20,state:'active'}]};
+  if(sql.includes('/*object:managed-document*/'))return {rows:[{managed:true}]};
+  if(sql.includes('/*attachment:insert*/')){inserted=true;return {rows:[{}]};}
+ });
+ await assert.rejects(()=>createCrmRepository({tenantPool:f.pool,clock}).linkAttachment({tenantId,subjectId,actorIdentityId:actorId,objectId:'private',objectRevision:1,fileName:'private.pdf'}),e=>e.code===PERSISTENCE_CODES.ISOLATION);
+ assert.equal(inserted,false);assert.equal(f.calls.at(-1).sql,'ROLLBACK');
+});

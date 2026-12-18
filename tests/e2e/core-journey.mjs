@@ -22,7 +22,7 @@ async function relationshipLayout(page){
     const rect=form.getBoundingClientRect();
     return {name:form.getAttribute('aria-label'),width:rect.width,controlsFit:[...form.querySelectorAll('input,select,textarea,button')].every(control=>{const bounds=control.getBoundingClientRect();return bounds.left>=rect.left&&bounds.right<=rect.right+1;})};
    }));
-   assert.equal(cards.length,7,'All existing relationship workflows remain rendered');
+   assert.equal(cards.length,6,'All relationship action forms remain rendered; private documents have their own workspace');
    for(const card of cards){
     assert.ok(card.width>=240,`${width}px: ${card.name} collapsed to ${card.width}px`);
     assert.equal(card.controlsFit,true,`${width}px: controls escape ${card.name}`);

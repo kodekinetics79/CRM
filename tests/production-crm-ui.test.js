@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 import {transformSync} from 'esbuild';
 import React from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {productionRequest,setProductionCsrf,clearProductionSession,subscribeProductionSession,ProductionApiError} from '../src/production/productionApi.js';
+import {productionApi,productionRequest,setProductionCsrf,clearProductionSession,subscribeProductionSession,ProductionApiError} from '../src/production/productionApi.js';
 
 const root=new URL('../',import.meta.url);
 const source=path=>readFileSync(new URL(path,root),'utf8');
@@ -113,4 +113,20 @@ test('mobile navigation is hidden while closed and exposes keyboard-safe drawer 
 
 test('mobile drawer renders open background isolation and Escape closes it',()=>{
  const h=statefulComponent('src/production/CrmWorkspace.jsx'),props={client:{request:async()=>({})},session:{identity,membership},memberships:[membership],modules,initialRoute:'home',initialParties:[],initialMobile:true};let tree=h.render(props),menu=findNode(tree,node=>node.type==='button'&&node.props['aria-label']==='Menu, open navigation');menu.props.onClick();tree=h.render(props);let aside=findNode(tree,node=>node.type==='aside'),background=findNode(tree,node=>node.props?.className==='prod-main-shell');assert.equal(aside.props['aria-hidden'],false);assert.equal(aside.props.inert,false);assert.equal(background.props.inert,true);assert.equal(findNode(tree,node=>node.props?.className==='prod-menu').props['aria-label'],'Menu, close navigation');aside.props.onKeyDown({key:'Escape',preventDefault(){}});tree=h.render(props);assert.equal(findNode(tree,node=>node.type==='aside').props['aria-hidden'],true);
+});
+
+test('document client sends original bytes with CSRF and downloads a private blob',async()=>{
+ const original=globalThis.fetch,calls=[],bytes=new Uint8Array([0,255,1]),blob=new Blob([bytes]);
+ globalThis.fetch=async(path,options)=>{calls.push({path,options});return calls.length===1?new Response(JSON.stringify({document:{version:1}}),{headers:{'content-type':'application/json'}}):new Response(blob,{headers:{'content-type':'application/octet-stream'}});};
+ try{
+  setProductionCsrf('write-token');
+  await productionApi.upload('/crm/subjects/person/documents',{bytes,query:{fileName:'private & signed.pdf',contentType:'application/pdf'}});
+  assert.equal(calls[0].options.body,bytes);assert.equal(calls[0].options.headers['Content-Type'],'application/octet-stream');
+  assert.equal(calls[0].options.headers['X-CSRF-Token'],'write-token');assert.equal(calls[0].options.credentials,'same-origin');
+  assert.equal(new URL(calls[0].path,'https://local.invalid').searchParams.get('fileName'),'private & signed.pdf');
+  const downloaded=await productionApi.download('/crm/subjects/person/documents/doc/revisions/1/content');
+  assert.deepEqual(new Uint8Array(await downloaded.arrayBuffer()),bytes);
+  globalThis.fetch=async()=>new Response(JSON.stringify({error:'Session expired',code:'UNAUTHENTICATED'}),{status:401,headers:{'content-type':'application/json'}});
+  await assert.rejects(()=>productionApi.download('/crm/subjects/person/documents/doc/revisions/1/content'),e=>e.status===401&&e.code==='UNAUTHENTICATED');
+ }finally{globalThis.fetch=original;clearProductionSession();}
 });

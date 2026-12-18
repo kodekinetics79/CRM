@@ -26,9 +26,10 @@ const contactSchema=z.object({
 });
 const relationshipSchema=z.object({
   relationshipId:uuid.optional(),fromPartyId:uuid,toPartyId:uuid,type:z.enum(['employee','owner','member','parent','partner','other']),
-  status:z.enum(['active','ended','merged']).optional(),effectiveFrom:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  status:z.enum(['active','ended']).optional(),effectiveFrom:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   effectiveTo:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().nullable()
-});
+}).strict();
+const relationshipUpdateSchema=z.object({expectedVersion:z.number().int().min(1),status:z.enum(['active','ended']),effectiveTo:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable(),reason:z.string().trim().min(10).max(1000)}).strict();
 const stageSchema=z.object({
   stageId:uuid,name:z.string().trim().min(1).max(160),kind:z.enum(['open','won','lost']),
   position:z.number().int().min(1).max(100),probability:z.number().int().min(0).max(100)
@@ -135,6 +136,7 @@ export function installCrmRoutes(app,{crmService,crmReportingService=null,crmImp
     res.json({relationships:await crmService.listRelationships({...parseQuery(req),partyId,direction,...context(req)})});
   });
   app.post('/api/crm/relationships',...write,async(req,res)=>res.status(201).json({relationship:await crmService.createRelationship({...parse(relationshipSchema,req.body),...context(req)})}));
+  app.patch('/api/crm/relationships/:relationshipId',...write,async(req,res)=>res.json({relationship:await crmService.updateRelationship({...parse(relationshipUpdateSchema,req.body),relationshipId:parse(uuid,req.params.relationshipId),...context(req)})}));
   app.get('/api/crm/pipelines',...read,async(req,res)=>res.json({pipelines:await crmService.listPipelines({...parseSalesQuery(req,[]),...context(req)})}));
   app.post('/api/crm/pipelines/default',...write,async(req,res)=>{
     const pipeline=await crmService.ensureDefaultPipeline({...parse(defaultPipelineSchema,req.body),...context(req)});

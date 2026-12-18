@@ -17,7 +17,16 @@ if(process.argv.includes('--check')||process.env.PRODUCT_E2E_CHECK_ONLY==='1'||p
  process.exit(0);
 }
 try{
- if(process.argv.includes('--core-acceptance')||process.argv.includes('--core-security')){
+ if(process.argv.includes('--core-tasks')){
+  const {runCoreTasks}=await import('../tests/e2e/core-task-workflows.mjs');
+  console.log(`CORE_TASKS_RESULT ${JSON.stringify(await runCoreTasks({root,chrome}))}`);
+ }else if(process.argv.includes('--core-documents')){
+  const {runCoreDocuments}=await import('../tests/e2e/core-document-workflows.mjs');
+  console.log(`CORE_DOCUMENTS_RESULT ${JSON.stringify(await runCoreDocuments({root,chrome}))}`);
+ }else if(process.argv.includes('--core-links')){
+  const {runCoreLinks}=await import('../tests/e2e/core-links-workflows.mjs');
+  console.log(`CORE_LINKS_RESULT ${JSON.stringify(await runCoreLinks({root,chrome}))}`);
+ }else if(process.argv.includes('--core-acceptance')||process.argv.includes('--core-security')){
   const {runCoreAcceptance}=await import('../tests/e2e/core-acceptance.mjs');
   const result=await runCoreAcceptance({root,chrome,securityOnly:process.argv.includes('--core-security')});
   console.log(`CORE_ACCEPTANCE_RESULT ${JSON.stringify(result)}`);

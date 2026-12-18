@@ -54,9 +54,11 @@ The initial Core follow-up adds saved-report reopening, exact saved sort preserv
 
 The supervisor's section 4.1 review identified these remaining scope items; they are not completed by the initial follow-up:
 
-- [ ] Typed party-to-party relationship UI; transactional duplicate review/merge with retained lineage.
-- [ ] Private document upload, revisions, authorized downloads, access scope and retention UI.
-- [ ] Complete task editing/reassignment/due dates/reminders and scheduled report preparation.
+- [x] Typed party-to-party relationship UI and versioned end/reactivate lifecycle, verified with real PostgreSQL and desktop/mobile browser journeys.
+- [ ] Transactional duplicate review/merge with retained lineage.
+- [x] Private document upload, revisions, authorized downloads, access scope and retention UI: verified locally with PostgreSQL/MinIO, populated recovery and desktop/mobile journeys. Hosted provider acceptance remains open.
+- [x] Saved-task editing, reassignment, due/reminder dates and clearing, status transitions and conflict recovery: local desktop/mobile and durable-job evidence.
+- [ ] Complete task creation options and scheduled report preparation; deployed reminder acceptance remains open.
 - [ ] Configurable CSV column mapping; current source-key mapping uses a fixed people template.
 - [ ] Custom fields, tags, lists, saved record views and reviewed bulk actions.
 - [ ] User/access administration, teams, configurable permissions, enrollment/recovery and lifecycle browser coverage.
@@ -64,6 +66,8 @@ The supervisor's section 4.1 review identified these remaining scope items; they
 - [ ] Tenant API credentials and webhook lifecycle, signing, replay and delivery controls.
 - [ ] Reconcile Sales-owned pipeline configuration/forecast, catalog/proposal/commitment and enabled transaction requirements with universal Core scope.
 - [ ] Verify each complete module at its deployed revision and record provider/customer acceptance separately.
+
+Current continuation adds migration 30 for private documents, encrypted exact-version storage, scan/quarantine, revision access and retention, plus saved-task editing and typed relationship lifecycle. Tests exercise real disposable PostgreSQL and MinIO; the browser scanner is explicitly synthetic, with a separate actual ClamAV clean/EICAR smoke. No hosted scanner-signature freshness or provider acceptance is implied. Core as a whole remains open; no other module is promoted by this increment. Next bounded Core slices are configurable CSV column mapping and duplicate review/merge. Published migrations 1–29 remain unchanged; reconcile all unshipped module migration reservations after Core migration 30 before integrating them.
 
 Catalog availability, local checks, CI, main publication, deployment and customer acceptance are separate states. Do not turn this checklist into an inferred completion percentage or close missing workflows from a narrow passing test.
 

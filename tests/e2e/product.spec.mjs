@@ -57,3 +57,41 @@ test('expanded core workflows: persisted work, reports, imports and tenant secur
  const result=validateCoreEvidence(JSON.parse(line.slice('CORE_ACCEPTANCE_RESULT '.length)));
  console.log(JSON.stringify(result));assert.doesNotMatch(stderr,/Product E2E failed/);
 });
+
+test('typed relationship links: actual create, date lifecycle, conflict recovery and role isolation at desktop/mobile',async()=>{
+ const {stdout,stderr}=await run(process.execPath,['scripts/product-e2e.mjs','--core-links'],{...options,timeout:360_000,env:{...process.env,PRODUCT_E2E_CHECK_ONLY:'0'}});
+ const line=stdout.split('\n').find(line=>line.startsWith('CORE_LINKS_RESULT '));assert.ok(line,'Typed links require executed browser evidence');
+ const result=JSON.parse(line.slice('CORE_LINKS_RESULT '.length));assert.equal(result.mode,'journey');assert.equal(result.scope,'core-relationship-links');assert.equal(result.cleanup,true);
+ for(const viewport of ['desktop','mobile']){
+  const row=result.journeys.find(item=>item.viewport===viewport);assert.ok(row,viewport);
+  for(const key of ['create','reload','incomingOutgoing','endReactivate','staleReviewRetry','duplicateActiveConflict','scheduledEnd','databaseAudit','viewerRead','viewerWriteDenied','noOverflow'])assert.equal(row[key],true,`${viewport}: ${key}`);
+ }
+ assert.equal(result.journeys.find(item=>item.viewport==='mobile').crossTenant,true);console.log(JSON.stringify(result));assert.doesNotMatch(stderr,/Product E2E failed/);
+});
+
+test('private documents: actual encrypted MinIO revisions, policy, downloads and quarantine at desktop/mobile',async()=>{
+ const {stdout,stderr}=await run(process.execPath,['scripts/product-e2e.mjs','--core-documents'],{...options,timeout:360_000,env:{...process.env,PRODUCT_E2E_CHECK_ONLY:'0'}});
+ const line=stdout.split('\n').find(line=>line.startsWith('CORE_DOCUMENTS_RESULT '));assert.ok(line,'Private documents require executed browser evidence');
+ const result=JSON.parse(line.slice('CORE_DOCUMENTS_RESULT '.length));assert.equal(result.mode,'journey');assert.equal(result.scope,'core-private-documents');assert.equal(result.storage,'real-local-MinIO');assert.equal(result.cleanup,true);assert.equal(result.malwareDetectionCertified,false);
+ for(const viewport of ['desktop','mobile']){
+  const row=result.journeys.find(item=>item.viewport===viewport);assert.ok(row,viewport);
+  for(const key of ['upload','revisionHistory','exactDownloads','invalidDraftRetained','staleDraftRetry','accessPolicy','retentionAndHold','historicalRestriction','viewerDenied','encryptedProviderBytes','eicarQuarantined','noOverflow'])assert.equal(row[key],true,`${viewport}: ${key}`);
+  assert.equal(row.malwareDetectionCertified,false);
+ }
+ assert.equal(result.journeys.find(item=>item.viewport==='mobile').crossTenant,true);console.log(JSON.stringify(result));assert.doesNotMatch(stderr,/Product E2E failed/);
+});
+
+
+test('task details: actual edits, reassignment, durable scheduling and conflicts at desktop/mobile',async()=>{
+ const {stdout,stderr}=await run(process.execPath,['scripts/product-e2e.mjs','--core-tasks'],{...options,timeout:360_000,env:{...process.env,PRODUCT_E2E_CHECK_ONLY:'0'}});
+ const line=stdout.split('\n').find(line=>line.startsWith('CORE_TASKS_RESULT '));assert.ok(line,'Task details require executed browser evidence');
+ const result=JSON.parse(line.slice('CORE_TASKS_RESULT '.length));assert.equal(result.mode,'journey');assert.equal(result.scope,'core-task-workflows');assert.equal(result.cleanup,true);
+ for(const viewport of ['desktop','mobile']){
+  const row=result.journeys.find(item=>item.viewport===viewport);assert.ok(row,viewport);
+  for(const key of ['advancedEdit','reassignment','exactIso','nullClearing','staleReviewRetry','persistedReload','viewerReadOnly','noOverflow'])assert.equal(row[key],true,`${viewport}: ${key}`);
+  assert.equal(row.viewerWriteStatus,403);assert.equal(row.taskAuditEvents,8);assert.equal(row.reminderDeliveryExecuted,false);
+  assert.deepEqual(row.statuses,['open','in_progress','completed','cancelled']);assert.equal(row.durableReminder.state,'ready');
+  assert.ok(row.axe.length>=2);for(const audit of row.axe)assert.equal(audit.violations,0);
+ }
+ assert.equal(result.journeys.find(item=>item.viewport==='mobile').crossTenant,true);console.log(JSON.stringify(result));assert.doesNotMatch(stderr,/Product E2E failed/);
+});
