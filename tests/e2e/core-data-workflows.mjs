@@ -73,6 +73,9 @@ export async function runCoreDataWorkflows({page,harness,account,mobile,party,di
  await page.getByRole('button',{name:'Save report',exact:true}).click();
  const {report}=await json(await savePending,201);assert.deepEqual(report.definition,definition);
  await page.getByRole('status').filter({hasText:'Report definition saved.'}).waitFor();
+ // Save refreshes this list asynchronously. Finish that read before registering the
+ // reload listener, otherwise it can capture the prior document's in-flight response.
+ await page.getByRole('button',{name:reportName,exact:true}).waitFor();
  const reportsPending=responseFor(page,'/api/crm/reports','GET');
  await page.reload();
  const restored=(await json(await reportsPending,200)).reports.find(item=>item.reportId===report.reportId);
