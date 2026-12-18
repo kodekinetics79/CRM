@@ -121,7 +121,7 @@ export default function EventPlanning({api,user,data={},notify,onDirty}){
     }}>
      <fieldset disabled={busy||!selectedEvent}>
       <legend className="sr-only">Create a checklist</legend>
-      <label className="field">Checklist name<input value={checklistName} onChange={e=>setChecklistName(e.target.value)} maxLength={250} required placeholder="Run of show"/></label>
+      <label className="field">Checklist name<input value={checklistName} onChange={e=>setChecklistName(e.target.value)} maxLength={250} required/></label>
       <label className="field">Start from a template
        <select value={templateKey} onChange={e=>setTemplateKey(e.target.value)}>
         <option value="">No template — start empty</option>

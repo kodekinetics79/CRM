@@ -166,7 +166,7 @@ export default function RecurringGiving({api,user,data,notify,onDirty,onOpen,onC
        <option value="">Choose campaign</option>{campaigns.filter(r=>r.status==='Active').map(r=><option key={r.id} value={r.id}>{r.name}</option>)}</select></label>
       <label className="field">Designation<select required value={draft.designationId} onChange={e=>change({designationId:e.target.value})}>
        <option value="">Choose designation</option>{funds.map(r=><option key={r.id} value={r.id}>{r.name}</option>)}</select></label>
-      <label className="field">Amount each time · USD<input required inputMode="decimal" value={draft.amount} onChange={e=>change({amount:e.target.value})} placeholder="100.01"/><small>Exact cents. $1.00–$1,000,000.00.</small></label>
+      <label className="field">Amount each time · USD<input required inputMode="decimal" value={draft.amount} onChange={e=>change({amount:e.target.value})} placeholder="0.00"/><small>Exact cents. $1.00–$1,000,000.00.</small></label>
       <label className="field">Frequency<select value={draft.frequency} onChange={e=>change({frequency:e.target.value})}>{FREQUENCIES.map(f=><option key={f} value={f}>{f}</option>)}</select></label>
       <label className="field">First scheduled date<input required type="date" value={draft.startDate} onChange={e=>change({startDate:e.target.value})}/></label>
       <label className="field">Committed occurrences<input inputMode="numeric" value={draft.occurrences} onChange={e=>change({occurrences:e.target.value})} placeholder="12"/><small>Leave empty for an open-ended instruction.</small></label>

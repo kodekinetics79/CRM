@@ -92,8 +92,8 @@
 .platform-entitlements dt {
   font-size: 12px;
   line-height: 16px;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
+  letter-spacing: 0;
+  text-transform: none;
   color: var(--administration-muted);
 }
 
@@ -193,8 +193,8 @@
 .tenant-administration thead th {
   font-size: 12px;
   line-height: 16px;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
+  letter-spacing: 0;
+  text-transform: none;
   color: var(--administration-muted);
 }
 
@@ -274,10 +274,10 @@
   .tenant-administration tbody th[scope='row']::before {
     content: attr(data-label);
     display: block;
-    font-size: 11px;
+    font-size: 12px;
     line-height: 16px;
-    letter-spacing: 0.02em;
-    text-transform: uppercase;
+    letter-spacing: 0;
+    text-transform: none;
     color: var(--administration-muted);
     margin-bottom: 2px;
   }

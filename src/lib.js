@@ -1,6 +1,11 @@
 export const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
-export const money = cents => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 }).format((Number(cents) || 0) / 100);
-export const dateLabel = value => value ? new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }).format(new Date(value.length === 10 ? value + 'T12:00:00Z' : value)) : '—';
+// One place for display formatting. Defaults follow the USD / en-US contract; a workspace can
+// override them through configureFormat({locale,currency}) once settings carry those values.
+let format = { locale: 'en-US', currency: 'USD' };
+export const configureFormat = (next = {}) => { format = { ...format, ...Object.fromEntries(Object.entries(next).filter(([, value]) => value)) }; };
+export const money = cents => new Intl.NumberFormat(format.locale, { style: 'currency', currency: format.currency, maximumFractionDigits: 2 }).format((Number(cents) || 0) / 100);
+export const moneyCompact = cents => new Intl.NumberFormat(format.locale, { style: 'currency', currency: format.currency, notation: 'compact', maximumFractionDigits: 1 }).format((Number(cents) || 0) / 100);
+export const dateLabel = value => value ? new Intl.DateTimeFormat(format.locale, { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }).format(new Date(value.length === 10 ? value + 'T12:00:00Z' : value)) : '—';
 export function cents(value) {
   const text = String(value).trim();
   if (!/^\d+(\.\d{1,2})?$/.test(text)) throw new Error('Enter an amount with no more than two decimal places.');

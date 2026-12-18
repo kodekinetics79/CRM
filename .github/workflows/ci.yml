@@ -52,6 +52,9 @@ jobs:
       # Replaces the in-test `npm run build` that used to live in tests/production-crm-recovery.test.js.
       - run: npm run check:bundle-provenance
       - run: npm test
+      # axe-core over every screen in a real browser (the runner's preinstalled Chrome), plus 320px reflow.
+      # Starts its own throwaway API and Vite servers; see scripts/a11y-audit.mjs.
+      - run: npm run audit:a11y
       - run: npm run verify:postgres-boundaries
       - run: npm run verify:postgres-foundation
       # The 60+ tests under tests/postgres/ are outside every tests/*.test.js glob, so this is the only place they run.

@@ -18,6 +18,7 @@
     "test:production-foundation": "node --test tests/production-*.test.js && npm run verify:postgres-foundation && npm run test:discipline",
     "test": "node --test --test-concurrency=4 tests/*.test.js && node --test --test-concurrency=1 tests/serial/*.test.js",
     "test:discipline": "node scripts/tdd-gate.mjs",
+    "audit:a11y": "node scripts/a11y-audit.mjs",
     "test:postgres": "node scripts/test-postgres.mjs tests/postgres/*.test.js",
     "check:bundle-provenance": "node scripts/check-bundle-provenance.mjs",
     "evaluate": "node scripts/evaluate.mjs",

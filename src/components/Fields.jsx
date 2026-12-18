@@ -1,6 +1,6 @@
 import HelpHint from './HelpHint';
 import React from 'react';
-import { Plus, X, CheckCircle2, Circle, MinusCircle } from 'lucide-react';
+import { Plus, X, MinusCircle } from 'lucide-react';
 import {money} from '../lib';
 export function Field({field,value,onChange,data,currentId}) {
  const {key,label,type,required,hint}=field;
@@ -17,5 +17,5 @@ export function Field({field,value,onChange,data,currentId}) {
 export function ContactsEditor({contacts,onChange}) {
  return <section className="field-wide contacts-editor"><div className="section-title"><h3>Additional contacts</h3><button className="btn btn-secondary btn-small" type="button" onClick={()=>onChange([...contacts,{name:'',email:'',role:''}])}><Plus size={15}/>Add contact</button></div><p className="subtle">Keep the people at an organization together in one constituent record.</p>{contacts.map((c,i)=><div className="contact-fields" key={i}>{[['name','Contact name'],['email','Contact email'],['role','Role']].map(([k,l])=><div className="field" key={k}><label htmlFor={`contact-${i}-${k}`}>{l}</label><input id={`contact-${i}-${k}`} required={k==='name'} type={k==='email'?'email':'text'} value={c[k]} onChange={e=>onChange(contacts.map((v,n)=>n===i?{...v,[k]:e.target.value}:v))}/></div>)}<button type="button" className="icon-btn" aria-label={`Remove additional contact ${i+1}`} onClick={()=>onChange(contacts.filter((_,n)=>n!==i))}><X size={18}/></button></div>)}</section>;
 }
-export function Status({value}){const positive=['Active','Awarded','Completed','Posted','Logged','Reserved','Passed'].includes(value);const muted=['Voided','Declined','Closed','Do not contact','Cancelled'].includes(value);const Icon=positive?CheckCircle2:muted?MinusCircle:Circle;return <span className="record-status"><Icon size={14} aria-hidden="true"/>{value||'—'}</span>;}
+export function Status({value}){const inactive=['Voided','Declined','Closed','Do not contact','Cancelled'].includes(value);return <span className={'record-status'+(inactive?' is-inactive':'')}>{inactive&&<MinusCircle size={14} aria-hidden="true"/>}{value||'—'}</span>;}
 export function Progress({value,label}){const percent=Math.max(0,Math.min(100,value||0));return <div className="progress" role="progressbar" aria-label={label} aria-valuenow={Math.round(percent)} aria-valuemin={0} aria-valuemax={100}><span style={{width:percent+'%'}}/></div>;}

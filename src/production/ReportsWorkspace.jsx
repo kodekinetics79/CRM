@@ -201,13 +201,13 @@ export default function ReportsWorkspace({client,modules=[],role='viewer',initia
   }
   const shown=preview&&preview.key===key?preview:null,stale=preview&&preview.key!==key&&preview.status==='ready';
   return <section className="reports-workspace" aria-labelledby="reports-title">
-    <header><div><span className="prod-eyebrow">Governed insight</span><h2 id="reports-title">Reports &amp; data exchange</h2></div></header>
+    <header><div><span className="prod-eyebrow">Governed insight</span><h1 id="reports-title">Reports &amp; data exchange</h1></div></header>
     {error?<p className="prod-inline-error" role="alert">{error}</p>:null}{saved?<p role="status">{saved}</p>:null}
     <div className="report-layout">
-      <article><h3>{spec.pulse}</h3>
+      <article><h2>{spec.pulse}</h2>
         {pulse==='loading'?<p role="status">Calculating the dashboard…</p>:pulse==='error'?<p role="status">Dashboard unavailable.</p>
           :<p className="report-number">{dashboard?.total??0}<small> {dataset} in range</small></p>}</article>
-      <form className="report-builder" aria-label="Report definition" noValidate onSubmit={runPreview}><h3>Build a report</h3>
+      <form className="report-builder" aria-label="Report definition" noValidate onSubmit={runPreview}><h2>Build a report</h2>
         {options.length>1?<div className="report-field"><label htmlFor="report-dataset">Dataset</label>
           <select id="report-dataset" name="dataset" value={dataset} onChange={chooseDataset}>
             {options.map(item=><option key={item.dataset} value={item.dataset}>{item.label}</option>)}</select></div>:null}
@@ -224,19 +224,19 @@ export default function ReportsWorkspace({client,modules=[],role='viewer',initia
         {shown?.status==='error'?<p className="prod-inline-error" role="alert">{shown.message}</p>:null}
         {stale?<p role="status">The definition changed. Run the preview again to see matching rows.</p>:null}
         {previewTable({spec,shown,locale})}</form>
-      <article><h3>Complete export or refuse</h3>
+      <article><h2>Complete export or refuse</h2>
         <p>Exports never silently truncate rows. Wimblo refuses the download when the complete file exceeds its governed limit.</p>
         <button disabled={!canExport} onClick={exportCsv}>Export complete CSV</button></article>
-      <form aria-label="Save report definition" onSubmit={saveReport}><h3>Save this report</h3>
+      <form aria-label="Save report definition" onSubmit={saveReport}><h2>Save this report</h2>
         <label>Report name<input required name="reportName" maxLength="200" disabled={!canSave} value={reportName} onChange={event=>setReportName(event.target.value)}/></label>
         <button disabled={!canSave}>Save report</button></form>
-      <article className="import-card"><h3>Preview people import</h3><p>The exact file stays in this browser only until you commit or leave.</p>
+      <article className="import-card"><h2>Preview people import</h2><p>The exact file stays in this browser only until you commit or leave.</p>
         <label>CSV file<input type="file" accept="text/csv,.csv" disabled={!canImport} onChange={selectFile}/></label>{fileName?<p>{fileName}</p>:null}
         <div className="prod-actions"><button disabled={!canImport||!review.current} onClick={previewImport}>Preview file</button>
           <button disabled={!canImport||!importPreview} onClick={commitImport}>Commit import</button></div>
         {importPreview?<dl><div><dt>New</dt><dd>{importPreview.insertedCount??0}</dd></div><div><dt>Updates</dt><dd>{importPreview.updatedCount??0}</dd></div>
           <div><dt>Unchanged</dt><dd>{importPreview.unchangedCount??0}</dd></div></dl>:null}
-        {reconciliation?<section aria-label="Review import mapping conflict"><h4>Review current mapped relationship</h4>
+        {reconciliation?<section aria-label="Review import mapping conflict"><h3>Review current mapped relationship</h3>
           <dl><div><dt>External key</dt><dd>{reconciliation.externalKey}</dd></div><div><dt>Target relationship</dt><dd>{reconciliation.targetSubjectId}</dd></div>
             <div><dt>Mapped version</dt><dd>{reconciliation.mappingTargetVersion}</dd></div><div><dt>Current version</dt><dd>{reconciliation.currentTargetVersion}</dd></div></dl>
           <label>Reconciliation reason<input name="reconciliationReason" minLength="10" maxLength="500" required value={reconciliationReason} onChange={event=>setReconciliationReason(event.target.value)}/></label>

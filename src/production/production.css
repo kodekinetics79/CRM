@@ -121,6 +121,7 @@
 @media (forced-colors:active){.report-builder fieldset,.report-table th,.report-table td{border-color:CanvasText}}
 /* a11y: these titles are the page's h1 (they were h2 with no h1 on the page); keep the h2 look. */
 .pipeline-workspace h1,.record-timeline h1{margin:.2rem 0;font-size:1.5em}
+.pipeline-stage h2{margin:0;font-size:1.17em}
 /* grants pack: pipeline table, agenda calendar, grant detail. Tokens only; status is always text plus a glyph, never colour alone */
 .gr-workspace .gr-live{margin:0;min-height:1.4em;font-weight:600}
 .gr-agenda{list-style:none;margin:.4rem 0 1rem;padding:0;display:grid;gap:.6rem}

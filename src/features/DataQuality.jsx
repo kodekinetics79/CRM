@@ -78,7 +78,7 @@ export default function DataQuality({api=defaultApi,data,notify,onDirty,onOpen})
  const designations=(data?.designations||[]).slice().sort((a,b)=>String(a.name||'').localeCompare(String(b.name||'')));
 
  if(error?.kind==='permission'&&!overview)return <><div className="page-header"><div><h1>Data quality &amp; assistance</h1><p>Review duplicate, stewardship and record-quality findings before acting on them.</p></div></div>
-  <section className="panel"><div className="empty-state" role="status"><h3>You cannot open this review surface</h3><p>{error.message}</p><p>Duplicate and stewardship findings compare saved identity and financial records, so they are limited to administrator and staff accounts. Ask an administrator if you need access. A board viewer keeps full access to reports.</p></div></section></>;
+  <section className="panel"><div className="empty-state" role="status"><h2>You cannot open this review surface</h2><p>{error.message}</p><p>Duplicate and stewardship findings compare saved identity and financial records, so they are limited to administrator and staff accounts. Ask an administrator if you need access. A board viewer keeps full access to reports.</p></div></section></>;
 
  return <div className="data-quality">
  <div className="page-header"><div><h1>Data quality &amp; assistance</h1><p>Review duplicate, stewardship and record-quality findings before acting on them.</p></div><ShieldCheck size={24} aria-hidden="true"/></div>
@@ -89,7 +89,7 @@ export default function DataQuality({api=defaultApi,data,notify,onDirty,onOpen})
  <p role="status" aria-live="polite" className="quality-status">{busy?'Working…':done||(loading?'Recomputing findings from saved records…':overview?`Recomputed ${overview.computedFor}. Nothing is cached.`:'')}</p>
 
  {loading&&!overview?<section className="panel" aria-busy="true"><p>Recomputing findings from saved records…</p></section>:
-  !overview?<section className="panel"><div className="empty-state"><h3>These findings are unavailable</h3><p>Reopen this screen to try again.</p><button className="btn btn-secondary" type="button" onClick={reload}><RefreshCw size={15} aria-hidden="true"/> Try again</button></div></section>:<>
+  !overview?<section className="panel"><div className="empty-state"><h2>These findings are unavailable</h2><p>Reopen this screen to try again.</p><button className="btn btn-secondary" type="button" onClick={reload}><RefreshCw size={15} aria-hidden="true"/> Try again</button></div></section>:<>
 
  <div className="quality-tabs" role="tablist" aria-label="Data quality views">
   {TABS.map(([key,text])=><button key={key} type="button" role="tab" id={'quality-tab-'+key} aria-selected={tab===key} aria-controls={'quality-panel-'+key} tabIndex={tab===key?0:-1}
@@ -108,7 +108,7 @@ export default function DataQuality({api=defaultApi,data,notify,onDirty,onOpen})
   {tab==='quality'&&<p className="quality-note">{panel?.scope}</p>}
 
   {loading?<p aria-busy="true">Recomputing…</p>:
-   !findings?.length?<div className="empty-state"><h3>Nothing to review here</h3><p>No finding of this kind comes out of the records saved right now. This is a result, not a failure — reopen the screen after records change.</p></div>:
+   !findings?.length?<div className="empty-state"><h2>Nothing to review here</h2><p>No finding of this kind comes out of the records saved right now. This is a result, not a failure — reopen the screen after records change.</p></div>:
    <ul className="quality-list">{findings.map(finding=>{
     const key=finding.key,reviewKind=KIND_OF[tab];
     const open=decision&&decision.key===key;

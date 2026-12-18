@@ -24,7 +24,7 @@
 
 .board-pack-summary {display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin:12px 0 0}
 .board-pack-summary > div {display:flex; flex-direction:column; gap:4px; padding-left:8px; border-left:2px solid var(--accent)}
-.board-pack-summary dt {font-size:11px; letter-spacing:.02em; text-transform:uppercase; color:var(--muted)}
+.board-pack-summary dt {font-size: 12px; letter-spacing: 0; text-transform: none; color:var(--muted)}
 .board-pack-summary dd {margin:0; font-size:16px; font-weight:600; color:var(--ink); font-variant-numeric:tabular-nums}
 
 .board-pack-table {overflow-x:auto; margin-top:12px}

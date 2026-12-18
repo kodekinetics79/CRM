@@ -1,12 +1,12 @@
 import {useEffect,useState} from 'react';
-import {ArrowUpRight,Sparkles,RefreshCw} from 'lucide-react';
+import {ArrowUpRight,RefreshCw} from 'lucide-react';
 import {api as defaultApi} from '../api';
 import {dateLabel,money} from '../lib';
 
 const fallbackTasks=[{id:'help',label:'Workflow help'},{id:'constituent-summary',label:'Constituent summary',recordCollection:'constituents'},{id:'thank-you-draft',label:'Thank-you draft',recordCollection:'gifts'}];
 
 export default function Intelligence({data,user,onNavigate,onOpen,onCreateDraft,api=defaultApi}){
- const [context,setContext]=useState(null);const [loading,setLoading]=useState(true);const [loadError,setLoadError]=useState('');const [task,setTask]=useState('help');const [recordId,setRecordId]=useState('');const [question,setQuestion]=useState('How do I record a gift with split allocations?');const [busy,setBusy]=useState(false);const [saving,setSaving]=useState(false);const [saveStatus,setSaveStatus]=useState('');const [saveAttempted,setSaveAttempted]=useState(false);const [error,setError]=useState('');const [answer,setAnswer]=useState(null);const [draft,setDraft]=useState('');
+ const [context,setContext]=useState(null);const [loading,setLoading]=useState(true);const [loadError,setLoadError]=useState('');const [task,setTask]=useState('help');const [recordId,setRecordId]=useState('');const [question,setQuestion]=useState('');const [busy,setBusy]=useState(false);const [saving,setSaving]=useState(false);const [saveStatus,setSaveStatus]=useState('');const [saveAttempted,setSaveAttempted]=useState(false);const [error,setError]=useState('');const [answer,setAnswer]=useState(null);const [draft,setDraft]=useState('');
  const canAssist=['admin','staff'].includes(user?.role);
  useEffect(()=>{let live=true;setLoading(true);setLoadError('');api('/intelligence').then(payload=>{if(live)setContext(payload);}).catch(e=>{if(live)setLoadError(e.message);}).finally(()=>{if(live)setLoading(false);});return()=>{live=false;};},[api,data]);
  const tasks=context?.tasks||fallbackTasks;
@@ -23,7 +23,7 @@ export default function Intelligence({data,user,onNavigate,onOpen,onCreateDraft,
    {loading&&<p role="status">Loading priorities…</p>}{loadError&&<p className="error-banner" role="alert">{loadError}</p>}
    {!loading&&context&&(context.priorities.length?context.priorities.map((p,i)=><button type="button" className="operations-work-row" key={p.kind+'-'+p.recordId+'-'+i} onClick={()=>p.view?onNavigate(p.view):onOpen(p.collection,p.recordId)}><span><strong>{p.title}</strong><small>{p.detail}</small></span><ArrowUpRight size={16}/></button>):<div className="operations-empty"><h3>No priorities match the current rules</h3><p>These rules check due tasks, grant dates and open major follow-ups, eligible unacknowledged gifts, and active volunteer clocks. This is not a guarantee that every workflow is complete.</p></div>)}
   </section>
-  <section className="panel" aria-labelledby="intelligence-assistance"><div className="section-title"><div><h2 id="intelligence-assistance">Assistance for review</h2><p className="subtle">Model responses are suggestions. They do not change records, send messages or issue receipts.</p></div><Sparkles size={18}/></div>
+  <section className="panel" aria-labelledby="intelligence-assistance"><div className="section-title"><div><h2 id="intelligence-assistance">Assistance for review</h2><p className="subtle">Model responses are suggestions. They do not change records, send messages or issue receipts.</p></div></div>
    {context&&<p className="scope-banner">{context.provider.processing==='cloud'?'Configured processing uses a cloud model, including cloud models reached through a local Ollama service.':'The configured endpoint uses a local Ollama model.'} Only workspaces explicitly enabled with a synthetic data policy can request assistance. Record prompts omit private notes, contact details and message history.</p>}
    {!ready&&<p role="status" className="error-banner">{!canAssist?'Model assistance is available to administrators and staff. Saved priorities remain readable.':context&&!context.policy.enabled?'Model assistance is disabled for this workspace.':context?.policy.dataMode==='restricted'?'Restricted workspace records are not sent to a model. Approved data scopes are required before enabling assistance.':context?.provider.reason||'Model assistance is unavailable until the server provider is configured. Priorities remain available.'}</p>}
    {ready&&<p className="table-note">{context.provider.reason} A stopped service, missing model or provider timeout will return an error rather than a generated result.</p>}

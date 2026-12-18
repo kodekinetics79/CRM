@@ -82,7 +82,7 @@ export default function Settings({ events=[], settings, audit = [], onSave, onAc
           <label className="field">Organization name<input name="organizationName" value={draft.organizationName} onChange={changeDraft} required maxLength={250} disabled={!!busy} autoComplete="organization" /></label>
           <label className="field">Fiscal year starts in<select name="fiscalStartMonth" value={draft.fiscalStartMonth} onChange={changeDraft} disabled={!!busy}>{months.map((month, index) => <option key={month} value={index + 1}>{month}</option>)}</select></label>
         </div>
-        <p className="subtle">July is the pilot default. Confirm the official fiscal calendar before importing operational data. Changing this setting recalculates gift school years.</p>
+        <p className="subtle">Confirm the official fiscal calendar before importing operational data. Changing this setting recalculates gift school years.</p>
         <div className="form-actions"><button className="btn btn-primary" type="submit" disabled={!!busy}>{busy === 'settings' ? 'Saving…' : 'Save preferences'}</button></div>
       </form>
     </section>
@@ -127,7 +127,7 @@ export default function Settings({ events=[], settings, audit = [], onSave, onAc
 
     <section className="panel">
       <div className="toolbar"><h2 className="section-title">Activity history</h2><span className="subtle">Latest {audit.length} entries</span></div>
-      <p className="subtle">Record changes are logged with the signed-in user. Synthetic seed activity is attributed to System.</p>
+      <p className="subtle">Record changes are logged with the signed-in user.</p>
       {audit.length ? <div className="table-wrap"><table><thead><tr><th scope="col">Date</th><th scope="col">Person</th><th scope="col">Action</th><th scope="col">Area</th></tr></thead><tbody>{audit.map(entry => <tr key={entry.id}><td>{dateLabel(entry.at)}</td><td>{entry.actor === 'system' ? 'System' : users.find(account => account.id === entry.actor)?.name || entry.actor}</td><td>{entry.action.replaceAll('_', ' ')}</td><td>{entry.collection || 'Workspace'}</td></tr>)}</tbody></table></div> : <p className="subtle">No activity recorded yet.</p>}
     </section>
   </div>;

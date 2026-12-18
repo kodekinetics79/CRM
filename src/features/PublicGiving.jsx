@@ -127,7 +127,7 @@ export default function PublicGiving({api=defaultApi,location=typeof window==='u
       <label className="public-field">How often<select value={draft.kind} onChange={e=>setDraft(o=>({...o,kind:e.target.value}))}>
        <option value="OneTime">Once</option><option value="Pledge">A pledge I will pay over time</option><option value="RecurringPayment">Regularly</option></select></label>
       {draft.kind!=='OneTime'&&<label className="public-field">Frequency<select value={draft.frequency} onChange={e=>setDraft(o=>({...o,frequency:e.target.value}))}>{FREQUENCIES.map(f=><option key={f} value={f}>{f}</option>)}</select></label>}
-      <label className="public-field">Amount · USD<input required inputMode="decimal" value={draft.amount} onChange={e=>setDraft(o=>({...o,amount:e.target.value}))} placeholder="25.00"/></label>
+      <label className="public-field">Amount · USD<input required inputMode="decimal" value={draft.amount} onChange={e=>setDraft(o=>({...o,amount:e.target.value}))} placeholder="0.00"/></label>
       <label className="public-field">Your name<input required maxLength={120} autoComplete="name" value={draft.supporterName} onChange={e=>setDraft(o=>({...o,supporterName:e.target.value}))}/></label>
       <label className="public-field">Your email<input required type="email" maxLength={254} autoComplete="email" value={draft.supporterEmail} onChange={e=>setDraft(o=>({...o,supporterEmail:e.target.value}))}/></label>
       <label className="public-field public-field-wide">Anything you would like us to know (optional)<textarea maxLength={1000} rows={3} value={draft.message} onChange={e=>setDraft(o=>({...o,message:e.target.value}))}/></label>

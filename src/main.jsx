@@ -12,7 +12,8 @@ async function loadEntry(){
   return <ProductionApp mode="synthetic-evaluation" client={createSyntheticEvaluationClient()}/>;
  }
  if(mode!=='legacy')throw new Error(`Unsupported Wimblo application mode: ${mode}`);
- await Promise.all([import('./styles.css'),import('./wimblo.css'),import('./styles/messaging.css'),import('./styles/giving.css'),import('./styles/programs.css'),import('./styles/reporting-packs.css'),import('./styles/administration.css'),import('./styles/quality.css')]);
+ // Stylesheets load one after another: the cascade depends on order, and parallel imports can inject out of order.
+ for(const load of [()=>import('./styles.css'),()=>import('./wimblo.css'),()=>import('./styles/messaging.css'),()=>import('./styles/giving.css'),()=>import('./styles/programs.css'),()=>import('./styles/reporting-packs.css'),()=>import('./styles/administration.css'),()=>import('./styles/quality.css'),()=>import('./design-system.css')])await load();
  const {default:App}=await import('./App.jsx');return <App/>;
 }
 loadEntry().then(element=>createRoot(document.getElementById('root')).render(element));

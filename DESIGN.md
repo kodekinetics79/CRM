@@ -33,38 +33,60 @@ colors:
 typography:
   headline:
     fontFamily: "'IBM Plex Sans', sans-serif"
-    fontSize: "28px"
+    fontSize: "24px"
     fontWeight: 600
-    lineHeight: 1.3
-    letterSpacing: "-.01em"
+    lineHeight: 1.25
+    letterSpacing: "-.02em"
   title:
     fontFamily: "'IBM Plex Sans', sans-serif"
-    fontSize: "18px"
+    fontSize: "16px"
     fontWeight: 600
     lineHeight: 1.3
-    letterSpacing: "-.01em"
+    letterSpacing: "0"
   body:
     fontFamily: "'IBM Plex Sans', sans-serif"
     fontSize: "13px"
     fontWeight: 400
     lineHeight: 1.5
-    letterSpacing: "-.01em"
+    letterSpacing: "0"
   label:
     fontFamily: "'IBM Plex Sans', sans-serif"
     fontSize: "12px"
     fontWeight: 500
-    letterSpacing: "-.01em"
+    letterSpacing: "0"
   button:
     fontFamily: "'IBM Plex Sans', sans-serif"
     fontSize: "13px"
     fontWeight: 600
-    letterSpacing: "-.01em"
+    letterSpacing: "0"
   metric:
     fontFamily: "'IBM Plex Sans', sans-serif"
-    fontSize: "24px"
+    fontSize: "22px"
     fontWeight: 600
     lineHeight: 1.2
+  metric-hero:
+    fontFamily: "'IBM Plex Sans', sans-serif"
+    fontSize: "32px"
+    fontWeight: 600
+    lineHeight: 1.2
+  meta:
+    fontFamily: "'IBM Plex Sans', sans-serif"
+    fontSize: "12px"
+    fontWeight: 400
+    lineHeight: 1.5
+  table-head:
+    fontFamily: "'IBM Plex Sans', sans-serif"
+    fontSize: "12px"
+    fontWeight: 600
+    lineHeight: 1.4
+  group-label:
+    fontFamily: "'IBM Plex Sans', sans-serif"
+    fontSize: "12px"
+    fontWeight: 600
+    lineHeight: 1.4
 rounded:
+  panel: "8px"
+  chip: "4px"
   control: "6px"
   keyboard: "3px"
   progress: "2px"
@@ -164,9 +186,19 @@ Deep indigo anchors the product. Apricot is a contextual highlight, not a replac
 
 ## Typography
 
-Self-hosted IBM Plex Sans, weights 400/500/600, owns both operating and display text. Body is 13px with -0.01em tracking and 1.5 line height. Page titles are 28px/600, mobile 26px. Section titles retain 18px/600; About section titles use 20px. About’s introduction is 42px, 34px at intermediate width, 32px on mobile. Login statement is 42px/500, mobile 32px. Avoid making ordinary workflows look like marketing pages.
+Self-hosted IBM Plex Sans, weights 400/500/600, owns both operating and display text. Body is 13px with normal tracking and 1.5 line height; tight tracking is reserved for titles and figures. Page titles are 24px/600, mobile 22px. Section titles are 16px/600; About section titles use 20px. Figures follow one rule per view: a single hero figure at 32px (mobile 28px) and every other figure at 22px (mobile 20px) in secondary ink. Metadata, table headings and navigation group labels are 12px sentence case. Nothing in the product is set below 12px and nothing is uppercase. About’s introduction is 42px, 34px at intermediate width, 32px on mobile. Login statement is 42px/500, mobile 32px. Avoid making ordinary workflows look like marketing pages.
 
 Numbers use tabular figures. Monetary values stay right aligned, unwrapped, and never truncated. Supporting paragraphs keep a bounded measure, while the About introduction uses a 52ch maximum. Labels remain visible and left aligned.
+
+## Visual hierarchy
+
+Hierarchy is carried by size, weight and colour together, so no view asks for everything at once.
+
+- **Size:** page title 24 > section title 16 > body 13 > metadata 12. One hero figure per view; the rest recede.
+- **Colour:** ink for what to read first, secondary ink for supporting values, muted for metadata, accent only for things you can act on. The apricot tint marks the single focus item (the first metric, the current navigation row).
+- **Weight:** 600 for titles, figures and actions; 400/500 for everything else. A status or badge is plain text, never a chip; an icon appears only for inactive states (voided, declined, closed, do not contact).
+- **Guidance:** each screen's one-line guidance is a quiet eyebrow above the title, never a second heading.
+- **Charts:** flat bars, one accent for the selected month, grey for the rest. Bars are keyboard-focusable; the inspector below states the exact saved value.
 
 ## Layout
 
@@ -178,9 +210,9 @@ About uses a two-column introduction and three definition rows on desktop. On mo
 
 ## Elevation & Depth
 
-Working panels are flat, with one-pixel borders and no shadows. Three warm surface values establish hierarchy. Hover changes the surface, not elevation. Frosting is limited to the sticky topbar to preserve readable context over scrolling content; opaque fallbacks and reduced-transparency support remain available.
+Working panels are flat, with one-pixel borders and no shadows. Three warm surface values establish hierarchy. Hover changes the surface, not elevation. The sticky topbar is opaque.
 
-The navigation rail echoes Gather’s satin, beveled material: a directional indigo surface, narrow inset edge lighting, and a warm apricot selected row with a small physical bottom edge. The transparent Gather mark is embossed directly into the rail: a narrow upper-left highlight and lower-right silhouette shadow reveal the sculptural edge without a separate tile. These scoped material gradients and shadows belong to navigation; working panels and primary action buttons stay flat. Hover adds surface lighting without moving labels or changing hit boxes.
+The navigation rail is a flat solid indigo surface with a one-pixel edge and a flat apricot-tinted selected row. The transparent Gather mark keeps its restrained relief as the only dimensional element in the product chrome. Working panels, navigation, the top bar and buttons are flat. Hover changes surface colour only and never moves labels or changes hit boxes.
 
 The 3D Gather raster supplies physical depth in branding. The giving chart retains its explicit flat/depth toggle and labeled exact-value inspector. No animated or decorative glow is added to records.
 
@@ -192,6 +224,8 @@ Controls use 6px corners; record panels and overview/context strips use 8px. Abo
 
 `Brand.jsx` owns mark and wordmark composition. `public/brand/wimblo-gather.png` is the common generated raster, used by navigation, login, About, and favicon. Asset provenance is in BRAND-ASSETS.md. Explicit image dimensions reserve geometry.
 
+Buttons follow one ladder: primary (filled indigo, one per region), secondary (outlined), danger (outlined red), and text (accent text with a hover surface). Heights are 36px by default, 28px for row-level and small actions, 44px at 700px and below. Row actions inside tables use a quieter outline so they do not compete with the page's primary action. Disabled controls use a neutral surface, never reduced opacity. A keyboard-shortcut chip is not shown inside buttons. `src/design-system.css` loads last and owns this layer.
+
 `ScreenGuide` and `HelpHint` preserve hover/focus/click guidance. `Fields`, `RecordForm`, and `GiftForm` remain the canonical form owners. Native select/date/time popups remain browser-owned; this theme styles their closed controls. `Workspace` owns navigation, editor state, role-sensitive actions, and live-status feedback; About uses that same navigation handler.
 
 Hover color feedback takes 80ms; navigation edge lighting and the selected row’s one-time lighting transition take 120ms. The mobile drawer retains 120ms motion. No bounce or ambient motion is added. Reduced motion disables transitions and animation. Focus, caret, text selection, and all owned scrollbars use palette roles, with forced-colors support.
@@ -202,7 +236,7 @@ Hover color feedback takes 80ms; navigation edge lighting and the selected row�
 - Preserve posted monetary contributions, commitments, in-kind support, and receipt reconciliation as separate concepts.
 - Make the next action explicit and show supporting records behind totals.
 - Keep synthetic/evaluator scope and provider identity honest.
-- Do not use gradients on primary action buttons, rainbow metric tiles, color-only statuses, or decorative shadows on working panels. Navigation material depth is the deliberate branding exception.
+- Do not use gradients, glass blur, glow or decorative shadows anywhere, rainbow metric tiles, color-only statuses, pseudo-3D charts, or icons that only decorate a table cell.
 - Do not turn this brand change into a rewrite of financial, permission, reservation, or contact-preference behavior.
 
 

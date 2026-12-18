@@ -1,4 +1,5 @@
 import React,{useEffect,useMemo,useState} from 'react';
+import {confirmAction} from '../components/ConfirmDialog';
 import {Plus,Save,CheckCircle2,Download} from 'lucide-react';
 import {api as defaultApi} from '../api.js';
 import {download,money,today} from '../lib.js';
@@ -16,7 +17,7 @@ export default function Tributes({api=defaultApi,user,data,onDirty,notify,onOpen
  const mark=value=>{setDirty(value);onDirty?.(value||Boolean(withdrawalDraft?.dirty));};
  const startWithdrawal=()=>{setWithdrawalDraft({reason:'',confirmed:false,dirty:false});setError('');setStatus('');};
  const changeWithdrawal=patch=>{setWithdrawalDraft(d=>({...d,...patch,dirty:true}));onDirty?.(true);};
- const cancelWithdrawal=()=>{if(withdrawalDraft?.dirty&&!window.confirm('Discard this unsaved withdrawal reason?'))return;setWithdrawalDraft(null);onDirty?.(dirty);};
+ const cancelWithdrawal=async()=>{if(withdrawalDraft?.dirty&&!await confirmAction({title:'Discard withdrawal reason?',message:'The reason you entered has not been saved.'}))return;setWithdrawalDraft(null);onDirty?.(dirty);};
  const change=patch=>{setDraft(d=>({...d,...patch}));mark(true);setNotification(null);setReviewed(false);};
  const perform=async action=>{setBusy(true);setError('');setStatus('');try{await action();}catch(e){setError(e.message);}finally{setBusy(false);}};
  const load=id=>perform(async()=>{setNotification(null);setReviewed(false);if(!id){setDraft(empty());setSaved(null);setRevisions([]);mark(false);return;}const r=await api('/tributes/'+id);setSaved(r.tribute);setDraft(editableRecord(r.tribute));setRevisions(r.revisions);mark(false);});
