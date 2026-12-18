@@ -6,7 +6,7 @@ import {PersistenceError,PERSISTENCE_CODES} from '../server/persistence/index.js
 
 const now='2026-11-11T22:00:00.000Z';
 const clock=()=>new Date(now);
-const tenantId=randomUUID();
+const tenantId=randomUUID(),actorIdentityId=randomUUID();
 
 function scriptedPool(responder){
   const calls=[];
@@ -18,6 +18,7 @@ function scriptedPool(responder){
       const [registeredTenantId,subjectId,subjectType]=values;
       return {rows:[{tenant_id:registeredTenantId,subject_id:subjectId,subject_type:subjectType,party_id:subjectType==='party'?subjectId:null,lead_id:null,opportunity_id:null}],rowCount:1};
     }
+    if(text.includes('/*membership:active*/'))return {rows:[{active:true}],rowCount:1};
     const response=responder(text,values,calls);
     if(!response)throw new Error(`Unexpected CRM query: ${text}`);
     return response;
@@ -49,7 +50,7 @@ test('repository creates one person party and its typed subtype in one transacti
   const partyId=randomUUID();
   const f=scriptedPool(sql=>sql.includes('INSERT INTO parties')?{rows:[personRow(partyId)],rowCount:1}:sql.includes('INSERT INTO people')?{rows:[{first_name:'Ada',middle_name:null,last_name:'Lovelace',preferred_name:null,birth_date:'1985-12-10',is_deceased:false}],rowCount:1}:{rows:[],rowCount:0});
   const repository=createCrmRepository({tenantPool:f.pool,clock});
-  const created=await repository.createPerson({tenantId,partyId,displayName:' Ada Lovelace ',firstName:'Ada',lastName:'Lovelace',birthDate:'1985-12-10'});
+  const created=await repository.createPerson({tenantId,partyId,displayName:' Ada Lovelace ',firstName:'Ada',lastName:'Lovelace',birthDate:'1985-12-10',actorIdentityId});
   assert.deepEqual(created,{
     tenantId,partyId,partyType:'person',displayName:'Ada Lovelace',status:'active',version:1,createdAt:now,updatedAt:now,
     person:{firstName:'Ada',middleName:null,lastName:'Lovelace',preferredName:null,birthDate:'1985-12-10',isDeceased:false}
@@ -65,14 +66,14 @@ test('repository persists requested lifecycle status for new people and organiza
   const personId=randomUUID(),organizationId=randomUUID();
   const personFixture=scriptedPool(sql=>sql.includes('INSERT INTO parties')?{rows:[{...personRow(personId),status:'inactive'}],rowCount:1}:sql.includes('INSERT INTO people')?{rows:[{first_name:'Ada',middle_name:null,last_name:'Lovelace',preferred_name:null,birth_date:null,is_deceased:false}],rowCount:1}:{rows:[],rowCount:0});
   const personRepository=createCrmRepository({tenantPool:personFixture.pool,clock});
-  const person=await personRepository.createPerson({tenantId,partyId:personId,displayName:'Ada',status:'inactive',firstName:'Ada',lastName:'Lovelace'});
+  const person=await personRepository.createPerson({tenantId,partyId:personId,displayName:'Ada',status:'inactive',firstName:'Ada',lastName:'Lovelace',actorIdentityId});
   const personInsert=personFixture.calls.find(call=>call.sql.includes('/*party:insert*/'));
   assert.equal(person.status,'inactive');
   assert.equal(personInsert.values.includes('inactive'),true);
 
   const organizationFixture=scriptedPool(sql=>sql.includes('INSERT INTO parties')?{rows:[{...organizationRow(organizationId),status:'merged'}],rowCount:1}:sql.includes('INSERT INTO organizations')?{rows:[{legal_name:'Wimblo Test Systems LLC',domain:null,industry:null,employee_count:null,founded_on:null}],rowCount:1}:{rows:[],rowCount:0});
   const organizationRepository=createCrmRepository({tenantPool:organizationFixture.pool,clock});
-  const organization=await organizationRepository.createOrganization({tenantId,partyId:organizationId,displayName:'Wimblo',status:'merged',legalName:'Wimblo Test Systems LLC'});
+  const organization=await organizationRepository.createOrganization({tenantId,partyId:organizationId,displayName:'Wimblo',status:'merged',legalName:'Wimblo Test Systems LLC',actorIdentityId});
   const organizationInsert=organizationFixture.calls.find(call=>call.sql.includes('/*party:insert*/'));
   assert.equal(organization.status,'merged');
   assert.equal(organizationInsert.values.includes('merged'),true);
@@ -82,7 +83,7 @@ test('repository creates organization parties with exact organization attributes
   const partyId=randomUUID();
   const f=scriptedPool(sql=>sql.includes('INSERT INTO parties')?{rows:[organizationRow(partyId)],rowCount:1}:sql.includes('INSERT INTO organizations')?{rows:[{legal_name:'Wimblo Test Systems LLC',domain:'wimblo.test',industry:'technology',employee_count:12,founded_on:'2020-01-02'}],rowCount:1}:{rows:[],rowCount:0});
   const repository=createCrmRepository({tenantPool:f.pool,clock});
-  const created=await repository.createOrganization({tenantId,partyId,displayName:'Wimblo Test Systems',legalName:'Wimblo Test Systems LLC',domain:'Wimblo.test',industry:'technology',employeeCount:12,foundedOn:'2020-01-02'});
+  const created=await repository.createOrganization({tenantId,partyId,displayName:'Wimblo Test Systems',legalName:'Wimblo Test Systems LLC',domain:'Wimblo.test',industry:'technology',employeeCount:12,foundedOn:'2020-01-02',actorIdentityId});
   assert.equal(created.partyType,'organization');
   assert.deepEqual(created.organization,{legalName:'Wimblo Test Systems LLC',domain:'wimblo.test',industry:'technology',employeeCount:12,foundedOn:'2020-01-02'});
   assert.ok(f.calls.some(call=>call.sql.includes('/*organization:insert*/ INSERT INTO organizations')));
@@ -94,7 +95,7 @@ test('repository normalizes contacts once and preserves their display value',asy
     tenant_id:tenantId,contact_id:contactId,party_id:partyId,type:'email',normalized_value:'ada@example.invalid',display_value:'Ada <ada@example.invalid>',status:'active',is_primary:true,verified_at:null,version:1,created_at:now,updated_at:now
   }],rowCount:1}:{rows:[],rowCount:0});
   const repository=createCrmRepository({tenantPool:f.pool,clock});
-  const created=await repository.createContact({tenantId,contactId,partyId,type:'email',value:'  ADA@Example.INVALID  ',isPrimary:true});
+  const created=await repository.createContact({tenantId,contactId,partyId,type:'email',value:'  ADA@Example.INVALID  ',isPrimary:true,actorIdentityId});
   assert.equal(created.normalizedValue,'ada@example.invalid');
   assert.equal(created.displayValue,'Ada <ada@example.invalid>');
   const call=f.calls.find(item=>item.sql.includes('/*contact:insert*/ INSERT INTO contact_points'));
@@ -106,7 +107,7 @@ test('repository refuses self-linked relationships before any SQL and maps datab
   const f=scriptedPool(()=>({rows:[],rowCount:0}));
   const repository=createCrmRepository({tenantPool:f.pool,clock});
   const partyId=randomUUID();
-  await assert.rejects(()=>repository.createRelationship({tenantId,relationshipId:randomUUID(),fromPartyId:partyId,toPartyId:partyId,type:'other',effectiveFrom:'2026-01-02'}),error=>{
+  await assert.rejects(()=>repository.createRelationship({tenantId,relationshipId:randomUUID(),fromPartyId:partyId,toPartyId:partyId,type:'other',effectiveFrom:'2026-01-02',actorIdentityId}),error=>{
     assert.equal(error.code,PERSISTENCE_CODES.INVALID);
     assert.match(error.message,/same party/i);
     return true;
@@ -117,7 +118,7 @@ test('repository refuses self-linked relationships before any SQL and maps datab
     if(sql.includes('/*contact:insert*/ INSERT INTO contact_points'))throw new PersistenceError(PERSISTENCE_CODES.CONFLICT,'duplicate key');
     return {rows:[],rowCount:0};
   });
-  await assert.rejects(()=>createCrmRepository({tenantPool:duplicate.pool,clock}).createContact({tenantId,contactId:randomUUID(),partyId,type:'email',value:'ada@example.invalid'}),error=>{
+  await assert.rejects(()=>createCrmRepository({tenantPool:duplicate.pool,clock}).createContact({tenantId,contactId:randomUUID(),partyId,type:'email',value:'ada@example.invalid',actorIdentityId}),error=>{
     assert.equal(error.code,PERSISTENCE_CODES.CONFLICT);
     assert.equal(duplicate.calls.some(call=>call.sql==='ROLLBACK'),true);
     return true;
@@ -143,7 +144,7 @@ test('repository list and detail queries stay tenant-scoped and honor bounded pa
 test('repository stale party updates roll back without event history',async()=>{
   const f=scriptedPool(sql=>sql.includes('/*party:update*/')?{rows:[],rowCount:0}:{rows:[],rowCount:0});
   const repository=createCrmRepository({tenantPool:f.pool,clock});
-  await assert.rejects(()=>repository.updateParty({tenantId,partyId:randomUUID(),displayName:'Changed',expectedVersion:2,actorIdentityId:randomUUID()}),error=>{
+  await assert.rejects(()=>repository.updateParty({tenantId,partyId:randomUUID(),displayName:'Changed',expectedVersion:2,actorIdentityId}),error=>{
     assert.equal(error.code,PERSISTENCE_CODES.CONFLICT);
     assert.match(error.message,/version conflict/i);
     return true;
@@ -159,7 +160,7 @@ test('service denies disabled core and viewer writes, but permits enabled staff 
   const repository=createCrmRepository({tenantPool:f.pool,clock});
   const moduleService={authorize:async({tenantId:tenant,code,action})=>({allowed:tenant===tenantId&&code==='core'&&action!=='write'})};
   const service=createCrmService({repository,moduleService});
-  await assert.rejects(()=>service.createPerson({tenantId,partyId,displayName:'Ada',firstName:'Ada',lastName:'Lovelace',actorRole:'staff'}),error=>{
+  await assert.rejects(()=>service.createPerson({tenantId,partyId,displayName:'Ada',firstName:'Ada',lastName:'Lovelace',actorRole:'staff',actorIdentityId}),error=>{
     assert.equal(error.code,PERSISTENCE_CODES.ISOLATION);
     assert.match(error.message,/capability/i);
     return true;
@@ -167,9 +168,9 @@ test('service denies disabled core and viewer writes, but permits enabled staff 
   assert.deepEqual(await service.listParties({tenantId,actorRole:'viewer'}),[]);
   const enabled={authorize:async()=>({allowed:true,state:'enabled'})};
   const allowedService=createCrmService({repository,moduleService:enabled});
-  const created=await allowedService.createPerson({tenantId,partyId,displayName:'Ada',firstName:'Ada',lastName:'Lovelace',actorRole:'staff'});
+  const created=await allowedService.createPerson({tenantId,partyId,displayName:'Ada',firstName:'Ada',lastName:'Lovelace',actorRole:'staff',actorIdentityId});
   assert.equal(created.partyId,partyId);
-  await assert.rejects(()=>allowedService.createPerson({tenantId,partyId:randomUUID(),displayName:'No',firstName:'No',lastName:'Write',actorRole:'viewer'}),error=>{
+  await assert.rejects(()=>allowedService.createPerson({tenantId,partyId:randomUUID(),displayName:'No',firstName:'No',lastName:'Write',actorRole:'viewer',actorIdentityId}),error=>{
     assert.equal(error.code,PERSISTENCE_CODES.ISOLATION);
     assert.match(error.message,/role/i);
     return true;

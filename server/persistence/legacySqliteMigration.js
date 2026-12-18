@@ -74,7 +74,7 @@ function compareDigests(source,target){
  * @param {object} options.pool                           a createPostgresPool() instance for the target
  * @param {string} options.tenantId                       tenant UUID for the copied workspace
  * @param {string[]} [options.acknowledgeUnconvertedTables] tables the caller accepts leaving behind
- * @param {object} [options.tenant]                       tenant name/residency for registration
+ * @param {object} [options.tenant]                       source tenant name/residency; target must already be provisioned
  */
 export async function migrateSqliteWorkspaceToPostgres({sqlitePath,pool,tenantId,acknowledgeUnconvertedTables=[],tenant={},dryRun=false}={}){
  const tenant_id=assertTenantId(tenantId);
@@ -92,7 +92,7 @@ export async function migrateSqliteWorkspaceToPostgres({sqlitePath,pool,tenantId
   const sourceDigest=source.snapshotDigest();
   if(dryRun)return {dryRun:true,tenantId:tenant_id,inventory,sourceDigest,verified:false,notice:'Dry run: nothing was written to PostgreSQL.'};
   // createPostgresRepository refuses an unmigrated or mismatched database.
-  target=await createPostgresRepository({pool,tenantId:tenant_id,tenant});
+  target=await createPostgresRepository({pool,tenantId:tenant_id});
   const dump=source.exportTenant();
   // One transaction for the whole workspace: a failure part-way leaves the
   // target tenant exactly as empty as it started.

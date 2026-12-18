@@ -109,7 +109,7 @@ test('bypassing migration owner upgrades populated schemas while runtime roles r
     });
 
     await fixture.owner.withAdminSession(session=>applyMigrations(session));
-    assert.equal(SCHEMA_VERSION,18);
+    assert.equal(SCHEMA_VERSION,22);
     const lifecycle=await fixture.owner.withAdminSession(session=>session.query('SELECT status,lifecycle_version FROM tenants WHERE tenant_id=$1',[closedTenant]));
     assert.deepEqual(lifecycle.rows[0],{status:'closed',lifecycle_version:2});
     const backfill=await fixture.owner.withAdminSession(session=>session.query('SELECT subject_type,party_id::text FROM crm_subjects WHERE tenant_id=$1 AND subject_id=$2',[activeTenant,partyId]));
@@ -119,7 +119,7 @@ test('bypassing migration owner upgrades populated schemas while runtime roles r
     for(const sql of controlPlaneRoleGrants(fixture.controlRole))await fixture.owner.withAdminSession(session=>session.query(sql));
     const tenantPool=fixture.makeTenantPool(),controlPool=fixture.makeControlPool();
     const certified=await certifyProductionPools({tenantPool,controlPool});
-    assert.equal(certified.schemaVersion,18);
+    assert.equal(certified.schemaVersion,22);
 
     const state=await controlPool.withAdminSession(session=>session.query('SELECT status,lifecycle_version FROM wimblo_platform.tenant_state($1)',[closedTenant]));
     assert.deepEqual(state.rows[0],{status:'closed',lifecycle_version:2});
@@ -189,14 +189,16 @@ const CRM_RECOVERY_TABLES=Object.freeze([
  'parties','people','organizations','contact_points','relationships','party_events',
  'pipelines','pipeline_stages','leads','opportunities','opportunity_stage_events',
  'crm_subjects','crm_activities','crm_tasks','crm_task_events','crm_notes','crm_note_revisions','crm_attachment_links','crm_ownership_events',
- 'crm_saved_reports','crm_import_batches','crm_import_source_mappings'
+ 'crm_saved_reports','crm_import_batches','crm_import_source_mappings',
+ 'fundraising_settings','fundraising_receipt_profiles','fundraising_receipt_counters','fundraising_campaigns','fundraising_designations',
+ 'fundraising_pledges','fundraising_gifts','fundraising_gift_allocations','fundraising_receipts','fundraising_events'
 ]);
 const EXCLUDED_RECOVERY_TABLES=Object.freeze([
  'tenants','records','users','settings','audit_entries','gift_ledger','gift_allocations',
  'wimblo_platform.global_identities','wimblo_platform.memberships','wimblo_platform.module_catalog','wimblo_platform.control_audit'
 ]);
 
-test('tenant logical backup restores and verifies every production CRM and foundation table',async()=>{
+test('tenant logical backup restores and verifies every production CRM, fundraising and foundation table',async()=>{
  const source=await disposableDatabase({bypassRls:true}),target=await disposableDatabase({bypassRls:true});
  try{
   await source.owner.withAdminSession(session=>applyMigrations(session));
@@ -221,8 +223,15 @@ test('tenant logical backup restores and verifies every production CRM and found
    {kind:'null',payload:null}
   ].map(item=>({...item,jobId:randomUUID()}));
   const jobId=jobPayloadCases[0].jobId;
-  const sourceRepository=await createPostgresRepository({pool:sourcePool,tenantId,tenant:{name:'CRM recovery source'}});
-  const targetRepository=await createPostgresRepository({pool:targetPool,tenantId,tenant:{name:'CRM recovery target'}});
+  const parentDesignationId='f0000000-0000-4000-8000-000000000001',childDesignationId='10000000-0000-4000-8000-000000000002';
+  const campaignId=randomUUID(),pledgeId=randomUUID(),giftId=randomUUID(),receiptId='f0000000-0000-4000-8000-000000000003',replacementId='10000000-0000-4000-8000-000000000004';
+  const receiptSnapshot={amount:{cents:12500,currency:'USD'},allocations:[{designationId:childDesignationId,cents:12500}]};
+  // Tenant registration is an operator action; runtime repositories may only open existing tenants.
+  for(const fixture of [source,target])await fixture.owner.withAdminSession(session=>session.query(
+   "INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'CRM recovery fixture','north-america','us-east-1','us-east-1')",[tenantId]));
+  await assert.rejects(()=>createPostgresRepository({pool:sourcePool,tenantId:randomUUID()}),/tenant has not been provisioned/i);
+  const sourceRepository=await createPostgresRepository({pool:sourcePool,tenantId});
+  const targetRepository=await createPostgresRepository({pool:targetPool,tenantId});
   await source.owner.withAdminSession(async session=>{
    await session.query("INSERT INTO wimblo_platform.global_identities(identity_id,normalized_email,display_name,password_hash) VALUES($1,$2,'Recovery owner','x')",[identityId,`recovery-${source.database}@example.invalid`]);
    await session.query("INSERT INTO wimblo_platform.memberships(membership_id,tenant_id,identity_id,role,status) VALUES($1,$2,$3,'owner','active')",[randomUUID(),tenantId,identityId]);
@@ -238,6 +247,18 @@ test('tenant logical backup restores and verifies every production CRM and found
    await session.query("INSERT INTO crm_subjects(tenant_id,subject_id,subject_type,party_id,owner_identity_id) VALUES($1,$2,'party',$2,$3)",[tenantId,partyId,identityId]);
    await session.query("INSERT INTO crm_tasks(tenant_id,task_id,subject_id,title,owner_identity_id) VALUES($1,$2,$3,'JSON restore task',$4)",[tenantId,taskId,partyId,identityId]);
    await session.query("INSERT INTO crm_saved_reports(tenant_id,report_id,name,dataset,definition,owner_identity_id) VALUES($1,$2,'JSON restore report','parties',$3::jsonb,$4)",[tenantId,reportId,JSON.stringify({columns:['displayName'],filters:{active:true}}),identityId]);
+   await session.query("INSERT INTO fundraising_settings(tenant_id,base_currency) VALUES($1,'USD')",[tenantId]);
+   await session.query("INSERT INTO fundraising_receipt_profiles(tenant_id,profile_version,organization_name,address,tax_identifier,signature_label,approved_by_identity_id) VALUES($1,1,'Fixture charity','Fixture address','fixture-tax','Secretary',$2)",[tenantId,identityId]);
+   await session.query("INSERT INTO fundraising_receipt_counters(tenant_id,next_number) VALUES($1,3)",[tenantId]);
+   await session.query("INSERT INTO fundraising_campaigns(tenant_id,campaign_id,name,campaign_type,currency) VALUES($1,$2,'Fixture campaign','annual','USD')",[tenantId,campaignId]);
+   await session.query("INSERT INTO fundraising_designations(tenant_id,designation_id,name) VALUES($1,$2,'Parent')",[tenantId,parentDesignationId]);
+   await session.query("INSERT INTO fundraising_designations(tenant_id,designation_id,name,parent_designation_id) VALUES($1,$2,'Child',$3)",[tenantId,childDesignationId,parentDesignationId]);
+   await session.query("INSERT INTO fundraising_pledges(tenant_id,pledge_id,party_id,name,amount_cents,currency,start_date,installments,frequency,designation_id,campaign_id,created_by_identity_id) VALUES($1,$2,$3,'Recovered pledge',25000,'USD','2026-10-01',2,'monthly',$4,$5,$6)",[tenantId,pledgeId,partyId,childDesignationId,campaignId,identityId]);
+   await session.query("INSERT INTO fundraising_gifts(tenant_id,gift_id,party_id,gift_date,amount_cents,currency,gift_type,payment_method,pledge_id,campaign_id,recorded_by_identity_id) VALUES($1,$2,$3,'2026-10-01',12500,'USD','cash','check',$4,$5,$6)",[tenantId,giftId,partyId,pledgeId,campaignId,identityId]);
+   await session.query("INSERT INTO fundraising_gift_allocations(tenant_id,gift_id,designation_id,amount_cents,currency) VALUES($1,$2,$3,12500,'USD')",[tenantId,giftId,childDesignationId]);
+   await session.query("INSERT INTO fundraising_receipts(tenant_id,receipt_id,gift_id,party_id,status,receipt_number,profile_version,snapshot,snapshot_sha256,monetary_cents,currency,issue_date,issue_channel,printed,hand_signed,void_reason,prepared_by_identity_id,issued_by_identity_id,voided_by_identity_id) VALUES($1,$2,$3,$4,'voided','R-1',1,$5::jsonb,$6,12500,'USD','2026-10-03','print',true,true,'Corrected',$7,$7,$7)",[tenantId,receiptId,giftId,partyId,JSON.stringify(receiptSnapshot),'a'.repeat(64),identityId]);
+   await session.query("INSERT INTO fundraising_receipts(tenant_id,receipt_id,gift_id,party_id,status,receipt_number,profile_version,snapshot,snapshot_sha256,monetary_cents,currency,issue_date,issue_channel,printed,hand_signed,prior_receipt_id,reissue_reason,prepared_by_identity_id,issued_by_identity_id) VALUES($1,$2,$3,$4,'issued','R-2',1,$5::jsonb,$6,12500,'USD','2026-10-03','print',true,true,$7,'Corrected',$8,$8)",[tenantId,replacementId,giftId,partyId,JSON.stringify(receiptSnapshot),'a'.repeat(64),receiptId,identityId]);
+   await session.query("INSERT INTO fundraising_events(tenant_id,event_id,target_type,target_id,action,actor_identity_id,details) VALUES($1,$2,'receipt',$3,'issued',$4,$5::jsonb)",[tenantId,randomUUID(),replacementId,identityId,JSON.stringify({receipt:receiptSnapshot})]);
    await session.query("INSERT INTO wimblo_platform.tenant_modules(tenant_id,module_key,state,enabled_at) VALUES($1,'core','enabled',now())",[tenantId]);
    await session.query("INSERT INTO wimblo_platform.module_events(tenant_id,event_id,module_key,event_type,actor_identity_id,details) VALUES($1,$2,'core','enabled',$3,'{\"reason\":\"recovery\"}')",[tenantId,moduleEventId,identityId]);
    for(const item of jsonVariants){
@@ -260,6 +281,10 @@ test('tenant logical backup restores and verifies every production CRM and found
   for(const table of TENANT_FOUNDATION_TABLES)assert.ok(Object.hasOwn(backup.manifest.digest.tenantData,table),`${table} is absent from the backup manifest`);
   for(const table of EXCLUDED_RECOVERY_TABLES)assert.equal(Object.hasOwn(backup.manifest.digest.tenantData,table),false,`${table} crossed its explicit backup boundary`);
   assert.equal(backup.manifest.digest.tenantData.parties.count,1);
+  for(const table of CRM_RECOVERY_TABLES.filter(table=>table.startsWith('fundraising_')))assert.equal(backup.manifest.digest.tenantData[table].count,['fundraising_designations','fundraising_receipts'].includes(table)?2:1,table);
+  const sourceDump=await sourceRepository.exportTenant();
+  assert.equal(sourceDump.tenantData.fundraising_designations[0].designation_id,childDesignationId,'fixture must canonically order child before parent');
+  assert.equal(sourceDump.tenantData.fundraising_receipts[0].receipt_id,replacementId,'fixture must canonically order replacement before prior');
   for(const table of TENANT_FOUNDATION_TABLES){
    const expected=table==='wimblo_platform.durable_jobs'?jobPayloadCases.length:['wimblo_platform.tenant_modules','wimblo_platform.module_events'].includes(table)?jsonVariants.length+1:1;
    assert.equal(backup.manifest.digest.tenantData[table].count,expected,`${table} source rows were not captured`);

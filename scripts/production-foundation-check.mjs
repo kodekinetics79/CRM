@@ -19,6 +19,21 @@ const GATES=Object.freeze([
 
 export const PRODUCTION_BACKUP_RPO_SECONDS=24*60*60;
 
+// runtimeConfig.js validates the Neon endpoint shape (credential-free HTTPS, br-*.storage.c-*.<region>.aws.neon.tech)
+// and refuses a custom endpoint for native S3, so both providers are acceptable here; render.yaml ships `neon`.
+export const ACCEPTED_STORAGE_PROVIDERS=Object.freeze(['s3','neon']);
+
+// Gates whose evidence is an env string or an operator-written file, not something this script observed.
+// They only become Pass when the evidence carries `probed:true`, which an independent probe would set. No collector does yet.
+const ATTESTED_KEYS=Object.freeze(new Set(['runtimeProfile','objectStorage','mfaKey','processes','backup']));
+export const ATTESTED_GATE_IDS=Object.freeze(GATES.filter(([,key])=>ATTESTED_KEYS.has(key)).map(([id])=>id));
+
+export function objectStorageEvidence(web){
+ const documents=web?.objectStorage,backups=web?.backupStorage;
+ const privateConfirmed=documents?.privateConfirmed===true&&backups?.privateConfirmed===true;
+ return {valid:ACCEPTED_STORAGE_PROVIDERS.includes(documents?.provider)&&ACCEPTED_STORAGE_PROVIDERS.includes(backups?.provider)&&privateConfirmed,privateConfirmed};
+}
+
 const pass=(key,value,expectedSchemaVersion)=>{
  if(!value?.valid)return false;
  if(key==='runtimeRoles')return value.distinct===true;
@@ -34,8 +49,18 @@ const pass=(key,value,expectedSchemaVersion)=>{
 
 export function evaluateProductionFoundation(evidence={},options={}){
  const expectedSchemaVersion=options.expectedSchemaVersion??SCHEMA_VERSION;
- const gates=GATES.map(([id,key,reason])=>Object.freeze({id,status:pass(key,evidence[key],expectedSchemaVersion)?'Pass':'Blocked',reason:pass(key,evidence[key],expectedSchemaVersion)?'VERIFIED':reason}));
- return Object.freeze({scope:options.scope||'production-runtime',status:gates.every(gate=>gate.status==='Pass')?'Ready':'Blocked',gates:Object.freeze(gates)});
+ const gates=GATES.map(([id,key,reason])=>{
+  if(!pass(key,evidence[key],expectedSchemaVersion))return Object.freeze({id,status:'Blocked',reason});
+  if(ATTESTED_KEYS.has(key)&&evidence[key]?.probed!==true)return Object.freeze({id,status:'Attested',reason:'SELF_ATTESTED'});
+  return Object.freeze({id,status:'Pass',reason:'VERIFIED'});
+ });
+ const status=gates.some(gate=>gate.status==='Blocked')?'Blocked':gates.some(gate=>gate.status==='Attested')?'Attested':'Ready';
+ return Object.freeze({scope:options.scope||'production-runtime',status,gates:Object.freeze(gates)});
+}
+
+export function describeUnprobedGates(report){
+ const ids=report.gates.filter(gate=>gate.status==='Attested').map(gate=>gate.id);
+ return ids.length?`Attested, not independently probed (env strings or an operator-written evidence file; nothing observed these running): ${ids.join(', ')}. Overall status is not Ready until a probe verifies them.`:'';
 }
 
 export function redactedReadinessJson(report){
@@ -80,7 +105,7 @@ export async function collectProductionFoundationEvidence(env=process.env,{now=D
   const web=resolveSaasRuntimeConfig({...env,PROCESS_ROLE:'web'},root),worker=resolveSaasRuntimeConfig({...env,PROCESS_ROLE:'worker'},root);
   const tenantTarget=new URL(web.tenantDatabaseUrl),controlTarget=new URL(web.controlDatabaseUrl),sameTarget=tenantTarget.hostname===controlTarget.hostname&&tenantTarget.port===controlTarget.port&&tenantTarget.pathname===controlTarget.pathname;
   evidence.runtimeProfile={valid:web.mode==='saas'&&worker.mode==='saas'&&web.tenantDatabaseUrl===worker.tenantDatabaseUrl&&web.controlDatabaseUrl===worker.controlDatabaseUrl&&sameTarget};
-  evidence.objectStorage={valid:web.objectStorage.provider==='s3'&&web.objectStorage.privateConfirmed===true&&web.backupStorage.privateConfirmed===true,privateConfirmed:web.objectStorage.privateConfirmed===true&&web.backupStorage.privateConfirmed===true};
+  evidence.objectStorage=objectStorageEvidence(web);
   evidence.mfaKey={valid:true,distinctFromBackup:web.mfaEncryptionKey!==web.backupEncryptionKey};
   const operator=await readOperatorEvidence(env,now).catch(()=>null);
   if(operator){evidence.processes=operator.processes;evidence.backup=operator.backup;}
@@ -120,7 +145,9 @@ async function main(){
  const evidence=await collectProductionFoundationEvidence();
  const report=evaluateProductionFoundation(evidence);
  process.stdout.write(`${redactedReadinessJson(report)}\n`);
- process.exitCode=report.status==='Ready'?0:2;
+ const note=describeUnprobedGates(report);
+ if(note)process.stderr.write(`${note}\n`);
+ process.exitCode=report.status==='Ready'?0:report.status==='Attested'?3:2;
 }
 
 const isMain=process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url;

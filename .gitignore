@@ -22,3 +22,15 @@ dist-evaluation/
 # templates. This repository is public, so these stay local and are shared privately.
 work/
 .worktrees/
+.github/skills
+.codex/
+.kombai/
+.superdesign/
+.github/agents/
+.github/copilot-instructions.md
+
+# Local agent working notes (progress/task reports); not product documentation.
+.superpowers/
+
+# graphify knowledge-graph output (local analysis)
+graphify-out/

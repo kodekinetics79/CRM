@@ -126,3 +126,18 @@ test('assignment catalog returns only active tenant members and assignment-safe 
  assert.doesNotMatch(JSON.stringify(members),/password|email|security|membershipId/i);
  await assert.rejects(()=>service.listAssignmentMembers({actorIdentityId:ownerId,tenantId:otherTenant}),error=>error.code===PERSISTENCE_CODES.ISOLATION);
 });
+
+test('an administrator cannot grant owner, invite an owner, or change an existing owner; an owner can',async()=>{
+  const {repository,service,ownerId,owner,tenantId}=await seeded();
+  const adminId=randomUUID(),adminMembershipId=randomUUID();
+  await repository.createIdentity({identityId:adminId,email:'admin@example.com',displayName:'Admin',passwordHash:'adaptive:admin'});
+  const admin=await repository.createMembership({membershipId:adminMembershipId,tenantId,identityId:adminId,role:'admin'});
+  const secondId=randomUUID();
+  await repository.createIdentity({identityId:secondId,email:'second@example.com',displayName:'Second',passwordHash:'adaptive:second'});
+  await repository.createMembership({membershipId:randomUUID(),tenantId,identityId:secondId,role:'owner'});
+  await assert.rejects(()=>service.changeMembership({actorIdentityId:adminId,membershipId:admin.membershipId,role:'owner',expectedVersion:admin.version}),/only an owner/i);
+  await assert.rejects(()=>service.changeMembership({actorIdentityId:adminId,membershipId:owner.membershipId,role:'viewer',expectedVersion:owner.version}),/only an owner/i);
+  await assert.rejects(()=>service.issueInvitation({actorIdentityId:adminId,tenantId,email:'x@example.com',role:'owner',expiresAt:'2026-11-12T15:00:00.000Z'}),/only an owner/i);
+  assert.ok((await service.issueInvitation({actorIdentityId:adminId,tenantId,email:'y@example.com',role:'staff',expiresAt:'2026-11-12T15:00:00.000Z'})).token,'admins can still invite non-owners');
+  assert.equal((await service.changeMembership({actorIdentityId:ownerId,membershipId:admin.membershipId,role:'owner',expectedVersion:admin.version})).role,'owner');
+});

@@ -111,12 +111,19 @@ async function main(){
   await s.query(`CREATE DATABASE ${RESTORE_DB}`);
  });
 
- // Owner connections: migrations and grants only.
+ // Owner connections: migrations, grants and operator-only fixture provisioning.
  const ownerMain=createPostgresPool({connectionString:url(MAIN_DB),max:2,applicationName:'wimblo-verify-owner'});
  const ownerRestore=createPostgresPool({connectionString:url(RESTORE_DB),max:2,applicationName:'wimblo-verify-owner'});
  // Application connections: everything the boundary does.
  const pool=createPostgresPool({connectionString:appUrl(MAIN_DB),max:8,applicationName:'wimblo-verify'});
  const restorePool=createPostgresPool({connectionString:appUrl(RESTORE_DB),max:4,applicationName:'wimblo-verify-restore'});
+ const provisionFixture=(owner,tenantId,name='Verification workspace')=>owner.withAdminSession(session=>session.query(
+  'INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,$2,$3,$4,$5)',
+  [tenantId,name,'north-america','us-east-1','us-east-1']));
+ const newRepository=async()=>{
+  const tenantId=randomUUID();await provisionFixture(ownerMain,tenantId);
+  return createPostgresRepository({pool,tenantId});
+ };
  const workspaceDir=await mkdtemp(join(tmpdir(),'wimblo-verify-'));
 
  try{
@@ -166,8 +173,8 @@ async function main(){
   });
   await step('PostgreSQL implementation passes the identical suite',async()=>{
    const run=await runRepositoryConformance({
-    createRepository:()=>createPostgresRepository({pool,tenantId:randomUUID()}),
-    createEmptyRepository:()=>createPostgresRepository({pool,tenantId:randomUUID()}),
+    createRepository:newRepository,
+    createEmptyRepository:newRepository,
     label:'postgres'});
    postgresChecks=run.passed;
    return {checks:run.passed,failed:run.failed};
@@ -186,8 +193,9 @@ async function main(){
    return {refusedRole:'owner/superuser',acceptedRole:effective.role,forcedTables:effective.tables};
   });
   const tenantA=randomUUID(),tenantB=randomUUID();
-  const repoA=await createPostgresRepository({pool,tenantId:tenantA,tenant:{name:'Tenant A'}});
-  const repoB=await createPostgresRepository({pool,tenantId:tenantB,tenant:{name:'Tenant B'}});
+  await provisionFixture(ownerMain,tenantA,'Tenant A');await provisionFixture(ownerMain,tenantB,'Tenant B');
+  const repoA=await createPostgresRepository({pool,tenantId:tenantA});
+  const repoB=await createPostgresRepository({pool,tenantId:tenantB});
   await step('two tenants hold same-identity records without collision',async()=>{
    await repoA.createRecord('constituents',{id:'shared-id',name:'Tenant A donor',version:1});
    await repoB.createRecord('constituents',{id:'shared-id',name:'Tenant B donor',version:1});
@@ -241,11 +249,11 @@ async function main(){
    const data='{"id":"gift-constraint"}',checksum=sha256(data);
    const error=await throws(()=>pool.withTransaction(tenantA,async s=>{
     await s.query('INSERT INTO records(tenant_id,collection,record_id,data,search_text,checksum) VALUES($1,$2,$3,$4,$5,$6)',[tenantA,'gifts','gift-constraint',data,'gift constraint',checksum]);
-    await s.query('INSERT INTO gift_ledger(tenant_id,gift_id,gift_date,amount_cents,status) VALUES($1,$2,$3::date,$4::bigint,$5)',[tenantA,'gift-constraint','2026-02-05','900','Posted']);
-    await s.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents) VALUES($1,$2,$3,$4::bigint)',[tenantA,'gift-constraint','d-1','400']);
+    await s.query('INSERT INTO gift_ledger(tenant_id,gift_id,gift_date,amount_cents,status,currency) VALUES($1,$2,$3::date,$4::bigint,$5,$6)',[tenantA,'gift-constraint','2026-02-05','900','Posted','USD']);
+    await s.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents,currency) VALUES($1,$2,$3,$4::bigint,$5)',[tenantA,'gift-constraint','d-1','400','USD']);
     // The final allocation violates the positive-cents CHECK. Everything above
     // it must disappear with it.
-    await s.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents) VALUES($1,$2,$3,$4::bigint)',[tenantA,'gift-constraint','d-2','0']);
+    await s.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents,currency) VALUES($1,$2,$3,$4::bigint,$5)',[tenantA,'gift-constraint','d-2','0','USD']);
    }),PERSISTENCE_CODES.INVALID,'constraint rollback');
    const survivors=await pool.withTenantSession(tenantA,s=>s.query(`SELECT (SELECT COUNT(*) FROM records WHERE record_id='gift-constraint')+(SELECT COUNT(*) FROM gift_ledger WHERE gift_id='gift-constraint')+(SELECT COUNT(*) FROM gift_allocations WHERE gift_id='gift-constraint') AS n`));
    equal(Number(survivors.rows[0].n),0,'rows surviving a refused multi-row financial write');
@@ -268,8 +276,9 @@ async function main(){
   // ----------------------------------------------- 5. access-path indexes
   line('\n5. Search and reporting access paths');
   const tenantC=randomUUID(),tenantD=randomUUID();
-  const repoC=await createPostgresRepository({pool,tenantId:tenantC,tenant:{name:'Volume tenant C'}});
-  const repoD=await createPostgresRepository({pool,tenantId:tenantD,tenant:{name:'Volume tenant D'}});
+  await provisionFixture(ownerMain,tenantC,'Volume tenant C');await provisionFixture(ownerMain,tenantD,'Volume tenant D');
+  const repoC=await createPostgresRepository({pool,tenantId:tenantC});
+  const repoD=await createPostgresRepository({pool,tenantId:tenantD});
   await step('volume seeded for planner-realistic index checks',async()=>{
    // tenantA carries a moderate, repository-written workload; it is the tenant
    // the backup and restore verification later operates on.
@@ -383,6 +392,7 @@ async function main(){
   line('\n7. Backup, restore into a fresh database, and restore verification');
   await ownerRestore.withAdminSession(s=>applyMigrations(s));
   for(const grant of applicationRoleGrants(APP_ROLE))await ownerRestore.withAdminSession(s=>s.query(grant));
+  await provisionFixture(ownerRestore,tenantA,'Tenant A');
   let archive=null,manifest=null;
   await step('an encrypted logical backup records counts, checksums and cent totals',async()=>{
    const backup=await createTenantBackup({repository:repoA,encryptionKey:KEY});
@@ -424,6 +434,7 @@ async function main(){
   line('\n8. Legacy SQLite workspace copy with exact-equality verification');
   const workspacePath=join(workspaceDir,'workspace.sqlite');
   const legacyTenant=randomUUID();
+  await provisionFixture(ownerMain,legacyTenant,'Legacy workspace');
   await step('a synthetic SQLite workspace is built the way the application stores data',async()=>{
    const legacy=createSqliteRepository({tenantId:legacyTenant,dbPath:workspacePath});
    legacy.putSettings({organizationName:'Wimblo',fiscalStartMonth:7});

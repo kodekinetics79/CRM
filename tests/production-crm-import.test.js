@@ -34,7 +34,7 @@ test('preview persists only hashes and reconciliation counts and exact replay is
  const row={tenant_id:tenantId,batch_id:batchId,idempotency_key:'import-1',source_system:'legacy',entity_type:'people',source_sha256:'a'.repeat(64),mapping_sha256:'b'.repeat(64),byte_count:Buffer.byteLength(valid),row_count:1,valid_count:1,invalid_count:0,inserted_count:0,updated_count:0,unchanged_count:0,status:'previewed',actor_identity_id:identityId,version:1,expires_at:'2026-11-12T00:00:00.000Z',created_at:'2026-11-11T23:00:00.000Z',updated_at:'2026-11-11T23:00:00.000Z'};
  const tenantPool={withTransaction:async(tenant,fn)=>fn({query:async(sql,values)=>{calls.push({sql,values});if(sql.includes('/*import-batch:by-key*/'))return {rows:[],rowCount:0};if(sql.includes('/*import-map:snapshot*/'))return {rows:[],rowCount:0};if(sql.includes('/*import-batch:insert*/'))return {rows:[{...row,source_sha256:values[4],mapping_sha256:values[5],preview_sha256:values[6],inserted_count:values[11],updated_count:values[12],unchanged_count:values[13]}],rowCount:1};throw new Error(`Unexpected ${sql}`);}})};
  const service=createCrmImportService({tenantPool,moduleService:{authorize:async()=>({allowed:true})},clock:()=>new Date('2026-11-11T23:00:00.000Z')});
- const preview=await service.previewPeople({tenantId,actorRole:'staff',actorIdentityId:identityId,batchId,idempotencyKey:'import-1',sourceSystem:'legacy',csv:valid});
+ const preview=await service.previewPeople({tenantId,actorRole:'admin',actorIdentityId:identityId,batchId,idempotencyKey:'import-1',sourceSystem:'legacy',csv:valid});
  assert.equal(preview.rowCount,1);assert.equal(preview.validCount,1);assert.equal(preview.errors.length,0);
  const insert=calls.find(call=>call.sql.includes('/*import-batch:insert*/'));
  assert.equal(insert.values.some(value=>value===valid||JSON.stringify(value).includes('Ada')),false);
@@ -56,10 +56,10 @@ test('commit refuses when a canonical target changes after deterministic preview
   throw new Error(`Unexpected ${sql}`);
  }})};
  const service=createCrmImportService({tenantPool,moduleService:{authorize:async()=>({allowed:true})},clock:()=>new Date('2026-11-11T23:00:00.000Z')});
- const preview=await service.previewPeople({tenantId,actorRole:'staff',actorIdentityId:identityId,batchId,idempotencyKey:'import-1',sourceSystem:'legacy',csv:valid});
+ const preview=await service.previewPeople({tenantId,actorRole:'admin',actorIdentityId:identityId,batchId,idempotencyKey:'import-1',sourceSystem:'legacy',csv:valid});
  assert.equal(preview.unchangedCount,1);
  currentVersion=2;
- await assert.rejects(()=>service.commitPeople({tenantId,actorRole:'staff',actorIdentityId:identityId,batchId,expectedVersion:1,sourceSystem:'legacy',idempotencyKey:'import-1',csv:valid,expectedSourceSha256:parsed.sourceSha256}),/preview|changed|stale/i);
+ await assert.rejects(()=>service.commitPeople({tenantId,actorRole:'admin',actorIdentityId:identityId,batchId,expectedVersion:1,sourceSystem:'legacy',idempotencyKey:'import-1',csv:valid,expectedSourceSha256:parsed.sourceSha256}),/preview|changed|stale/i);
  assert.match(commitSnapshotSql,/JOIN people pe/);
  assert.match(commitSnapshotSql,/FOR UPDATE OF m,p/);
 });
@@ -79,13 +79,13 @@ test('commit requires the canonical person subtype row to update exactly once',a
   throw new Error(`Unexpected ${sql}`);
  }})};
  const service=createCrmImportService({tenantPool,moduleService:{authorize:async()=>({allowed:true})},clock:()=>new Date('2026-11-11T23:00:00.000Z')});
- await service.previewPeople({tenantId,actorRole:'staff',actorIdentityId:identityId,batchId,idempotencyKey:'import-1',sourceSystem:'legacy',csv:valid});
- await assert.rejects(()=>service.commitPeople({tenantId,actorRole:'staff',actorIdentityId:identityId,batchId,expectedVersion:1,sourceSystem:'legacy',idempotencyKey:'import-1',csv:valid,expectedSourceSha256:parsed.sourceSha256}),/person|subtype/i);
+ await service.previewPeople({tenantId,actorRole:'admin',actorIdentityId:identityId,batchId,idempotencyKey:'import-1',sourceSystem:'legacy',csv:valid});
+ await assert.rejects(()=>service.commitPeople({tenantId,actorRole:'admin',actorIdentityId:identityId,batchId,expectedVersion:1,sourceSystem:'legacy',idempotencyKey:'import-1',csv:valid,expectedSourceSha256:parsed.sourceSha256}),/person|subtype/i);
 });
 
 test('commit refuses changed source before opening a transaction',async()=>{
  let opened=0;
  const service=createCrmImportService({tenantPool:{withTransaction:async()=>{opened++;}},moduleService:{authorize:async()=>({allowed:true})}});
- await assert.rejects(()=>service.commitPeople({tenantId:randomUUID(),actorRole:'staff',actorIdentityId:randomUUID(),batchId:randomUUID(),expectedVersion:1,sourceSystem:'legacy',idempotencyKey:'import-1',csv:valid.replace('Ada','Grace'),expectedSourceSha256:'0'.repeat(64)}),/source/i);
+ await assert.rejects(()=>service.commitPeople({tenantId:randomUUID(),actorRole:'admin',actorIdentityId:randomUUID(),batchId:randomUUID(),expectedVersion:1,sourceSystem:'legacy',idempotencyKey:'import-1',csv:valid.replace('Ada','Grace'),expectedSourceSha256:'0'.repeat(64)}),/source/i);
  assert.equal(opened,0);
 });

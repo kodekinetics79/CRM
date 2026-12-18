@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import pg from 'pg';
 import {createApp} from '../../server/app.js';
+import {setDatabaseFactory} from '../../server/persistence/openDatabase.js';
 import {translateDdl,preludeStatements} from '../../server/persistence/sqliteDdl.js';
 import {readFileSync,readdirSync} from 'node:fs';
 import {translateQuery,SUPPORT_SQL} from '../../server/persistence/sqliteQuery.js';
@@ -25,6 +26,8 @@ assert.match(URL,/^postgres(ql)?:\/\/[^@]*@(127\.0\.0\.1|localhost|\[::1\])[:/]/
 // It also keeps the finished SQLite database open, as the reference to compare with.
 let reference;
 function realDdl(){
+ // This test compares actual SQLite DDL to PostgreSQL; the harness preload must not replace its SQLite reference.
+ setDatabaseFactory(null);
  const original=DatabaseSync.prototype.exec,captured=[];
  DatabaseSync.prototype.exec=function(sql){captured.push(sql);return original.call(this,sql);};
  try{reference=createApp({dbPath:':memory:',seed:true,reminderWorker:false,workflowWorker:false}).locals;}

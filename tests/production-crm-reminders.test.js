@@ -16,7 +16,7 @@ function scriptedPool(responder){
 }
 
 test('migration 18 safely expands populated task history for reminder_due events',()=>{
- assert.equal(SCHEMA_VERSION,18);
+ assert.equal(SCHEMA_VERSION,22);
  const migration=MIGRATIONS.find(entry=>entry.version===18);assert.ok(migration);
  const sql=migration.statements.join('\n');
  assert.match(sql,/ADD CONSTRAINT crm_task_events_action_expand_check CHECK \(action IN \('created','updated','completed','reopened','cancelled','reminder_due'\)\) NOT VALID/);
@@ -78,7 +78,7 @@ test('every produced CRM reminder kind has a real handler that calls the durable
   if(sql.includes('/*task-event:insert*/'))return {rows:[],rowCount:1};
  });
  await createCrmRepository({tenantPool:f.pool,jobRepository:jobs,clock:()=>new Date(now)}).createTask({tenantId,taskId,subjectId,title:'Call customer',ownerIdentityId:ownerId,actorIdentityId:ownerId,reminderAt});
- const handlers=worker.createProductionJobHandlers({crmRepository:{async processTaskReminder(input){processed.push(input);}}});
+ const handlers=worker.createProductionJobHandlers({crmRepository:{async processTaskReminder(input){processed.push(input);}},moduleService:{async authorize(){return {allowed:true};}}});
  assert.equal(produced.length,1);assert.equal(typeof handlers[produced[0].kind],'function');assert.notEqual(handlers[produced[0].kind],handlers['platform.noop']);
  await handlers[produced[0].kind]({tenantId,jobId,payload:produced[0].payload});
  assert.deepEqual(processed,[{tenantId,taskId,expectedTaskVersion:1,jobId}]);

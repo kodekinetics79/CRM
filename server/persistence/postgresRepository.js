@@ -32,6 +32,8 @@ const likeTerm=term=>'%'+term.replace(/([\\%_])/g,'\\$1')+'%';
 const userOf=row=>({id:row.user_id,name:row.name,email:row.email,role:row.role,passwordHash:row.password_hash,active:Boolean(row.active),version:Number(row.version)});
 const auditOf=row=>({id:toInt(row.audit_id,'Audit identity'),actor:row.actor,action:row.action,collection:row.collection??null,recordId:row.record_id??null,at:isoAt(row.at),details:parseJson(row.details,'Audit detail')});
 const auditChecksum=entry=>sha256(canonicalJson({actor:entry.actor,action:entry.action,collection:entry.collection,recordId:entry.recordId,at:entry.at,details:entry.details}));
+// The legacy gift record is single-currency cents; naming it here keeps the USD assumption in one visible place.
+const LEGACY_GIFT_CURRENCY='USD';
 const LEGACY_DUMP_TABLES=new Set(['tenants','records','users','settings','audit_entries','gift_ledger','gift_allocations']);
 const TENANT_DATA_TABLES=Object.freeze([...TENANT_TABLES.filter(table=>!LEGACY_DUMP_TABLES.has(table)),...TENANT_FOUNDATION_TABLES]);
 const TENANT_JSONB_COLUMNS=Object.freeze({
@@ -41,8 +43,36 @@ const TENANT_JSONB_COLUMNS=Object.freeze({
  party_events:['details'],
  opportunity_stage_events:['details'],
  crm_task_events:['details'],
- crm_saved_reports:['definition']
+ crm_saved_reports:['definition'],
+ fundraising_receipts:['snapshot'],
+ fundraising_events:['details']
 });
+// Dumps have a canonical checksum order, not foreign-key insertion order.
+const SELF_REFERENCES=Object.freeze({
+ fundraising_designations:['designation_id','parent_designation_id'],
+ fundraising_receipts:['receipt_id','prior_receipt_id']
+});
+function restoreRowsInDependencyOrder(table,rows){
+ if(!SELF_REFERENCES[table])return rows;
+ const [id,parent]=SELF_REFERENCES[table],children=new Map(),ordered=[];
+ for(const row of rows){
+  if(row[parent]==null)ordered.push(row);
+  else{
+   const siblings=children.get(row[parent])||[];
+   siblings.push(row);children.set(row[parent],siblings);
+  }
+ }
+ // Walk roots before dependents without recursive stack growth or re-sorting the dump.
+ const seen=new Set();
+ for(let index=0;index<ordered.length;index++){
+  const key=ordered[index][id];
+  if(seen.has(key))persistenceFail(PERSISTENCE_CODES.INVALID,`Tenant backup table "${table}" contains duplicate row identities.`);
+  seen.add(key);
+  for(const child of children.get(key)||[])ordered.push(child);
+ }
+ if(ordered.length!==rows.length)persistenceFail(PERSISTENCE_CODES.INVALID,`Tenant backup table "${table}" contains missing or cyclic dependencies.`);
+ return ordered;
+}
 const sqlIdentifier=value=>{if(!/^[a-z_][a-z0-9_]{0,62}$/.test(value))persistenceFail(PERSISTENCE_CODES.VERIFICATION,'Tenant backup contains an unsafe SQL identifier.');return `"${value}"`;};
 const sqlRelation=value=>String(value).split('.').map(sqlIdentifier).join('.');
 const restoreParameter=(table,column,value)=>TENANT_JSONB_COLUMNS[table]?.includes(column)?JSON.stringify(value):value;
@@ -56,12 +86,11 @@ const tenantDataDigest=data=>Object.fromEntries(TENANT_DATA_TABLES.map(table=>{
  * @param {object} options
  * @param {ReturnType<import('./pool.js').createPostgresPool>} options.pool
  * @param {string} options.tenantId
- * @param {object} [options.tenant]  {name, residency} used only when registering a new tenant
- * @param {boolean} [options.ensureTenant] register the tenant row if it is absent
+ * @param {boolean} [options.ensureTenant] verify the operator has provisioned the tenant
  * @param {boolean} [options.requireRowLevelSecurity] refuse a connection on which
  *        tenant isolation would be present but ineffective (superuser/BYPASSRLS)
  */
-export async function createPostgresRepository({pool,tenantId,tenant={},ensureTenant=true,requireRowLevelSecurity=true,now=()=>new Date().toISOString()}={}){
+export async function createPostgresRepository({pool,tenantId,ensureTenant=true,requireRowLevelSecurity=true,now=()=>new Date().toISOString()}={}){
  if(!pool||typeof pool.withTenantSession!=='function')persistenceFail(PERSISTENCE_CODES.INVALID,'A persistence pool is required.');
  const tenant_id=assertTenantId(tenantId);
 
@@ -89,8 +118,8 @@ export async function createPostgresRepository({pool,tenantId,tenant={},ensureTe
   for(const table of TENANT_DATA_TABLES){
    const rows=data[table]||[];
    if(!Array.isArray(rows))persistenceFail(PERSISTENCE_CODES.INVALID,`Tenant backup table "${table}" must be an array.`);
-   for(const row of rows){
-    if(!row||typeof row!=='object'||row.tenant_id!==tenant_id)persistenceFail(PERSISTENCE_CODES.INVALID,`Tenant backup table "${table}" contains a row outside the selected tenant.`);
+   for(const row of rows)if(!row||typeof row!=='object'||row.tenant_id!==tenant_id)persistenceFail(PERSISTENCE_CODES.INVALID,`Tenant backup table "${table}" contains a row outside the selected tenant.`);
+   for(const row of restoreRowsInDependencyOrder(table,rows)){
     const insertRow=table==='leads'&&row.status==='converted'&&row.converted_opportunity_id
      ? {...row,status:'qualified',converted_opportunity_id:null}
      : row;
@@ -108,25 +137,21 @@ export async function createPostgresRepository({pool,tenantId,tenant={},ensureTe
  }
 
  if(ensureTenant){
-  const residency=tenant.residency||null;
-  await pool.withTransaction(tenant_id,session=>session.query(
-   `INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region)
-    VALUES($1,$2,$3,$4,$5) ON CONFLICT (tenant_id) DO NOTHING`,
-   [tenant_id,tenant.name||'Wimblo workspace',residency?.profile||'us-ca',residency?.databaseRegion||'us-east-1',residency?.storageRegion||'us-east-1']
-  ));
+  const existing=await pool.withTenantSession(tenant_id,session=>session.query('SELECT tenant_id FROM tenants WHERE tenant_id=$1',[tenant_id]));
+  if(!existing.rowCount)persistenceFail(PERSISTENCE_CODES.NOT_FOUND,'The tenant has not been provisioned.');
  }
 
  async function projectGift(session,gift){
   const allocations=gift.allocations||[];
   await session.query(
-   `INSERT INTO gift_ledger(tenant_id,gift_id,gift_date,amount_cents,status,campaign_id,constituent_id,school_year)
-    VALUES($1,$2,$3::date,$4::bigint,$5,$6,$7,$8)
-    ON CONFLICT (tenant_id,gift_id) DO UPDATE SET gift_date=excluded.gift_date,amount_cents=excluded.amount_cents,status=excluded.status,campaign_id=excluded.campaign_id,constituent_id=excluded.constituent_id,school_year=excluded.school_year`,
-   [tenant_id,gift.id,gift.date,String(gift.amount),gift.status,gift.campaignId??null,gift.constituentId??null,gift.schoolYear??null]
+   `INSERT INTO gift_ledger(tenant_id,gift_id,gift_date,amount_cents,status,campaign_id,constituent_id,school_year,currency)
+    VALUES($1,$2,$3::date,$4::bigint,$5,$6,$7,$8,$9)
+    ON CONFLICT (tenant_id,gift_id) DO UPDATE SET gift_date=excluded.gift_date,amount_cents=excluded.amount_cents,status=excluded.status,campaign_id=excluded.campaign_id,constituent_id=excluded.constituent_id,school_year=excluded.school_year,currency=excluded.currency`,
+   [tenant_id,gift.id,gift.date,String(gift.amount),gift.status,gift.campaignId??null,gift.constituentId??null,gift.schoolYear??null,LEGACY_GIFT_CURRENCY]
   );
   await session.query('DELETE FROM gift_allocations WHERE tenant_id=$1 AND gift_id=$2',[tenant_id,gift.id]);
   for(const allocation of allocations)
-   await session.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents) VALUES($1,$2,$3,$4::bigint)',[tenant_id,gift.id,allocation.designationId,String(allocation.amount)]);
+   await session.query('INSERT INTO gift_allocations(tenant_id,gift_id,designation_id,amount_cents,currency) VALUES($1,$2,$3,$4::bigint,$5)',[tenant_id,gift.id,allocation.designationId,String(allocation.amount),LEGACY_GIFT_CURRENCY]);
   return allocations.length;
  }
 

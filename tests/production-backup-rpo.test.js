@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import {evaluateProductionFoundation} from '../scripts/production-foundation-check.mjs';
 
 const evidence=ageSeconds=>({
- runtimeProfile:{valid:true},runtimeRoles:{valid:true,distinct:true},schema:{valid:true,currentVersion:17,targetVersion:17,ledgerValid:true},
- rowLevelSecurity:{valid:true,forcedTables:35,expectedTables:35},controlPrivileges:{valid:true},objectStorage:{valid:true,privateConfirmed:true},
- mfaKey:{valid:true,distinctFromBackup:true},processes:{valid:true,webHealthy:true,workerHealthy:true,ageSeconds:30},
- deadLetters:{valid:true,count:0},backup:{valid:true,configured:true,privateConfirmed:true,ageSeconds}
+ runtimeProfile:{valid:true,probed:true},runtimeRoles:{valid:true,distinct:true},schema:{valid:true,currentVersion:17,targetVersion:17,ledgerValid:true},
+ rowLevelSecurity:{valid:true,forcedTables:45,expectedTables:45},controlPrivileges:{valid:true},objectStorage:{valid:true,probed:true,privateConfirmed:true},
+ mfaKey:{valid:true,probed:true,distinctFromBackup:true},processes:{valid:true,probed:true,webHealthy:true,workerHealthy:true,ageSeconds:30},
+ deadLetters:{valid:true,count:0},backup:{valid:true,probed:true,configured:true,privateConfirmed:true,ageSeconds}
 });
 
 test('backup readiness accepts the documented 24-hour RPO boundary and refuses one second older',()=>{

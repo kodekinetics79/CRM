@@ -67,7 +67,7 @@ test('export requires the dedicated core and sales export capabilities',async()=
   tenantPool:{withTenantSession:async()=>({rows:[],rowCount:0})},
   moduleService:{authorize:async input=>{actions.push([input.code,input.action]);return {allowed:true};}}
  });
- await service.exportReport({tenantId,actorRole:'staff',definition:{dataset:'opportunities',columns:['name']}});
+ await service.exportReport({tenantId,actorRole:'admin',definition:{dataset:'opportunities',columns:['name']}});
  assert.deepEqual(actions,[['core','export'],['sales','export']]);
 });
 

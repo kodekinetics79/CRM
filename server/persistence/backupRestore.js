@@ -34,7 +34,10 @@ const MEMBERSHIP_REFERENCES=Object.freeze({
  crm_subjects:['owner_identity_id'],crm_activities:['actor_identity_id'],crm_tasks:['owner_identity_id'],crm_task_events:['actor_identity_id'],
  crm_note_revisions:['actor_identity_id'],crm_attachment_links:['actor_identity_id'],
  crm_ownership_events:['from_owner_identity_id','to_owner_identity_id','actor_identity_id'],
- crm_saved_reports:['owner_identity_id'],crm_import_batches:['actor_identity_id']
+ crm_saved_reports:['owner_identity_id'],crm_import_batches:['actor_identity_id'],
+ fundraising_receipt_profiles:['approved_by_identity_id'],fundraising_pledges:['created_by_identity_id'],
+ fundraising_gifts:['recorded_by_identity_id'],fundraising_receipts:['prepared_by_identity_id','issued_by_identity_id','voided_by_identity_id'],
+ fundraising_events:['actor_identity_id']
 });
 const IDENTITY_REFERENCES=Object.freeze({
  party_events:['actor_identity_id'],
@@ -103,7 +106,7 @@ export async function createTenantBackup({repository,encryptionKey,now=()=>new D
    payloadBytes:payload.length,
    payloadSha256:sha256(payload),
    digest,
-   scope:'One tenant: records, users, settings, audit, object metadata, production CRM tables, module state and durable job history owned by the persistence boundary. Private object bytes and control-plane identities/memberships are restored separately before dependent tenant rows.'
+   scope:'One tenant: records, users, settings, audit, object metadata, production CRM and fundraising tables, module state and durable job history owned by the persistence boundary. The target tenant must be separately provisioned; private object bytes and referenced control-plane identities/memberships are restored separately before dependent tenant rows.'
   };
   const metadata=Buffer.from(JSON.stringify(manifest),'utf8');
   const iv=randomBytes(12),aad={format:FORMAT,version:VERSION,tenantId};

@@ -14,13 +14,16 @@
     "start:saas:worker": "NODE_ENV=production WIMBLO_RUNTIME=saas PROCESS_ROLE=worker node server/production/worker.js",
     "migrate:saas:production": "NODE_ENV=production node server/production/migrate.js",
     "bootstrap:saas:production": "NODE_ENV=production node server/production/bootstrap.js",
+    "provision:tenant": "NODE_ENV=production node scripts/provision-tenant.mjs",
     "test:production-foundation": "node --test tests/production-*.test.js && npm run verify:postgres-foundation && npm run test:discipline",
     "test": "node --test --test-concurrency=4 tests/*.test.js && node --test --test-concurrency=1 tests/serial/*.test.js",
     "test:discipline": "node scripts/tdd-gate.mjs",
+    "test:postgres": "node scripts/test-postgres.mjs tests/postgres/*.test.js",
+    "check:bundle-provenance": "node scripts/check-bundle-provenance.mjs",
     "evaluate": "node scripts/evaluate.mjs",
     "verify:postgres": "node scripts/postgres-verify.mjs",
     "verify:postgres-foundation": "node scripts/postgres-foundation-verify.mjs",
-    "verify:postgres-boundaries": "node --test tests/integration/production-database-boundaries-postgres.test.js tests/integration/production-foundation-e2e.test.js",
+    "verify:postgres-boundaries": "node --test tests/integration/production-database-boundaries-postgres.test.js tests/integration/production-foundation-e2e.test.js tests/integration/production-fundraising-schema-postgres.test.js tests/integration/production-fundraising-api-postgres.test.js tests/integration/production-fundraising-receipts-postgres.test.js tests/integration/production-fundraising-reporting-postgres.test.js tests/integration/production-index-plans-postgres.test.js",
     "check:production-foundation": "node scripts/production-foundation-check.mjs",
     "certify:production-foundation:local": "npm run test:production-foundation && npm run build && npm audit --audit-level=high",
     "certify:crm:local": "node scripts/crm-production-certify.mjs"
@@ -42,6 +45,7 @@
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.7.0",
+    "esbuild": "^0.25.12",
     "vite": "^6.4.6"
   }
 }
