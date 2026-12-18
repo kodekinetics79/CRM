@@ -11,10 +11,11 @@
 //   docker run -d --name wimblo-verify-pg -e POSTGRES_PASSWORD=wimblo-verify \
 //     -e POSTGRES_USER=wimblo -e POSTGRES_DB=wimblo_verify \
 //     -p 127.0.0.1:57733:5432 postgres:17-alpine
+//   docker build -t wimblo-ci-minio - < .github/ci/minio.Dockerfile
 //   docker run -d --name wimblo-verify-minio -e MINIO_ROOT_USER=wimbloverify \
 //     -e MINIO_ROOT_PASSWORD=wimblo-verify-secret \
 //     -p 127.0.0.1:57734:9000 -p 127.0.0.1:57735:9001 \
-//     minio/minio:latest server /data --console-address ":9001"
+//     wimblo-ci-minio server /data --console-address ":9001"
 //
 // Then: npm run verify:postgres
 //

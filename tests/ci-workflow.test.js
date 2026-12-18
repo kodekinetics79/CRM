@@ -85,3 +85,14 @@ test('the backup/restore verifier gets the PostgreSQL and MinIO endpoints it rea
 test('the job timeout leaves room for the added PostgreSQL steps',()=>{
  assert.ok(Number(workflow.match(/timeout-minutes:\s*(\d+)/)?.[1])>=20);
 });
+
+test('the isolated object-store fixture uses pinned source and caches its image outside Git',()=>{
+ const dockerfile=read('.github/ci/minio.Dockerfile');
+ assert.match(dockerfile,/FROM golang:[^\s]+@sha256:[a-f0-9]{64} AS build/);
+ assert.match(dockerfile,/ADD --checksum=sha256:[a-f0-9]{64} https:\/\/codeload\.github\.com\/minio\/minio\/tar\.gz\/[a-f0-9]{40}/);
+ assert.match(workflow,/docker build -t wimblo-ci-minio - < \.github\/ci\/minio\.Dockerfile/);
+ assert.match(workflow,/hashFiles\('\.github\/ci\/minio\.Dockerfile'\)/);
+ assert.match(workflow,/docker save wimblo-ci-minio -o "\$RUNNER_TEMP\/wimblo-minio-image\/minio\.tar"/);
+ assert.match(workflow,/docker load -i "\$RUNNER_TEMP\/wimblo-minio-image\/minio\.tar"/);
+ assert.doesNotMatch(workflow,/minio\/minio:latest/);
+});

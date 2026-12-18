@@ -47,6 +47,20 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+      # Upstream's public prebuilt image is unavailable. Cache only the final test
+      # image built from checksum-verified source; never put images in Git.
+      - name: Restore isolated MinIO test image cache
+        id: minio-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/wimblo-minio-image
+          key: wimblo-minio-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/ci/minio.Dockerfile') }}
+      - name: Build isolated MinIO test image
+        if: steps.minio-cache.outputs.cache-hit != 'true'
+        run: |
+          docker build -t wimblo-ci-minio - < .github/ci/minio.Dockerfile
+          mkdir -p "$RUNNER_TEMP/wimblo-minio-image"
+          docker save wimblo-ci-minio -o "$RUNNER_TEMP/wimblo-minio-image/minio.tar"
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high
       - run: npm run test:discipline
@@ -65,16 +79,17 @@ jobs:
       - run: npm run test:postgres
       # A service container cannot pass `server /data` to MinIO, so it is started here with the exact
       # credentials and loopback port scripts/postgres-verify.mjs defaults to.
-      # TODO: pin minio/minio to an image digest like the actions above; `latest` is only the verifier header's value.
       - name: Start MinIO for the backup/restore verifier
         run: |
+          docker load -i "$RUNNER_TEMP/wimblo-minio-image/minio.tar"
           docker run -d --name wimblo-verify-minio \
             -e MINIO_ROOT_USER=wimbloverify \
             -e MINIO_ROOT_PASSWORD=wimblo-verify-secret \
             -p 127.0.0.1:57734:9000 \
-            minio/minio:latest server /data
+            wimblo-ci-minio server /data
           for attempt in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:57734/minio/health/ready >/dev/null; then exit 0; fi
+            echo "Waiting for the local object store ($attempt/30)"
             sleep 2
           done
           docker logs wimblo-verify-minio
