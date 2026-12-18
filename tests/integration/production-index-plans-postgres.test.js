@@ -27,28 +27,28 @@ const databaseUrl=(database,user,password)=>{
 };
 
 // Realistic volume for the busy tenant, a small second tenant to prove the scans stay tenant-bounded.
-const VOLUME=Object.freeze({parties:30000,hotTasks:6000,otherTasks:20000,hotNotes:6000,otherNotes:10000,activities:50000,leads:20000,opportunities:20000,jobsDue:600,jobsFuture:20000,jobsDone:20000,otherTenantRows:500});
+const VOLUME=Object.freeze({parties:30000,hotTasks:6000,otherTasks:20000,hotNotes:6000,otherNotes:10000,activities:50000,leads:20000,opportunities:20000,jobsDue:600,jobsFuture:20000,jobsDone:20000,jobsExpired:300,jobsActiveLeases:4000,otherTenantRows:500});
 
 let fixture;
 const tenantA=randomUUID(),tenantB=randomUUID(),identity=randomUUID();
 let hotSubject;
 
-// noSeqScan only proves that a partial index is usable for the claim shape; the planner's own choice depends on state
-// versus available_at correlation that PostgreSQL does not model, so the job tests do not rely on cost estimates.
+// noSeqScan proves the combined claim can use its partial indexes; PostgreSQL's estimate of the correlation between
+// state and available_at can vary. The expired-only sweep must use its selective index with ordinary planner settings.
 const plan=async(statement,{noSeqScan=false}={})=>{
   const {rows}=await fixture.tenantPool.withTransaction(tenantA,async session=>{
     if(noSeqScan)await session.query('SET LOCAL enable_seqscan = off');
     return session.query(`EXPLAIN (FORMAT JSON) ${statement.text}`,statement.values);
   });
   const root=rows[0]['QUERY PLAN'][0].Plan;
-  const indexes=new Set(),nodes=new Set();
+  const indexes=new Set(),nodes=new Set(),conditions=new Map();
   const walk=node=>{
     nodes.add(node['Node Type']);
-    if(node['Index Name'])indexes.add(node['Index Name']);
+    if(node['Index Name']){indexes.add(node['Index Name']);conditions.set(node['Index Name'],node['Index Cond']??'');}
     for(const child of node.Plans??[])walk(child);
   };
   walk(root);
-  return {indexes,nodes};
+  return {indexes,nodes,conditions};
 };
 
 // Records the exact SQL and bind values the production code sends, so the plan is for the real statement, not a copy.
@@ -105,13 +105,16 @@ before(async()=>{
     // 'converted' needs a converted_opportunity_id, so the seeded leads use the four other statuses in equal shares.
     await q("INSERT INTO leads(tenant_id,lead_id,party_id,pipeline_id,stage_id,source,status,expected_value_cents,currency,probability,expected_close_date) SELECT $1,gen_random_uuid(),s.party_id,$3,$4,'seed',(ARRAY['new','working','qualified','disqualified'])[(g%4)+1],10000,'USD',20,current_date+(g%365) FROM generate_series(1,$2::int) g JOIN plan_subjects s ON s.n=(g%$5::int)+1",[tenantA,VOLUME.leads,pipeline,open,VOLUME.parties]);
     await q("INSERT INTO opportunities(tenant_id,opportunity_id,party_id,pipeline_id,stage_id,name,amount_cents,currency,probability,expected_close_date,status,created_at,updated_at) SELECT $1,gen_random_uuid(),s.party_id,$3,$4,'Opportunity '||g,25000,'USD',30,current_date+(g%365),'open',now()-(g*interval '30 minutes'),now() FROM generate_series(1,$2::int) g JOIN plan_subjects s ON s.n=(g%$5::int)+1",[tenantA,VOLUME.opportunities,pipeline,open,VOLUME.parties]);
-    // Durable jobs: a small due set among many future and finished rows, plus another tenant with the same shape.
-    for(const [tenant,due,future,done] of [[tenantA,VOLUME.jobsDue,VOLUME.jobsFuture,VOLUME.jobsDone],[tenantB,VOLUME.otherTenantRows,VOLUME.otherTenantRows,VOLUME.otherTenantRows]]){
+    // Durable jobs: small due/expired sets among future, finished and still-leased rows in two tenants.
+    // Empty leased-state fixtures make the expired-index planner choice depend on zero-row estimates and random ANALYZE samples.
+    for(const [tenant,due,future,done,expired,active] of [[tenantA,VOLUME.jobsDue,VOLUME.jobsFuture,VOLUME.jobsDone,VOLUME.jobsExpired,VOLUME.jobsActiveLeases],[tenantB,VOLUME.otherTenantRows,VOLUME.otherTenantRows,VOLUME.otherTenantRows,100,VOLUME.otherTenantRows]]){
       await q("INSERT INTO wimblo_platform.durable_jobs(tenant_id,job_id,queue,kind,idempotency_key,payload,state,available_at) SELECT $1,gen_random_uuid(),'default','crm.task_reminder','due-'||g,'{}'::jsonb,'ready',now()-(g*interval '1 second') FROM generate_series(1,$2::int) g",[tenant,due]);
       await q("INSERT INTO wimblo_platform.durable_jobs(tenant_id,job_id,queue,kind,idempotency_key,payload,state,available_at) SELECT $1,gen_random_uuid(),'default','crm.task_reminder','future-'||g,'{}'::jsonb,'ready',now()+(g*interval '1 minute') FROM generate_series(1,$2::int) g",[tenant,future]);
       await q("INSERT INTO wimblo_platform.durable_jobs(tenant_id,job_id,queue,kind,idempotency_key,payload,state,available_at,completed_at) SELECT $1,gen_random_uuid(),'default','crm.task_reminder','done-'||g,'{}'::jsonb,'completed',now()-interval '1 day',now() FROM generate_series(1,$2::int) g",[tenant,done]);
+      await q("INSERT INTO wimblo_platform.durable_jobs(tenant_id,job_id,queue,kind,idempotency_key,payload,state,available_at,lease_owner,lease_expires_at,attempts,max_attempts) SELECT $1,gen_random_uuid(),'default','crm.task_reminder','leased-'||g,'{}'::jsonb,'leased',now()-interval '1 day','seed-worker',CASE WHEN g<=$2::int THEN now()-(g*interval '1 minute') ELSE now()+interval '1 hour'+(g*interval '1 second') END,CASE WHEN g<=$2::int AND g%2=0 THEN 5 ELSE 1 END,5 FROM generate_series(1,$2::int+$3::int) g",[tenant,expired,active]);
+      await q("INSERT INTO wimblo_platform.durable_job_attempts(tenant_id,job_id,attempt,worker_id,started_at,finished_at,outcome) SELECT j.tenant_id,j.job_id,a,j.lease_owner,j.available_at,CASE WHEN a<j.attempts THEN j.available_at ELSE NULL END,CASE WHEN a<j.attempts THEN 'retry' ELSE NULL END FROM wimblo_platform.durable_jobs j CROSS JOIN LATERAL generate_series(1,j.attempts) a WHERE j.tenant_id=$1 AND j.state='leased'",[tenant]);
     }
-    for(const table of ['parties','crm_subjects','crm_tasks','crm_notes','crm_activities','leads','opportunities','wimblo_platform.durable_jobs'])await q(`VACUUM (ANALYZE) ${table}`);
+    for(const table of ['parties','crm_subjects','crm_tasks','crm_notes','crm_activities','leads','opportunities','wimblo_platform.durable_jobs','wimblo_platform.durable_job_attempts'])await q(`VACUUM (ANALYZE) ${table}`);
   });
 });
 
@@ -190,11 +193,30 @@ test('dashboard counts over parties, opportunities and activities use the new da
   }
 });
 
+test('durable-job plan data exercises both reclaim and final-attempt sweep against active leases',async()=>{
+  const {rows}=await fixture.owner.withAdminSession(session=>session.query(
+    `SELECT tenant_id::text,
+       count(*) FILTER (WHERE lease_expires_at<=now() AND attempts<max_attempts)::int AS reclaimable,
+       count(*) FILTER (WHERE lease_expires_at<=now() AND attempts>=max_attempts)::int AS exhausted,
+       count(*) FILTER (WHERE lease_expires_at>now())::int AS active
+     FROM wimblo_platform.durable_jobs WHERE state='leased' GROUP BY tenant_id`));
+  const byTenant=new Map(rows.map(row=>[row.tenant_id,row]));
+  for(const tenant of [tenantA,tenantB]){
+    const counts=byTenant.get(tenant);
+    assert.ok(counts?.reclaimable>0,`tenant ${tenant} must have reclaimable expired leases`);
+    assert.ok(counts?.exhausted>0,`tenant ${tenant} must have expired final attempts`);
+    assert.ok(counts?.active>counts.reclaimable+counts.exhausted,`tenant ${tenant} must have mostly active leases`);
+  }
+});
+
 test('the durable job claim stays on the due and expired indexes and never scans the table',async()=>{
   const spy=capture(),jobs=createJobRepository({tenantPool:spy.pool});
   await jobs.claim({tenantId:tenantA,workerId:'plan-worker',limit:1,kinds:['crm.task_reminder']});
-  const sweep=await plan(tagged(spy.captured,'/*job:sweep-exhausted*/'),{noSeqScan:true});
+  const sweep=await plan(tagged(spy.captured,'/*job:sweep-exhausted*/'));
   assert.ok(sweep.indexes.has('durable_jobs_expired_claim_v2'),`sweep used ${[...sweep.indexes]}`);
+  assert.equal(sweep.nodes.has('Seq Scan'),false,'sweep must not scan the whole table');
+  const expiredCondition=sweep.conditions.get('durable_jobs_expired_claim_v2');
+  for(const column of ['tenant_id','queue','lease_expires_at'])assert.ok(expiredCondition.includes(column),`sweep must bound ${column} at the index: ${expiredCondition}`);
   const claim=await plan(tagged(spy.captured,'/*job:claim*/'),{noSeqScan:true});
   assert.ok(claim.indexes.has('durable_jobs_due_claim_v2')||claim.indexes.has('durable_jobs_claim'),`claim used ${[...claim.indexes]}`);
   assert.ok(claim.indexes.has('durable_jobs_expired_claim_v2'),`claim expired branch used ${[...claim.indexes]}`);
