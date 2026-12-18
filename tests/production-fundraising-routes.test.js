@@ -239,7 +239,7 @@ function buildSystem({role='staff',modules=modulesFor()}={}){
   const answers=[
     ['membership:active',[{active:true}]],['fr-settings:share',[settings]],['fr-settings:get',[settings]],['fr-gift:idempotent',[]],['fr-party:exists',[{ok:1}]],['fr-designation:usable',[{designation_id:designationId,status:'active'}]],
     ['fr-gift:insert',[gift]],['fr-allocation:insert',[]],['fr-event:insert',[]],['fr-gift:allocations',[{gift_id:giftId,designation_id:designationId,amount_cents:'10000',currency:'USD'}]],['fr-gift:active-receipts',[]],['fr-fiscal:latest',[]],
-    ['fr-gift:list',[gift]],['fr-gift:get',[gift]],['fr-gift:events',[]],['fr-gift:receipts',[]],['fr-pledge:open',[]],
+    ['fr-gift:list',[gift]],['fr-gift:get',[gift]],['fr-gift:events',[]],['fr-gift:receipts',[]],['fr-gift:adjustments',[]],['fr-adjustment:insert',[{adjustment_id:randomUUID(),gift_id:giftId,kind:'void',effective_date:'2026-06-15',amount_cents:'10000',before_facts:{},after_facts:{},reason:'duplicate',actor_identity_id:identityId,created_at:'2026-06-15T12:00:00.000Z'}]],['fr-pledge:open',[]],
     ['fr-summary:donor',[{lifetime_cents:'0',gift_count:0,first_gift_date:null,last_gift_date:null,largest_gift_cents:'0',current_cents:'0',previous_cents:'0'}]],
     ['fr-gift:lock',[gift]],['fr-receipt:issued',[]],['fr-annual-receipt:issued',[]],['fr-gift:status',[{...gift,status:'voided',status_reason:'duplicate',version:2}]]
   ];

@@ -520,6 +520,12 @@ test('a gift with an issued receipt cannot be corrected and says why; voided gif
   assert.doesNotMatch(renderDetail({seed:{detail:{gift:{...gift,status:'voided',statusReason:'Duplicate'},events:[],receipts:[]}},access:fundraisingAccess(packs.enabled,'owner')}),/Void gift|Refund gift|Correct gift|Acknowledge gift/);
 });
 
+test('gift detail shows original and current facts plus the linked adjustment ledger',()=>{
+ const adjustments=[{adjustmentId:ID(90),giftId:gift.giftId,kind:'correction',effectiveDate:'2026-11-03',amountCents:15000,currency:'USD',beforeFacts:{giftDate:'2026-11-02',amountCents:12500},afterFacts:{giftDate:'2026-11-03',amountCents:15000},reason:'Board-approved amount correction',actorIdentityId:ID(2),createdAt:'2026-11-03T10:00:00.000Z'}];
+ const markup=renderDetail({seed:{detail:{gift:{...gift,amountCents:15000},events:[],receipts:[],adjustments}}});
+ assert.match(markup,/Original posted fact/i);assert.match(markup,/\$125\.00/);assert.match(markup,/Current effective fact/i);assert.match(markup,/\$150\.00/);assert.match(markup,/Board-approved amount correction/);assert.match(markup,/Correction/);
+});
+
 test('void asks for a reason in a labelled native dialog and sends the saved version',async()=>{
   const client=stubClient({[`POST /fundraising/gifts/${gift.giftId}/void`]:{gift:{...gift,status:'voided',version:4}}}),changes=[],h=hookHarness('src/production/GiftDetail.jsx'),props=detailProps({client,onChanged:value=>changes.push(value)});
   let tree=h.render(props);buttonLabelled(tree,'Void gift').props.onClick();tree=h.render(props);

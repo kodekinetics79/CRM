@@ -14,7 +14,7 @@ const INVALID=code(PERSISTENCE_CODES.INVALID),CONFLICT=code(PERSISTENCE_CODES.CO
 
 // A scripted pool: every statement carries a /*marker*/, and the test supplies the rows for the markers it expects.
 function scripted(handlers={}){
-  const calls=[],all={'membership:active':[{active:true}],'fr-fiscal:latest':[],'fr-gift:fiscal-version':[],...handlers};
+  const calls=[],all={'membership:active':[{active:true}],'fr-fiscal:latest':[],'fr-gift:fiscal-version':[],'fr-adjustment:insert':[{adjustment_id:randomUUID(),gift_id:giftId,kind:'correction',effective_date:'2026-06-01',amount_cents:'10000',before_facts:{},after_facts:{},reason:'x',actor_identity_id:actorIdentityId,created_at:NOW}],'fr-gift:adjustments':[],...handlers};
   const session={async query(sql,values=[]){
     const text=String(sql).trim();calls.push({sql:text,values});
     if(['BEGIN','COMMIT','ROLLBACK'].includes(text)||text.includes('/*fr-constraints:immediate*/'))return {rows:[],rowCount:0};
@@ -494,4 +494,17 @@ test('fiscal reassignment is an owner/admin fact that preserves the original gif
  assert.equal(result.gift.fiscalAssignment.reason,fiscal.reason);
  assert.equal(result.gift.version,2);
  await assert.rejects(service.assignGiftFiscalYear({...base,actorRole:'staff',giftId,expectedVersion:1,fiscalStartYear:2027,reason:fiscal.reason}),ISOLATION);
+});
+
+
+test('a correction creates a linked adjustment instead of rewriting the posted gift row',async()=>{
+ const adjustmentId=randomUUID(),f=scripted({...correctionHandlers({
+   'fr-gift:update':[giftRow({version:2,gift_date:'2026-06-02'})],
+   'fr-adjustment:insert':[{adjustment_id:adjustmentId,gift_id:giftId,kind:'correction',effective_date:'2026-06-02',amount_cents:'10000',before_facts:'{}',after_facts:'{}',reason:'keyed the wrong day',actor_identity_id:actorIdentityId,created_at:NOW}]
+ })});
+ const repo=createFundraisingRepository({tenantPool:f.pool,clock});
+ const result=await repo.correctGift({...base,giftId,expectedVersion:1,giftDate:'2026-06-02',reason:'keyed the wrong day'});
+ assert.equal(result.adjustment.kind,'correction');
+ assert.equal(result.gift.version,2);
+ assert.ok(f.names().includes('fr-adjustment:insert'));
 });

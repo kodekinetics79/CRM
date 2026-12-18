@@ -73,7 +73,7 @@ export function createFundraisingApi(client){
     },
     async getGift(id,options){
       const result=await get(`/gifts/${id}`,null,options);
-      return {gift:result.gift,events:result.events||[],receipts:result.receipts||[]};
+      return {gift:result.gift,events:result.events||[],receipts:result.receipts||[],adjustments:result.adjustments||[]};
     },
     // The Idempotency-Key header is mandatory; the caller owns the key so a retry can reuse it.
     createGift:async(body,idempotencyKey,options={})=>(await send('POST','/gifts',body,{...options,headers:{'Idempotency-Key':idempotencyKey}})).gift,

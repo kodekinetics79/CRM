@@ -8,7 +8,7 @@ import {CAPABILITY_CATALOG} from '../server/production/moduleService.js';
 
 const NAME='fundraising-pack-v1';
 const VERSION=22;
-const LATEST=26;
+const LATEST=27;
 const squash=sql=>sql.replace(/\s+/g,' ').trim();
 const migration=()=>MIGRATIONS.find(entry=>entry.name===NAME);
 const statements=()=>migration().statements.map(squash);
@@ -76,15 +76,15 @@ test('the fundraising migration is version 22, history is checksum-pinned except
  assert.deepEqual(MIGRATIONS.map(entry=>entry.version),Array.from({length:LATEST},(_,index)=>index+1));
  assert.equal(MIGRATIONS[VERSION-1].name,NAME);
  assert.equal(MIGRATIONS[22].name,'grants-pack-v1');
- assert.equal(MIGRATIONS.at(-1).name,'fundraising-set-based-allocation-balance');
+ assert.equal(MIGRATIONS.at(-1).name,'fundraising-financial-adjustments');
  assert.equal(MIGRATIONS.filter(entry=>entry.name===NAME).length,1);
  assert.equal(migration().version,VERSION);
  // Migration 20 comes from another change set that may still be edited, so it is deliberately left out of the pin.
  const history=MIGRATIONS.filter(entry=>entry.version<=21&&entry.version!==20).map(entry=>entry.checksum);
  assert.equal(history.length,20);
  assert.equal(createHash('sha256').update(history.join('\n')).digest('hex'),'fdcc83485339042c7e7ea015f6bcd726fee4246e31fb047ca29f05539153b952');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,21))).pending.map(entry=>entry.version),[VERSION,23,24,25,LATEST],'a v21 database upgrades by applying this migration, then the grants, annual receipt and fiscal assignment migrations');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,19))).pending.map(entry=>entry.version),[20,21,VERSION,23,24,25,LATEST]);
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,21))).pending.map(entry=>entry.version),[VERSION,23,24,25,26,LATEST],'a v21 database upgrades by applying this migration, then the grants, annual receipt and fiscal assignment migrations');
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,19))).pending.map(entry=>entry.version),[20,21,VERSION,23,24,25,26,LATEST]);
 });
 
 test('exactly ten fundraising tables are created, in dependency order, with the contracted column names',()=>{
@@ -471,4 +471,31 @@ test('migration 26 replaces per-row allocation rescans with statement-scoped val
  assert.match(sql,/CREATE OR REPLACE FUNCTION wimblo_fundraising_gift_requires_allocation/);
  assert.match(sql,/CREATE CONSTRAINT TRIGGER fundraising_gifts_allocation_sum AFTER INSERT OR UPDATE OR DELETE ON fundraising_gifts DEFERRABLE INITIALLY DEFERRED/);
  assert.match(sql,/CREATE CONSTRAINT TRIGGER fundraising_allocations_sum AFTER INSERT OR UPDATE OR DELETE ON fundraising_gift_allocations DEFERRABLE INITIALLY DEFERRED/);
+});
+
+
+test('migration 27 adds an append-only adjustment ledger and a receipt source lock',()=>{
+ const entry=MIGRATIONS.find(item=>item.version===27);
+ assert.ok(entry,'financial adjustment migration exists');
+ assert.equal(entry.name,'fundraising-financial-adjustments');
+ const sql=squash(entry.statements.join('\n'));
+ for(const fragment of [
+  'CREATE TABLE fundraising_gift_adjustments(',
+  'adjustment_id uuid NOT NULL',
+  'gift_id uuid NOT NULL',
+  'kind text NOT NULL CHECK (kind IN (\'correction\',\'void\',\'refund\'))',
+  'effective_date date NOT NULL',
+  'amount_cents bigint NOT NULL CHECK (amount_cents BETWEEN 1 AND 1000000000000)',
+  'before_facts jsonb NOT NULL',
+  'after_facts jsonb NOT NULL',
+  'reason text NOT NULL CHECK (char_length(reason) BETWEEN 1 AND 2000)',
+  'actor_identity_id uuid NOT NULL',
+  'PRIMARY KEY (tenant_id, adjustment_id)',
+  'FOREIGN KEY (tenant_id, gift_id, currency) REFERENCES fundraising_gifts(tenant_id, gift_id, currency) ON DELETE RESTRICT',
+  'ALTER TABLE fundraising_gift_adjustments ENABLE ROW LEVEL SECURITY',
+  'ALTER TABLE fundraising_gift_adjustments FORCE ROW LEVEL SECURITY',
+  'CREATE TRIGGER fundraising_gift_adjustments_append_only BEFORE UPDATE OR DELETE',
+  'CREATE FUNCTION wimblo_fundraising_issued_gift_lock()',
+  'CREATE TRIGGER fundraising_issued_gift_lock BEFORE UPDATE ON fundraising_gifts'
+ ])assert.ok(sql.includes(fragment),fragment);
 });

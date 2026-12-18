@@ -57,13 +57,13 @@
 - Test: `tests/production-fundraising-ui.test.js`
 - Test: `tests/integration/production-fundraising-schema-postgres.test.js`
 
-- [ ] **Step 1:** Add failing tests for a transaction dated June 30, 2027 and an approved FY2028 assignment; assert original date, effective assignment, actor, reason, prior assignment and report use.
-- [ ] **Step 2:** Run the focused tests and capture RED because no assignment table/route exists.
-- [ ] **Step 3:** Add migration 25 with effective-dated `fundraising_fiscal_assignments`, composite tenant keys, append-only trigger, forced RLS and grants.
-- [ ] **Step 4:** Add repository methods to assign and supersede fiscal attribution with optimistic versions; reports use the latest effective assignment.
-- [ ] **Step 5:** Add a strict admin route and review UI; refuse stale, future, unauthorized or missing-reason changes.
-- [ ] **Step 6:** Prove restart persistence, tenant isolation, report totals and immutable history on PostgreSQL 17.
-- [ ] **Step 7:** Commit the task.
+- [x] **Step 1:** Add failing tests for a transaction dated June 30, 2027 and an approved FY2028 assignment; assert original date, effective assignment, actor, reason, prior assignment and report use.
+- [x] **Step 2:** Run the focused tests and capture RED because no assignment table/route exists.
+- [x] **Step 3:** Add migration 25 with effective-dated `fundraising_fiscal_assignments`, composite tenant keys, append-only trigger, forced RLS and grants.
+- [x] **Step 4:** Add repository methods to assign and supersede fiscal attribution with optimistic versions; reports use the latest effective assignment.
+- [x] **Step 5:** Add a strict admin route and review UI; refuse stale, future, unauthorized or missing-reason changes.
+- [x] **Step 6:** Prove restart persistence, tenant isolation, report totals and immutable history on PostgreSQL 17.
+- [x] **Step 7:** Commit the task.
 
 ### Task 2: Financial corrections, refunds and receipt locks
 
@@ -79,13 +79,13 @@
 - Test: `tests/production-fundraising-ui.test.js`
 - Test: `tests/integration/production-fundraising-receipts-postgres.test.js`
 
-- [ ] **Step 1:** Add failing tests proving amount/date/donor/status cannot be directly rewritten after posting and an issued receipt blocks source changes.
-- [ ] **Step 2:** Add failing tests for linked correction, void, partial refund/reversal and reassignment facts, with exact before/after cents and optimistic versions.
-- [ ] **Step 3:** Implement forward-only adjustment history and database guard triggers; posted rows retain original facts.
-- [ ] **Step 4:** Make official receipt issuance snapshot all material fields and make numbers immutable; replacement and void are linked facts.
-- [ ] **Step 5:** Update UI to show Original vs Current versus correction/refund history and disable controls that require a linked action.
-- [ ] **Step 6:** Run fund migration, service, receipt and real-PostgreSQL suites; run a double-submit and concurrent change test.
-- [ ] **Step 7:** Commit the task.
+- [x] **Step 1:** Add failing tests proving amount/date/donor/status cannot be directly rewritten after posting and an issued receipt blocks source changes.
+- [x] **Step 2:** Add failing tests for linked correction, void, partial refund/reversal and reassignment facts, with exact before/after cents and optimistic versions.
+- [x] **Step 3:** Implement migration 27 with forward-only adjustment history and database guard triggers; posted rows retain original facts.
+- [x] **Step 4:** Make official receipt issuance snapshot all material fields and make numbers immutable; replacement and void are linked facts.
+- [x] **Step 5:** Update UI to show Original vs Current versus correction/refund history and disable controls that require a linked action.
+- [x] **Step 6:** Run fund migration, service, receipt and real-PostgreSQL suites; run a double-submit and concurrent change test.
+- [x] **Step 7:** Commit the task.
 
 ### Task 3: Pledge, grant and event payment allocation integrity
 
@@ -105,7 +105,7 @@
 
 - [ ] **Step 1:** Add failing tests for an overpaid pledge, a gift linked to two grant awards, and a future/void/refunded payment counted as received.
 - [ ] **Step 2:** Add failing tests for linked reversal releasing capacity and preserving history.
-- [ ] **Step 3:** Add migration 26 with effective payment allocations and deferrable/database guard constraints that conserve each gift amount.
+- [ ] **Step 3:** Add migration 28 with effective payment allocations and deferrable/database guard constraints that conserve each gift amount.
 - [ ] **Step 4:** Apply allocations transactionally; serialize capacity checks and recheck current source status.
 - [ ] **Step 5:** Show received, committed, reversed and available balances separately in the UI.
 - [ ] **Step 6:** Verify concurrent writers, restart recovery and exact reporting totals on PostgreSQL 17.

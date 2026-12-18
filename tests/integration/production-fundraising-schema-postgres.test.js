@@ -558,3 +558,18 @@ test('fiscal reassignment is tenant isolated, append-only and leaves gift_date u
  await refused(()=>ownerTx(session=>session.query('DELETE FROM fundraising_fiscal_assignments WHERE tenant_id=$1 AND assignment_id=$2',[A.tenant,assignmentId])),'55000');
  await refused(()=>ownerTx(session=>session.query('TRUNCATE fundraising_fiscal_assignments')),'55000');
 });
+
+
+test('financial adjustments are append-only and an issued receipt locks its source gift',async()=>{
+ const adjustmentId=randomUUID(),inserted=await main.tenantPool.withTransaction(A.tenant,session=>insertRow(session,'fundraising_gift_adjustments',{
+  tenant_id:A.tenant,adjustment_id:adjustmentId,gift_id:A.gift,kind:'correction',effective_date:'2026-03-02',amount_cents:1000,currency:'USD',
+  before_facts:JSON.stringify({amountCents:1000,giftDate:'2026-03-01'}),after_facts:JSON.stringify({amountCents:1000,giftDate:'2026-03-02'}),reason:'Corrected date',actor_identity_id:A.identity
+ }));
+ assert.equal(inserted.rowCount,1);
+ await refused(()=>ownerTx(session=>session.query('UPDATE fundraising_gift_adjustments SET reason=$3 WHERE tenant_id=$1 AND adjustment_id=$2',[A.tenant,adjustmentId,'rewritten'])),'55000');
+ await refused(()=>ownerTx(session=>session.query('DELETE FROM fundraising_gift_adjustments WHERE tenant_id=$1 AND adjustment_id=$2',[A.tenant,adjustmentId])),'55000');
+ const issued=await ownerTx(session=>session.query("UPDATE fundraising_receipts SET status='issued',receipt_number='LOCK-00000001',issue_date='2026-03-03',issue_channel='print',printed=true,hand_signed=true,issued_by_identity_id=$3,version=version+1 WHERE tenant_id=$1 AND receipt_id=$2 AND status='prepared' RETURNING gift_id",[A.tenant,A.receipt,A.identity]));
+ assert.equal(issued.rowCount,1);
+ await refused(()=>ownerTx(session=>session.query("UPDATE fundraising_gifts SET amount_cents=2000,version=version+1 WHERE tenant_id=$1 AND gift_id=$2",[A.tenant,A.gift])),'23514');
+ assert.equal((await ownerQuery('SELECT amount_cents::text AS amount FROM fundraising_gifts WHERE tenant_id=$1 AND gift_id=$2',[A.tenant,A.gift])).rows[0].amount,'1000');
+});

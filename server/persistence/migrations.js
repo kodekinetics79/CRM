@@ -1895,6 +1895,50 @@ export const MIGRATIONS=Object.freeze([
    $fn$`,
   `CREATE CONSTRAINT TRIGGER fundraising_gifts_allocation_sum AFTER INSERT OR UPDATE OR DELETE ON fundraising_gifts DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_gift_requires_allocation()`,
   `CREATE CONSTRAINT TRIGGER fundraising_allocations_sum AFTER INSERT OR UPDATE OR DELETE ON fundraising_gift_allocations DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_allocations_balance()`
+ ]),
+ // Migration 27: financial truth history. Corrections, voids and refunds are append-only adjustment facts;
+ // an issued individual or annual receipt locks the source gift against financial mutation.
+ migration(27,'fundraising-financial-adjustments',[
+  `CREATE TABLE fundraising_gift_adjustments(
+    tenant_id uuid NOT NULL REFERENCES tenants(tenant_id) ON DELETE RESTRICT,
+    adjustment_id uuid NOT NULL,
+    gift_id uuid NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('correction','void','refund')),
+    effective_date date NOT NULL,
+    amount_cents bigint NOT NULL CHECK (amount_cents BETWEEN 1 AND 1000000000000),
+    currency char(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    before_facts jsonb NOT NULL CHECK (jsonb_typeof(before_facts)='object'),
+    after_facts jsonb NOT NULL CHECK (jsonb_typeof(after_facts)='object'),
+    reason text NOT NULL CHECK (char_length(reason) BETWEEN 1 AND 2000),
+    actor_identity_id uuid NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, adjustment_id),
+    FOREIGN KEY (tenant_id, gift_id, currency) REFERENCES fundraising_gifts(tenant_id, gift_id, currency) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, actor_identity_id) REFERENCES wimblo_platform.memberships(tenant_id, identity_id) ON DELETE RESTRICT
+   )`,
+  `CREATE INDEX fundraising_gift_adjustments_history ON fundraising_gift_adjustments(tenant_id, gift_id, created_at, adjustment_id)`,
+  `CREATE FUNCTION wimblo_fundraising_gift_adjustment_append_only() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    BEGIN
+     RAISE EXCEPTION 'Gift adjustments are append-only' USING ERRCODE = '55000', CONSTRAINT = 'fundraising_gift_adjustments_append_only';
+    END
+   $fn$`,
+  `CREATE TRIGGER fundraising_gift_adjustments_append_only BEFORE UPDATE OR DELETE ON fundraising_gift_adjustments FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_gift_adjustment_append_only()`,
+  `CREATE TRIGGER fundraising_gift_adjustments_no_truncate BEFORE TRUNCATE ON fundraising_gift_adjustments FOR EACH STATEMENT EXECUTE FUNCTION wimblo_fundraising_gift_adjustment_append_only()`,
+  `CREATE FUNCTION wimblo_fundraising_issued_gift_lock() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    BEGIN
+     IF ROW(NEW.party_id,NEW.gift_date,NEW.amount_cents,NEW.currency,NEW.gift_type,NEW.payment_method,NEW.gift_kind,NEW.campaign_id,NEW.pledge_id,NEW.status)
+        IS DISTINCT FROM ROW(OLD.party_id,OLD.gift_date,OLD.amount_cents,OLD.currency,OLD.gift_type,OLD.payment_method,OLD.gift_kind,OLD.campaign_id,OLD.pledge_id,OLD.status)
+        AND (EXISTS (SELECT 1 FROM public.fundraising_receipts r WHERE r.tenant_id=OLD.tenant_id AND r.gift_id=OLD.gift_id AND r.status='issued')
+          OR EXISTS (SELECT 1 FROM public.fundraising_annual_receipts r JOIN public.fundraising_annual_receipt_gifts g ON g.tenant_id=r.tenant_id AND g.annual_receipt_id=r.annual_receipt_id WHERE r.tenant_id=OLD.tenant_id AND g.gift_id=OLD.gift_id AND r.status='issued')) THEN
+      RAISE EXCEPTION 'A gift covered by an issued receipt is locked against financial changes' USING ERRCODE = '23514', CONSTRAINT = 'fundraising_issued_gift_lock';
+     END IF;
+     RETURN NEW;
+    END
+   $fn$`,
+  `CREATE TRIGGER fundraising_issued_gift_lock BEFORE UPDATE ON fundraising_gifts FOR EACH ROW EXECUTE FUNCTION wimblo_fundraising_issued_gift_lock()`,
+  `ALTER TABLE fundraising_gift_adjustments ENABLE ROW LEVEL SECURITY`,
+  `ALTER TABLE fundraising_gift_adjustments FORCE ROW LEVEL SECURITY`,
+  `CREATE POLICY fundraising_gift_adjustments_tenant_isolation ON fundraising_gift_adjustments USING (tenant_id=wimblo_current_tenant()) WITH CHECK (tenant_id=wimblo_current_tenant())`
  ])
 ]);
 export const SCHEMA_VERSION=MIGRATIONS[MIGRATIONS.length-1].version;

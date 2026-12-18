@@ -24,7 +24,7 @@ export default function GiftDetail({client,access,giftId,reference,donors,locale
   const gift=resource.data?.gift,names=useDonorNames(donors,gift?[gift.partyId]:[]);
   const gate=resourceGate(resource,{loading:'Opening the gift…'});
   if(gate)return <section aria-label="Gift">{onClose?<button type="button" className="prod-secondary" onClick={onClose}>Back to gifts</button>:null}{gate}</section>;
-  const {events,receipts}=resource.data,money=cents=>formatMoney(cents,gift.currency,locale),campaigns=reference?.campaigns||[],designations=reference?.designations||[];
+  const {events,receipts,adjustments}=resource.data,money=cents=>formatMoney(cents,gift.currency,locale),campaigns=reference?.campaigns||[],designations=reference?.designations||[];
   const posted=gift.status==='posted',hasReceipt=Boolean(gift.activeReceipt),isFee=gift.giftType==='fee_payment';
   const close=()=>setDialog(null),done=updated=>{setDialog(null);resource.reload();onChanged?.(updated);};
   const reload=()=>{setDialog(null);resource.reload();};
@@ -78,6 +78,13 @@ export default function GiftDetail({client,access,giftId,reference,donors,locale
     <div className="fr-table-wrap"><table className="fr-table"><thead><tr><th scope="col">Designation</th><th scope="col">Amount</th></tr></thead>
       <tbody>{gift.allocations.map(row=><tr key={row.designationId}><th scope="row">{pathOf(row.designationId)}</th><td className="fr-num">{money(row.amountCents)}</td></tr>)}</tbody>
       <tfoot><tr><th scope="row">Total</th><td className="fr-num">{money(gift.amountCents)}</td></tr></tfoot></table></div>
+    <h3>Financial history</h3>
+    {adjustments?.length?<div className="fr-table-wrap"><table className="fr-table"><caption>Linked financial adjustments</caption>
+      <thead><tr><th scope="col">Kind</th><th scope="col">Effective date</th><th scope="col">Original posted fact</th><th scope="col">Current effective fact</th><th scope="col">Reason</th></tr></thead>
+      <tbody>{adjustments.map(item=><tr key={item.adjustmentId}><th scope="row">{item.kind==='correction'?'Correction':item.kind==='void'?'Void':'Refund'}</th><td>{item.effectiveDate}</td>
+        <td>{formatMoney(item.beforeFacts?.amountCents,gift.currency,locale)} on {item.beforeFacts?.giftDate||'unknown date'}</td>
+        <td>{formatMoney(item.afterFacts?.amountCents,gift.currency,locale)} · {item.afterFacts?.status||'corrected'}</td><td>{item.reason}</td></tr>)}</tbody></table></div>
+      :<p>No financial adjustments. The posted gift remains the current effective fact.</p>}
     <h3>History</h3>
     {events.length?<ol className="fr-history">{events.map(event=><li key={event.eventId}><strong>{EVENT_LABELS[event.action]||event.action}</strong> <time dateTime={event.at}>{String(event.at).slice(0,16).replace('T',' ')}</time>
       {event.details?.reason?<p>Reason: {event.details.reason}</p>:null}{event.details?.changedFields?.length?<p>Changed: {event.details.changedFields.join(', ')}</p>:null}</li>)}</ol>:<p>No history recorded.</p>}

@@ -76,6 +76,14 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
       `/*fr-event:insert*/ INSERT INTO fundraising_events(tenant_id,event_id,target_type,target_id,action,actor_identity_id,details,at)
        VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::timestamptz)`,[tenant,randomUUID(),targetType,targetId,action,actor,JSON.stringify(details),now()]);
   }
+  async function appendAdjustment(session,{tenant,giftId,kind,effectiveDate,amountCents,currency,beforeFacts,afterFacts,reason,actor}){
+    const {rows:[row]}=await session.query(`/*fr-adjustment:insert*/ INSERT INTO fundraising_gift_adjustments(tenant_id,adjustment_id,gift_id,kind,effective_date,amount_cents,currency,before_facts,after_facts,reason,actor_identity_id,created_at)
+      VALUES($1,$2,$3,$4,$5::date,$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12::timestamptz)
+      RETURNING adjustment_id,gift_id,kind,effective_date::text AS effective_date,amount_cents::text AS amount_cents,currency,before_facts,after_facts,reason,actor_identity_id,created_at`,
+      [tenant,randomUUID(),giftId,kind,effectiveDate,amountCents,currency,JSON.stringify(beforeFacts),JSON.stringify(afterFacts),reason,actor,now()]);
+    return row?{adjustmentId:row.adjustment_id,giftId:row.gift_id,kind:row.kind,effectiveDate:row.effective_date,amountCents:safe(row.amount_cents,'Adjustment amount'),currency:row.currency,
+      beforeFacts:row.before_facts,afterFacts:row.after_facts,reason:row.reason,actorIdentityId:row.actor_identity_id,createdAt:row.created_at}:null;
+  }
   const ids=input=>({tenant:assertUuid(input?.tenantId,'Tenant ID'),actor:assertUuid(input?.actorIdentityId,'Actor identity ID')});
 
   async function readSettings(session,tenant,mode='read'){
@@ -240,7 +248,9 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
       await settleDeferredChecks(session);
       await appendEvent(session,{tenant,targetType:'gift',targetId:giftId,action:'gift.corrected',actor,
         details:{reason:plan.reason,changedFields,financialFields:plan.financialFields,before:plan.before,after:plan.afterSnapshot,fromVersion:expected,toVersion:Number(updated.version)}});
-      return {gift:(await hydrate(session,tenant,[updated]))[0]};
+      const adjustment=await appendAdjustment(session,{tenant,giftId,kind:'correction',effectiveDate:after.giftDate,amountCents:after.amountCents,currency:after.currency,
+        beforeFacts:plan.before,afterFacts:plan.afterSnapshot,reason:plan.reason,actor});
+      return {gift:(await hydrate(session,tenant,[updated]))[0],adjustment};
     });
   }
 
@@ -267,7 +277,10 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
         [tenant,giftId,transition,reason,stamp,details.refundDate??null,expected]);
       if(!updated)conflict('Gift version conflict. Reload before retrying.');
       await appendEvent(session,{tenant,targetType:'gift',targetId:giftId,action,actor,details:{reason,fromStatus:row.status,toStatus:transition,fromVersion:expected,toVersion:Number(updated.version),...details}});
-      return {gift:(await hydrate(session,tenant,[updated]))[0]};
+      const current=currentOf(row,await loadAllocations(session,tenant,[giftId])),afterFacts={...current,status:transition};
+      const adjustment=await appendAdjustment(session,{tenant,giftId,kind:transition==='voided'?'void':'refund',effectiveDate:details.refundDate??today(),amountCents:current.amountCents,
+        currency:current.currency,beforeFacts:current,afterFacts,reason,actor});
+      return {gift:(await hydrate(session,tenant,[updated]))[0],adjustment};
     });
   }
   const voidGift=input=>changeStatus(input,{action:'gift.voided',transition:'voided'});
@@ -347,7 +360,10 @@ export function createFundraisingRepository({tenantPool,jobRepository=null,clock
         `/*fr-gift:receipts*/ SELECT receipt_id,gift_id,party_id,status,receipt_number,profile_version,snapshot,snapshot_sha256,monetary_cents::text AS monetary_cents,currency,
            issue_date::text AS issue_date,issue_channel,prior_receipt_id,void_reason,version,created_at
          FROM fundraising_receipts WHERE tenant_id=$1 AND gift_id=$2 ORDER BY created_at,receipt_id`,[tenant,id]);
-      return {gift,events:events.map(mapEvent),receipts:receipts.map(mapReceipt)};
+      const {rows:adjustments}=await session.query(`/*fr-gift:adjustments*/ SELECT adjustment_id,gift_id,kind,effective_date::text AS effective_date,amount_cents::text AS amount_cents,currency,before_facts,after_facts,reason,actor_identity_id,created_at
+        FROM fundraising_gift_adjustments WHERE tenant_id=$1 AND gift_id=$2 ORDER BY created_at,adjustment_id`,[tenant,id]);
+      return {gift,events:events.map(mapEvent),receipts:receipts.map(mapReceipt),adjustments:adjustments.map(row=>({adjustmentId:row.adjustment_id,giftId:row.gift_id,kind:row.kind,effectiveDate:row.effective_date,
+        amountCents:safe(row.amount_cents,'Adjustment amount'),currency:row.currency,beforeFacts:row.before_facts,afterFacts:row.after_facts,reason:row.reason,actorIdentityId:row.actor_identity_id,createdAt:row.created_at}))};
     });
   }
 
