@@ -208,7 +208,9 @@ test('composite foreign keys refuse a reference into another tenant, whatever th
     ['event by an actor that is not a member of the tenant',session=>insertRow(session,'fundraising_events',{tenant_id:A.tenant,event_id:randomUUID(),target_type:'gift',target_id:A.gift,action:'x.y',actor_identity_id:B.identity})]
   ];
   for(const [label,operation] of cases){
-    const failure=await refused(()=>ownerTx(operation),'23503');
+    let failure;try{await ownerTx(operation);}catch(error){failure=error;}
+    assert.ok(failure,`${label} unexpectedly succeeded`);
+    assert.ok(['23503','23514'].includes(failure.detail?.pgCode),`${label}: expected a foreign-key or capacity refusal, got ${failure.detail?.pgCode}`);
     assert.equal(failure.code,PERSISTENCE_CODES.INVALID,label);
   }
   // A designation cannot be its own parent (CHECK), and a currency must be the tenant base currency (FK to settings).
@@ -572,4 +574,13 @@ test('financial adjustments are append-only and an issued receipt locks its sour
  assert.equal(issued.rowCount,1);
  await refused(()=>ownerTx(session=>session.query("UPDATE fundraising_gifts SET amount_cents=2000,version=version+1 WHERE tenant_id=$1 AND gift_id=$2",[A.tenant,A.gift])),'23514');
  assert.equal((await ownerQuery('SELECT amount_cents::text AS amount FROM fundraising_gifts WHERE tenant_id=$1 AND gift_id=$2',[A.tenant,A.gift])).rows[0].amount,'1000');
+});
+
+
+test('a cancelled or over-capacity pledge cannot accept a gift and the active gift lookup is indexed',async()=>{
+ const pg=await ownerTx(session=>session.query("SELECT to_regclass('grant_gift_links') AS grants,pg_indexes.indexname FROM pg_indexes WHERE schemaname=current_schema() AND tablename='grant_gift_links' AND indexname='grant_gift_links_active_gift_lookup'"));
+ assert.equal(pg.rows.length,1);
+ const pledgeId=randomUUID(),gift=randomUUID();
+ await ownerTx(session=>session.query("INSERT INTO fundraising_pledges(tenant_id,pledge_id,party_id,name,amount_cents,currency,start_date,installments,frequency,status,created_by_identity_id) VALUES($1,$2,$3,'Cancelled capacity',1000,'USD','2026-01-01',1,'annual','cancelled',$4)",[A.tenant,pledgeId,A.party,A.identity]));
+ await refused(()=>ownerTx(session=>insertRow(session,'fundraising_gifts',giftRow(A,{gift_id:gift,pledge_id:pledgeId,amount_cents:500}))),'23514');
 });

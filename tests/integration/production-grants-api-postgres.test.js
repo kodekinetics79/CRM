@@ -121,6 +121,8 @@ test('a grant moves through its lifecycle with evidence, a reminder job, gift li
     assert.equal(link.amountCentsAtLink,60000);
     await expectCode('over the award',repo.createGiftLink({...ctx,grantId:grant.grantId,gift:second}),PERSISTENCE_CODES.CONFLICT);
     await expectCode('the same gift twice',repo.createGiftLink({...ctx,grantId:grant.grantId,gift}),PERSISTENCE_CODES.CONFLICT);
+    const otherGrant=await awardedGrant(repo,w,{funderPartyId:w.funderId,name:'Second award',awardedCents:100000});
+    await expectCode('the same gift at a second award',repo.createGiftLink({...ctx,grantId:otherGrant.grantId,gift}),PERSISTENCE_CODES.CONFLICT);
     await expectCode('award below the linked total',repo.amendAward({...ctx,grantId:grant.grantId,expectedVersion:grant.version,awardedCents:59999,reason:'Funder reduced the award'}),PERSISTENCE_CODES.CONFLICT);
     assert.equal((await repo.listActiveGiftLinks(w.tenantId,grant.grantId)).length,1);
     await expectCode('closing with an open milestone',repo.transitionStage({...ctx,grantId:grant.grantId,expectedVersion:grant.version,toStage:'closed',reason:'Done',route:'stage'}),PERSISTENCE_CODES.CONFLICT);

@@ -1939,6 +1939,25 @@ export const MIGRATIONS=Object.freeze([
   `ALTER TABLE fundraising_gift_adjustments ENABLE ROW LEVEL SECURITY`,
   `ALTER TABLE fundraising_gift_adjustments FORCE ROW LEVEL SECURITY`,
   `CREATE POLICY fundraising_gift_adjustments_tenant_isolation ON fundraising_gift_adjustments USING (tenant_id=wimblo_current_tenant()) WITH CHECK (tenant_id=wimblo_current_tenant())`
+ ]),
+ // Migration 28: a pledge-linked gift is the canonical application of that gift to one pledge. Enforce donor,
+ // currency, pledge state and committed capacity in the database. The lookup index supports cross-award uniqueness.
+ migration(28,'financial-cross-link-integrity',[
+  `CREATE FUNCTION wimblo_pledge_linked_gift_guard() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+    DECLARE v_pledge record; v_received bigint;
+    BEGIN
+     IF NEW.pledge_id IS NULL THEN RETURN NEW; END IF;
+     SELECT party_id,currency,amount_cents,status INTO v_pledge FROM public.fundraising_pledges WHERE tenant_id=NEW.tenant_id AND pledge_id=NEW.pledge_id;
+     IF NOT FOUND THEN RAISE EXCEPTION 'Pledge was not found' USING ERRCODE='23503'; END IF;
+     IF v_pledge.status='cancelled' THEN RAISE EXCEPTION 'A cancelled pledge cannot receive a gift' USING ERRCODE='23514',CONSTRAINT='fundraising_gift_pledge_capacity'; END IF;
+     IF NEW.party_id<>v_pledge.party_id OR NEW.currency<>v_pledge.currency THEN RAISE EXCEPTION 'A pledge gift must match donor and currency' USING ERRCODE='23514',CONSTRAINT='fundraising_gift_pledge_capacity'; END IF;
+     SELECT COALESCE(sum(amount_cents),0) INTO v_received FROM public.fundraising_gifts WHERE tenant_id=NEW.tenant_id AND pledge_id=NEW.pledge_id AND status='posted' AND gift_id<>NEW.gift_id;
+     IF v_received+NEW.amount_cents>v_pledge.amount_cents THEN RAISE EXCEPTION 'A pledge cannot receive more than its committed amount' USING ERRCODE='23514',CONSTRAINT='fundraising_gift_pledge_capacity'; END IF;
+     RETURN NEW;
+    END
+   $fn$`,
+  `CREATE TRIGGER fundraising_gift_pledge_capacity BEFORE INSERT OR UPDATE OF pledge_id,amount_cents,party_id,currency,status ON fundraising_gifts FOR EACH ROW EXECUTE FUNCTION wimblo_pledge_linked_gift_guard()`,
+  `CREATE INDEX grant_gift_links_active_gift_lookup ON grant_gift_links(tenant_id,gift_id) WHERE unlinked_at IS NULL`
  ])
 ]);
 export const SCHEMA_VERSION=MIGRATIONS[MIGRATIONS.length-1].version;

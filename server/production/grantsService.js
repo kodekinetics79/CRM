@@ -87,6 +87,7 @@ export function createGrantsService({repository,moduleService,giftReader=null,su
     const links=await repository.listActiveGiftLinks(input.tenantId,input.grantId);
     let linkedCents=0;for(const item of links)linkedCents=sum(linkedCents,item.amountCentsAtLink,'Linked amount');
     assertGiftLinkable({gift,grant,linkedCents,activeLinks:links.length,today:today()});
+    if(typeof repository.giftHasActiveGrantLink==='function'&&await repository.giftHasActiveGrantLink(input.tenantId,input.giftId))persistenceFail(PERSISTENCE_CODES.CONFLICT,'This gift is already linked to another grant award.');
     const {tenantId,actorIdentityId,actorRole}=input;
     return repository.createGiftLink({tenantId,actorIdentityId,actorRole,grantId:input.grantId,gift:{giftId:gift.giftId,partyId:gift.partyId,amountCents:gift.amountCents,currency:gift.currency,giftType:gift.giftType,status:gift.status,giftDate:gift.giftDate}});
   }

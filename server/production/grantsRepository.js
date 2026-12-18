@@ -523,6 +523,12 @@ export function createGrantsRepository({tenantPool,jobRepository=null,clock=()=>
   });
  }
 
+ async function giftHasActiveGrantLink(tenantId,giftIdValue){
+  const tenant=assertUuid(tenantId,'Tenant ID'),giftId=assertUuid(giftIdValue,'Gift ID');
+  const {rows}=await tenantPool.withTenantSession(tenant,session=>session.query('/*gr-link:gift-active*/ SELECT 1 AS ok FROM grant_gift_links WHERE tenant_id=$1 AND gift_id=$2 AND unlinked_at IS NULL LIMIT 1',[tenant,giftId]));
+  return rows.length>0;
+ }
+
  async function listActiveGiftLinks(tenantId,grantIdValue){
   const tenant=assertUuid(tenantId,'Tenant ID'),grantId=assertUuid(grantIdValue,'Grant ID');
   return tenantPool.withTenantSession(tenant,async session=>{
@@ -532,5 +538,5 @@ export function createGrantsRepository({tenantPool,jobRepository=null,clock=()=>
  }
 
  return Object.freeze({listGrants,getGrantDetail,createGrant,updateGrant,transitionStage,amendAward,createMilestone,updateMilestone,completeMilestone,reopenMilestone,listMilestones,getMilestone,getMilestoneForJob,
-  createDocument,archiveDocument,createGiftLink,unlinkGift,listActiveGiftLinks});
+  createDocument,archiveDocument,createGiftLink,unlinkGift,listActiveGiftLinks,giftHasActiveGrantLink});
 }

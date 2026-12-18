@@ -62,13 +62,13 @@ export default function FundraisingPledges({client,access,currency,reference,don
       {selectField({prefix:'fr-pledges',name:'status',label:'Status',value:status,onChange:event=>setStatus(event.target.value),placeholder:'Any status',options:PLEDGE_STATUSES})}
     </form>
     {gate||(!pledges.length?emptyState('No pledges','Record a pledge to track its balance and installments.')
-      :<div className="fr-table-wrap"><table className="fr-table"><caption>Pledges with balance and overdue amounts</caption>
+      :<div className="fr-table-wrap"><table className="fr-table"><caption>Pledges with applied receipts and remaining commitment</caption>
         <thead><tr>
         <th scope="col">Pledge</th>
         <th scope="col">Donor</th>
         <th scope="col">Pledged</th>
-        <th scope="col">Received</th>
-        <th scope="col">Balance</th>
+        <th scope="col">Applied receipts</th>
+        <th scope="col">Remaining commitment</th>
         <th scope="col">Overdue</th>
         <th scope="col">Status</th>
         <th scope="col">Schedule</th>{access.canWrite?

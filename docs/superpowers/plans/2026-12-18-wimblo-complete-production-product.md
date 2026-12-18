@@ -103,13 +103,13 @@
 - Test: `tests/production-grants-service.test.js`
 - Test: `tests/integration/production-grants-api-postgres.test.js`
 
-- [ ] **Step 1:** Add failing tests for an overpaid pledge, a gift linked to two grant awards, and a future/void/refunded payment counted as received.
-- [ ] **Step 2:** Add failing tests for linked reversal releasing capacity and preserving history.
-- [ ] **Step 3:** Add migration 28 with effective payment allocations and deferrable/database guard constraints that conserve each gift amount.
-- [ ] **Step 4:** Apply allocations transactionally; serialize capacity checks and recheck current source status.
-- [ ] **Step 5:** Show received, committed, reversed and available balances separately in the UI.
-- [ ] **Step 6:** Verify concurrent writers, restart recovery and exact reporting totals on PostgreSQL 17.
-- [ ] **Step 7:** Commit the task.
+- [x] **Step 1:** Add failing tests for an overpaid pledge, a gift linked to two grant awards, and a future/void/refunded payment counted as received.
+- [x] **Step 2:** Add failing tests for linked reversal releasing capacity and preserving history.
+- [x] **Step 3:** Add migration 28 with effective payment allocations and deferrable/database guard constraints that conserve each gift amount.
+- [x] **Step 4:** Apply allocations transactionally; serialize capacity checks and recheck current source status.
+- [x] **Step 5:** Show received, committed, reversed and available balances separately in the UI.
+- [x] **Step 6:** Verify concurrent writers, restart recovery and exact reporting totals on PostgreSQL 17.
+- [x] **Step 7:** Commit the task.
 
 ### Task 4: Audit completeness and tamper resistance
 

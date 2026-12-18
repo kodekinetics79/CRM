@@ -508,3 +508,16 @@ test('a correction creates a linked adjustment instead of rewriting the posted g
  assert.equal(result.gift.version,2);
  assert.ok(f.names().includes('fr-adjustment:insert'));
 });
+
+
+test('a pledge gift is capacity checked before insertion and a second pledge link would be refused',async()=>{
+ const ok=scripted(giftCreateHandlers({'fr-pledge:lock':[pledgeRow()],'fr-pledge:received':[{received_cents:'90000'}]}).handlers);
+ const repo=createFundraisingRepository({tenantPool:ok.pool,clock});
+ const result=await repo.createGift({...base,idempotencyKey:'pledge-cap',...input({pledgeId,amountCents:10000})});
+ assert.equal(result.created,true);
+ const received=ok.calls.find(call=>call.sql.includes('/*fr-pledge:received*/'));
+ assert.ok(received&&received.values[0]===tenantId&&received.values.includes(pledgeId));
+ const over=scripted(giftCreateHandlers({'fr-pledge:lock':[pledgeRow()],'fr-pledge:received':[{received_cents:'95001'}]}).handlers);
+ await assert.rejects(createFundraisingRepository({tenantPool:over.pool,clock}).createGift({...base,idempotencyKey:'pledge-over',...input({pledgeId,amountCents:5000,allocations:[{designationId:d1,amountCents:5000}]})}),CONFLICT);
+ assert.ok(!over.names().includes('fr-gift:insert'));
+});

@@ -24,8 +24,8 @@ const linkRow=(over={})=>({linkId,grantId,giftId,amountCentsAtLink:100000,curren
 // A recording fake of the grants repository: every method logs its arguments and returns a canned value.
 function fakeRepository(canned={}){
   const calls=[];
-  const names=['listGrants','getGrantDetail','createGrant','updateGrant','transitionStage','amendAward','createDocument','archiveDocument','listMilestones','getMilestone','createMilestone','updateMilestone','completeMilestone','reopenMilestone','createGiftLink','unlinkGift','listActiveGiftLinks'];
-  const defaults={getGrantDetail:{grant:grantRow(),milestones:[],documents:[],giftLinks:[],events:[],eventsTruncated:false},listActiveGiftLinks:[],listGrants:{grants:[],nextCursor:null},listMilestones:{milestones:[],nextCursor:null},getMilestone:{milestone:{milestoneId},events:[]}};
+  const names=['listGrants','getGrantDetail','createGrant','updateGrant','transitionStage','amendAward','createDocument','archiveDocument','listMilestones','getMilestone','createMilestone','updateMilestone','completeMilestone','reopenMilestone','createGiftLink','unlinkGift','listActiveGiftLinks','giftHasActiveGrantLink'];
+  const defaults={getGrantDetail:{grant:grantRow(),milestones:[],documents:[],giftLinks:[],events:[],eventsTruncated:false},listActiveGiftLinks:[],giftHasActiveGrantLink:false,listGrants:{grants:[],nextCursor:null},listMilestones:{milestones:[],nextCursor:null},getMilestone:{milestone:{milestoneId},events:[]}};
   const repository=Object.fromEntries(names.map(name=>[name,async(...args)=>{calls.push([name,...args]);const value=name in canned?canned[name]:defaults[name]??{ok:name};return typeof value==='function'?value(...args):value;}]));
   return {calls,repository};
 }
@@ -355,4 +355,11 @@ test('giftReaderFor adapts the fundraising service: it unwraps the gift and is n
   const gone=giftReaderFor({getGift:async()=>{throw new PersistenceError(PERSISTENCE_CODES.NOT_FOUND,'Gift was not found.');}});
   assert.equal(await codeOf(gone.getGift(input)),PERSISTENCE_CODES.NOT_FOUND);
   assert.equal(await giftReaderFor({getGift:async()=>({})}).getGift(input),null);
+});
+
+
+test('the same gift cannot be linked to two grant awards',async()=>{
+ const f=build({canned:{getGrantDetail:{grant:grantRow()},listActiveGiftLinks:[],giftHasActiveGrantLink:true}});
+ assert.equal(await codeOf(f.service.linkGift({...ctx('staff'),grantId,giftId})),PERSISTENCE_CODES.CONFLICT);
+ assert.equal(f.calls.some(([name])=>name==='createGiftLink'),false);
 });

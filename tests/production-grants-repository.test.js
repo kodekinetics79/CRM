@@ -62,7 +62,7 @@ test('constructor requires a tenant pool and a clock function',()=>{
  assert.throws(()=>createGrantsRepository({}),INVALID);
  assert.throws(()=>createGrantsRepository({tenantPool:{}}),INVALID);
  assert.throws(()=>createGrantsRepository({tenantPool:scripted().pool,clock:'now'}),INVALID);
- assert.deepEqual(Object.keys(createGrantsRepository({tenantPool:scripted().pool})).sort(),['amendAward','archiveDocument','completeMilestone','createDocument','createGiftLink','createGrant','createMilestone','getGrantDetail','getMilestone','getMilestoneForJob','listActiveGiftLinks','listGrants','listMilestones','reopenMilestone','transitionStage','unlinkGift','updateGrant','updateMilestone']);
+ assert.deepEqual(Object.keys(createGrantsRepository({tenantPool:scripted().pool})).sort(),['amendAward','archiveDocument','completeMilestone','createDocument','createGiftLink','createGrant','createMilestone','getGrantDetail','getMilestone','getMilestoneForJob','giftHasActiveGrantLink','listActiveGiftLinks','listGrants','listMilestones','reopenMilestone','transitionStage','unlinkGift','updateGrant','updateMilestone']);
  assert.ok(Object.isFrozen(createGrantsRepository({tenantPool:scripted().pool})));
 });
 

@@ -8,7 +8,7 @@ import {CAPABILITY_CATALOG} from '../server/production/moduleService.js';
 
 const NAME='fundraising-pack-v1';
 const VERSION=22;
-const LATEST=27;
+const LATEST=28;
 const squash=sql=>sql.replace(/\s+/g,' ').trim();
 const migration=()=>MIGRATIONS.find(entry=>entry.name===NAME);
 const statements=()=>migration().statements.map(squash);
@@ -76,15 +76,15 @@ test('the fundraising migration is version 22, history is checksum-pinned except
  assert.deepEqual(MIGRATIONS.map(entry=>entry.version),Array.from({length:LATEST},(_,index)=>index+1));
  assert.equal(MIGRATIONS[VERSION-1].name,NAME);
  assert.equal(MIGRATIONS[22].name,'grants-pack-v1');
- assert.equal(MIGRATIONS.at(-1).name,'fundraising-financial-adjustments');
+ assert.equal(MIGRATIONS.at(-1).name,'financial-cross-link-integrity');
  assert.equal(MIGRATIONS.filter(entry=>entry.name===NAME).length,1);
  assert.equal(migration().version,VERSION);
  // Migration 20 comes from another change set that may still be edited, so it is deliberately left out of the pin.
  const history=MIGRATIONS.filter(entry=>entry.version<=21&&entry.version!==20).map(entry=>entry.checksum);
  assert.equal(history.length,20);
  assert.equal(createHash('sha256').update(history.join('\n')).digest('hex'),'fdcc83485339042c7e7ea015f6bcd726fee4246e31fb047ca29f05539153b952');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,21))).pending.map(entry=>entry.version),[VERSION,23,24,25,26,LATEST],'a v21 database upgrades by applying this migration, then the grants, annual receipt and fiscal assignment migrations');
- assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,19))).pending.map(entry=>entry.version),[20,21,VERSION,23,24,25,26,LATEST]);
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,21))).pending.map(entry=>entry.version),[VERSION,23,24,25,26,27,LATEST],'a v21 database upgrades by applying this migration, then the grants, annual receipt and fiscal assignment migrations');
+ assert.deepEqual(planMigrations(recorded(MIGRATIONS.slice(0,19))).pending.map(entry=>entry.version),[20,21,VERSION,23,24,25,26,27,LATEST]);
 });
 
 test('exactly ten fundraising tables are created, in dependency order, with the contracted column names',()=>{
@@ -497,5 +497,21 @@ test('migration 27 adds an append-only adjustment ledger and a receipt source lo
   'CREATE TRIGGER fundraising_gift_adjustments_append_only BEFORE UPDATE OR DELETE',
   'CREATE FUNCTION wimblo_fundraising_issued_gift_lock()',
   'CREATE TRIGGER fundraising_issued_gift_lock BEFORE UPDATE ON fundraising_gifts'
+ ])assert.ok(sql.includes(fragment),fragment);
+});
+
+
+test('migration 28 enforces pledge gift capacity and indexes active grant gift lookup',()=>{
+ const entry=MIGRATIONS.find(item=>item.version===28);
+ assert.ok(entry,'financial cross-link migration exists');
+ assert.equal(entry.name,'financial-cross-link-integrity');
+ const sql=squash(entry.statements.join('\n'));
+ for(const fragment of [
+  'CREATE FUNCTION wimblo_pledge_linked_gift_guard()',
+  'v_received+NEW.amount_cents>v_pledge.amount_cents',
+  'A cancelled pledge cannot receive a gift',
+  'A pledge gift must match donor and currency',
+  'CREATE TRIGGER fundraising_gift_pledge_capacity BEFORE INSERT OR UPDATE OF pledge_id,amount_cents,party_id,currency,status',
+  'CREATE INDEX grant_gift_links_active_gift_lookup ON grant_gift_links(tenant_id,gift_id) WHERE unlinked_at IS NULL'
  ])assert.ok(sql.includes(fragment),fragment);
 });
