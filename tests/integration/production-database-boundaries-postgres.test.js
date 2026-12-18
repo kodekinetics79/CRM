@@ -11,6 +11,10 @@ import {
   controlPlaneRoleGrants,
   createPostgresPool,
   createPostgresRepository,
+  createPostgresObjectCatalog,
+  createPrivateObjectStore,
+  createMemoryObjectBackend,
+  resolveResidency,
   createTenantBackup,
   restoreTenantBackup,
   verifyRestore
@@ -109,7 +113,7 @@ test('bypassing migration owner upgrades populated schemas while runtime roles r
     });
 
     await fixture.owner.withAdminSession(session=>applyMigrations(session));
-    assert.equal(SCHEMA_VERSION,22);
+    assert.equal(SCHEMA_VERSION,23);
     const lifecycle=await fixture.owner.withAdminSession(session=>session.query('SELECT status,lifecycle_version FROM tenants WHERE tenant_id=$1',[closedTenant]));
     assert.deepEqual(lifecycle.rows[0],{status:'closed',lifecycle_version:2});
     const backfill=await fixture.owner.withAdminSession(session=>session.query('SELECT subject_type,party_id::text FROM crm_subjects WHERE tenant_id=$1 AND subject_id=$2',[activeTenant,partyId]));
@@ -119,7 +123,7 @@ test('bypassing migration owner upgrades populated schemas while runtime roles r
     for(const sql of controlPlaneRoleGrants(fixture.controlRole))await fixture.owner.withAdminSession(session=>session.query(sql));
     const tenantPool=fixture.makeTenantPool(),controlPool=fixture.makeControlPool();
     const certified=await certifyProductionPools({tenantPool,controlPool});
-    assert.equal(certified.schemaVersion,22);
+    assert.equal(certified.schemaVersion,23);
 
     const state=await controlPool.withAdminSession(session=>session.query('SELECT status,lifecycle_version FROM wimblo_platform.tenant_state($1)',[closedTenant]));
     assert.deepEqual(state.rows[0],{status:'closed',lifecycle_version:2});
@@ -351,4 +355,153 @@ test('tenant logical backup restores and verifies every production CRM, fundrais
  }finally{
   await Promise.all([source.cleanup(),target.cleanup()]);
  }
+});
+
+// Real PostgreSQL lifecycle authority; the in-memory provider isolates deletion ordering
+// from infrastructure. The CI verifier separately runs the same lifecycle on real S3.
+test('database retention authority rejects future app clocks and preserves provider bytes if retention is extended after a deletion request',{timeout:20_000},async()=>{
+ const fixture=await disposableDatabase({bypassRls:true});
+ try{
+  const tenantId=randomUUID();
+  await fixture.owner.withAdminSession(async session=>{
+   await applyMigrations(session);
+   for(const sql of applicationRoleGrants(fixture.tenantRole))await session.query(sql);
+   await session.query("INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'Object lifecycle verification','north-america','us-east-1','us-east-1')",[tenantId]);
+  });
+  const tenantPool=fixture.makeTenantPool();
+  const {rows:[dates]}=await tenantPool.withTenantSession(tenantId,session=>session.query("SELECT to_char(current_date-2,'YYYY-MM-DD') AS expired,to_char(current_date+2,'YYYY-MM-DD') AS retained,to_char(current_date+4,'YYYY-MM-DD') AS future"));
+  const backend=createMemoryObjectBackend(),catalog=createPostgresObjectCatalog({pool:tenantPool,tenantId});
+  const options={backend,catalog,residency:resolveResidency({databaseRegion:'us-east-1',storageRegion:'us-east-1'}),encryptionKey:'a'.repeat(64),namespace:'boundary'};
+  const store=createPrivateObjectStore(options),future=createPrivateObjectStore({...options,clock:()=>new Date(`${dates.future}T00:00:00.000Z`)});
+  const retained={tenantId,objectId:'retained-document',revision:1},expired={tenantId,objectId:'expired-document',revision:1};
+  const bytes=Buffer.from('%PDF-1.7\nSynthetic document');
+  await store.put({...retained,bytes,contentType:'application/pdf',retainUntil:dates.retained});
+  await assert.rejects(()=>future.requestDeletion(retained),error=>error.code===PERSISTENCE_CODES.INVALID&&error.detail?.pgCode==='23514'&&/inside its retention window/.test(error.message));
+  assert.equal((await store.describe(retained)).state,'active');
+  assert.deepEqual((await store.get(retained)).bytes,bytes);
+
+  await store.put({...expired,bytes,contentType:'application/pdf',retainUntil:dates.expired});
+  await store.requestDeletion(expired);
+  await store.setRetention(expired,dates.retained);
+  await assert.rejects(()=>future.confirmDeletion(expired),/retention window|retained until/);
+  assert.equal((await store.describe(expired)).state,'deletion_requested');
+  assert.deepEqual((await store.get(expired)).bytes,bytes,'refused deletion must retain the provider bytes');
+
+  // A hold transaction winning the row lock before confirmation must prevent removal,
+  // even if the application describe observed the earlier unheld snapshot.
+  const held={tenantId,objectId:'concurrent-hold',revision:1};
+  await store.put({...held,bytes,contentType:'application/pdf',retainUntil:dates.expired});
+  await store.requestDeletion(held);
+  let holdReady,releaseHold,claimReady;
+  const locked=new Promise(resolve=>{holdReady=resolve;}),holdGate=new Promise(resolve=>{releaseHold=resolve;}),claiming=new Promise(resolve=>{claimReady=resolve;});
+  const holdTransaction=tenantPool.withTransaction(tenantId,async session=>{
+   await session.query("SELECT state FROM wimblo_platform.object_lifecycle_update($1,$2,1,NULL,NULL,true,NULL,NULL)",[tenantId,held.objectId]);
+   holdReady();await holdGate;
+  });
+  holdTransaction.catch(()=>{});
+  let confirmation;
+  try{
+   await Promise.race([locked,holdTransaction.then(()=>{throw new Error('Hold transaction ended before claiming its lock');})]);
+   const contender=createPrivateObjectStore({...options,catalog:{...catalog,update(ref,patch){if(patch.state==='deletion_confirming')claimReady();return catalog.update(ref,patch);}}});
+   confirmation=contender.confirmDeletion(held);confirmation.catch(()=>{});
+   await Promise.race([claiming,confirmation.then(()=>{throw new Error('Confirmation completed before the protection lock');})]);
+  }finally{releaseHold();await holdTransaction;}
+  await assert.rejects(confirmation,/legal hold/);
+  assert.equal((await store.describe(held)).legalHold,true);
+  assert.deepEqual((await store.get(held)).bytes,bytes,'the winning legal hold preserved provider bytes');
+ }finally{await fixture.cleanup();}
+});
+
+test('provider deletion has a durable exclusive protection fence and exact retry after ambiguous removal and finalization failure',{timeout:20_000},async()=>{
+ const fixture=await disposableDatabase({bypassRls:true});
+ let releaseRemoval,pending,target;
+ try{
+  const tenantId=randomUUID();
+  await fixture.owner.withAdminSession(async session=>{
+   await applyMigrations(session);
+   for(const sql of applicationRoleGrants(fixture.tenantRole))await session.query(sql);
+   await session.query("INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'Object deletion race','north-america','us-east-1','us-east-1')",[tenantId]);
+  });
+  const tenantPool=fixture.makeTenantPool();
+  const {rows:[dates]}=await tenantPool.withTenantSession(tenantId,session=>session.query("SELECT to_char(current_date-2,'YYYY-MM-DD') AS expired,to_char(current_date+2,'YYYY-MM-DD') AS retained"));
+  const memory=createMemoryObjectBackend(),catalog=createPostgresObjectCatalog({pool:tenantPool,tenantId});
+  let enteredRemoval;const entered=new Promise(resolve=>{enteredRemoval=resolve;});
+  const gate=new Promise(resolve=>{releaseRemoval=resolve;});
+  const removals=[];
+  const backend={...memory,async remove(key,version){
+   removals.push([key,version]);
+   if(removals.length===1){enteredRemoval();await gate;await memory.remove(key,version);throw new Error('simulated ambiguous provider completion');}
+   return memory.remove(key,version);
+  }};
+  let failFinalization=true;
+  const retryCatalog={...catalog,async update(ref,patch){
+   if(patch.state==='deleted'&&failFinalization){failFinalization=false;throw new Error('simulated database finalization outage');}
+   return catalog.update(ref,patch);
+  }};
+  const options={backend,catalog:retryCatalog,residency:resolveResidency({databaseRegion:'us-east-1',storageRegion:'us-east-1'}),encryptionKey:'a'.repeat(64),namespace:'boundary'};
+  const store=createPrivateObjectStore(options),competitor=createPrivateObjectStore({...options,catalog});
+  const ref={tenantId,objectId:'race-document',revision:1};
+  const bytes=Buffer.from('%PDF-1.7\nSynthetic document');
+  const object=await store.put({...ref,bytes,contentType:'application/pdf',retainUntil:dates.expired});
+  await store.requestDeletion(ref);
+  await assert.rejects(()=>catalog.update(ref,{state:'deleted',deletedAt:new Date().toISOString()}),/Illegal object state transition/);
+  pending=store.confirmDeletion(ref);pending.catch(()=>{});
+  await Promise.race([entered,pending.then(()=>{throw new Error('Confirmation completed without calling the provider');})]);
+  assert.equal((await competitor.describe(ref)).state,'deletion_confirming');
+  await assert.rejects(()=>competitor.setLegalHold(ref,true),/confirming|confirmation/);
+  await assert.rejects(()=>competitor.setRetention(ref,dates.retained),/confirming|confirmation/);
+  await assert.rejects(()=>tenantPool.withTenantSession(tenantId,session=>session.query("UPDATE object_metadata SET provider_version='changed' WHERE object_id=$1",[ref.objectId])),/confirming|confirmation/);
+  await assert.rejects(()=>competitor.get(ref),/confirming|confirmation/);
+  releaseRemoval();
+  await assert.rejects(pending,error=>error.code===PERSISTENCE_CODES.UNAVAILABLE);
+  assert.equal((await competitor.describe(ref)).state,'deletion_confirming');
+  assert.equal(memory.size(),0,'provider removal may already have succeeded');
+  // A logical recovery retains the pending custody state and exact reference, but is not an authorization
+  // to activate a provider or automatically repeat an external operation.
+  target=await disposableDatabase({bypassRls:true});
+  await target.owner.withAdminSession(async session=>{
+   await applyMigrations(session);
+   for(const sql of applicationRoleGrants(target.tenantRole))await session.query(sql);
+   await session.query("INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'Recovered deletion confirmation','north-america','us-east-1','us-east-1')",[tenantId]);
+  });
+  const sourceRepository=await createPostgresRepository({pool:tenantPool,tenantId});
+  const backup=await createTenantBackup({repository:sourceRepository,encryptionKey:'d'.repeat(64)});
+  assert.equal(backup.manifest.digest.tenantData.object_metadata.count,1);
+  const restoredPool=target.makeTenantPool();
+  const restored=await restoreTenantBackup({archive:backup.archive,encryptionKey:'d'.repeat(64),expectedTenantId:tenantId,closeTarget:false,createTargetRepository:()=>createPostgresRepository({pool:restoredPool,tenantId})});
+  try{
+   assert.equal((await verifyRestore({restored:restored.repository,manifest:backup.manifest})).verified,true);
+   const recoveredStore=createPrivateObjectStore({...options,catalog:createPostgresObjectCatalog({pool:restoredPool,tenantId})});
+   assert.deepEqual(await recoveredStore.describe(ref),await store.describe(ref),'the unresolved deletion claim is restored exactly');
+   await assert.rejects(()=>recoveredStore.get(ref),/confirmation/);
+   await assert.rejects(()=>recoveredStore.setLegalHold(ref,true),/confirmation/);
+   assert.equal(removals.length,1,'logical recovery does not automatically invoke the provider');
+  }finally{await restored.repository.close();}
+  await assert.rejects(()=>store.confirmDeletion(ref),/simulated database finalization outage/);
+  assert.equal((await competitor.describe(ref)).state,'deletion_confirming');
+  const deleted=await store.confirmDeletion(ref);
+  assert.equal(deleted.state,'deleted');assert.ok(deleted.deletedAt);
+  assert.deepEqual(removals,Array.from({length:3},()=>[object.objectKey,object.providerVersion]),'every attempt targets exactly the originally claimed provider key and version');
+  assert.deepEqual(await competitor.confirmDeletion(ref),deleted,'terminal replay returns the existing receipt without another provider operation');
+  assert.equal(removals.length,3);
+ }finally{releaseRemoval?.();if(pending)await pending.catch(()=>{});await Promise.all([fixture.cleanup(),target?.cleanup()]);}
+});
+
+test('migration 23 expands a populated version 22 catalogue without changing existing object custody rows',async()=>{
+ const fixture=await disposableDatabase({bypassRls:true});
+ try{
+  const tenantId=randomUUID();
+  await fixture.owner.withAdminSession(async session=>{
+   await applyMigrations(session,{list:MIGRATIONS.slice(0,22)});
+   await session.query("INSERT INTO tenants(tenant_id,name,residency_profile,database_region,storage_region) VALUES($1,'Object lifecycle upgrade','north-america','us-east-1','us-east-1')",[tenantId]);
+   await session.query(`INSERT INTO object_metadata(tenant_id,object_id,revision,object_key,provider,bucket,namespace,region,residency_profile,custody,content_type,size_bytes,sha256,ciphertext_sha256,encryption_algorithm,encryption_key_id,state,provider_version,legal_hold,retain_until,deleted_at)
+    SELECT $1,state,1,'key/'||state,'memory','private','fixture','us-east-1','us-ca','application-managed-key','application/pdf',5,$2,$2,'AES-256-GCM','fixture',state,'version-'||state,state='active',CASE WHEN state='active' THEN current_date+2 ELSE current_date-2 END,CASE WHEN state='deleted' THEN now() ELSE NULL END
+    FROM unnest(ARRAY['staged','active','deletion_requested','deleted']) AS state`,[tenantId,'a'.repeat(64)]);
+  });
+  const snapshot=()=>fixture.owner.withAdminSession(session=>session.query('SELECT to_jsonb(o) AS row FROM object_metadata o ORDER BY object_id')).then(result=>result.rows);
+  const before=await snapshot();
+  const result=await fixture.owner.withAdminSession(session=>applyMigrations(session,{list:MIGRATIONS.slice(0,23)}));
+  assert.deepEqual(result.applied.map(entry=>entry.version),[23]);
+  assert.deepEqual(await snapshot(),before,'migration preserves every existing metadata field and lifecycle state');
+ }finally{await fixture.cleanup();}
 });

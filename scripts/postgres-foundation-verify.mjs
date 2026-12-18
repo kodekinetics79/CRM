@@ -105,9 +105,9 @@ async function main(){
   const controlPool=createPostgresPool({connectionString:databaseUrl(database,controlRole,controlPassword),max:2,applicationName:'wimblo-foundation-control'});
   pools.push(owner,tenantPool,controlPool);
 
-  await runStep('explicit migrations apply versions 1 through 22 with a non-superuser BYPASSRLS owner',async()=>{
+  await runStep('explicit migrations apply versions 1 through 23 with a non-superuser BYPASSRLS owner',async()=>{
     const result=await owner.withAdminSession(session=>applyMigrations(session));
-    assert(result.currentVersion===22&&SCHEMA_VERSION===22,'schema did not reach version 22');
+    assert(result.currentVersion===23&&SCHEMA_VERSION===23,'schema did not reach version 23');
     assert(result.applied.map(entry=>entry.version).join(',')===MIGRATIONS.map(entry=>entry.version).join(','),'migration order differs');
     for(const sql of applicationRoleGrants(tenantRole))await owner.withAdminSession(session=>session.query(sql));
     for(const sql of controlPlaneRoleGrants(controlRole))await owner.withAdminSession(session=>session.query(sql));
@@ -464,7 +464,13 @@ async function main(){
     await expectFailure(()=>call(tenantA,held,{state:'deletion_requested'}),PERSISTENCE_CODES.INVALID,'deletion inside the retention window after the hold is released');
     assert((await call(tenantA,held,{retain:'2100-01-01'})).rows[0].retain_until==='2100-01-01','retention extends');
     assert((await call(tenantA,plain,{state:'deletion_requested'})).rows[0].state==='deletion_requested','active to deletion_requested');
-    const done=await call(tenantA,plain,{state:'deleted',deletedAt:new Date().toISOString()});assert(done.rows[0].state==='deleted'&&done.rows[0].deleted_at,'deletion_requested to deleted');
+    await expectFailure(()=>call(tenantA,plain,{state:'deleted',deletedAt:new Date().toISOString()}),PERSISTENCE_CODES.INVALID,'skipping confirmation fence');
+    assert((await call(tenantA,plain,{state:'deletion_confirming'})).rows[0].state==='deletion_confirming','durable deletion claim');
+    await expectFailure(()=>call(tenantA,plain,{hold:true}),PERSISTENCE_CODES.INVALID,'hold during irreversible confirmation');
+    await expectFailure(()=>call(tenantA,plain,{retain:'2100-01-01'}),PERSISTENCE_CODES.INVALID,'retention during irreversible confirmation');
+    assert((await call(tenantA,plain,{state:'deletion_confirming'})).rows[0].state==='deletion_confirming','exact claim replay');
+    const done=await call(tenantA,plain,{state:'deleted',deletedAt:new Date().toISOString()});assert(done.rows[0].state==='deleted'&&done.rows[0].deleted_at,'deletion_confirming to deleted');
+    const replay=await call(tenantA,plain,{state:'deleted',deletedAt:new Date().toISOString()});assert(String(replay.rows[0].deleted_at)===String(done.rows[0].deleted_at),'timestamp immutable on replay');
     await expectFailure(()=>call(tenantA,plain,{hold:true}),PERSISTENCE_CODES.INVALID,'any change after deletion');
     assert((await call(tenantA,`missing-${randomUUID()}`,{hold:true})).rowCount===0,'unknown revision returns no row');
     return 'tenant-scope=enforced, shorten/held-delete/illegal-transition/post-delete=refused, legal transitions=allowed';

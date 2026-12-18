@@ -1447,6 +1447,77 @@ export const MIGRATIONS=Object.freeze([
   `ALTER TABLE crm_saved_reports RENAME CONSTRAINT crm_saved_reports_dataset_expand_check TO crm_saved_reports_dataset_check`,
   // No membership pack exists, so a nonprofit could never enable fundraising. Packs already enabled are unaffected.
   `UPDATE wimblo_platform.module_catalog SET dependencies = '["core"]'::jsonb, updated_at = now() WHERE module_key = 'fundraising'`
+ ]),
+ // Migration 23: durably claim an irreversibly confirmed object deletion before touching provider bytes.
+ // The prior state remains in the ledger. A provider or commit failure leaves deletion_confirming for exact retry;
+ // hold/retention must be resolved before the claim, and cannot be silently accepted once custody may be lost.
+ migration(23,'object-deletion-durable-confirmation',[
+  `ALTER TABLE object_metadata ADD CONSTRAINT object_metadata_state_lifecycle_check CHECK (state IN ('staged','active','deletion_requested','deletion_confirming','deleted')) NOT VALID`,
+  `ALTER TABLE object_metadata VALIDATE CONSTRAINT object_metadata_state_lifecycle_check`,
+  `ALTER TABLE object_metadata DROP CONSTRAINT object_metadata_state_check`,
+  `CREATE OR REPLACE FUNCTION wimblo_platform.object_lifecycle_update(requested_tenant uuid,p_object_id text,p_revision integer,p_state text,p_provider_version text,p_legal_hold boolean,p_retain_until date,p_deleted_at timestamptz) RETURNS SETOF public.object_metadata
+   LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public SET TimeZone = 'UTC' AS $fn$
+   DECLARE r public.object_metadata%ROWTYPE;
+   BEGIN
+    IF requested_tenant IS DISTINCT FROM public.wimblo_current_tenant() THEN
+     RAISE EXCEPTION 'Tenant scope was missing or refused' USING ERRCODE = '42501';
+    END IF;
+    SELECT * INTO r FROM public.object_metadata WHERE tenant_id = requested_tenant AND object_id = p_object_id AND revision = p_revision FOR UPDATE;
+    IF NOT FOUND THEN RETURN; END IF;
+    IF r.state = 'deleted' THEN
+     IF p_state IN ('deletion_confirming','deleted') AND p_provider_version IS NULL AND p_legal_hold IS NULL AND p_retain_until IS NULL THEN
+      RETURN NEXT r; RETURN;
+     END IF;
+     RAISE EXCEPTION 'A deleted revision cannot change' USING ERRCODE = '23514';
+    END IF;
+    IF r.state = 'deletion_confirming' AND (p_state IS NULL OR p_state NOT IN ('deletion_confirming','deleted') OR p_provider_version IS NOT NULL OR p_legal_hold IS NOT NULL OR p_retain_until IS NOT NULL) THEN
+     RAISE EXCEPTION 'Deletion confirmation is in progress; object metadata and protection cannot change' USING ERRCODE = '23514';
+    END IF;
+    IF p_state IN ('deletion_confirming','deleted') AND (p_provider_version IS NOT NULL OR p_legal_hold IS NOT NULL OR p_retain_until IS NOT NULL) THEN
+     RAISE EXCEPTION 'Deletion confirmation cannot change object metadata or protection' USING ERRCODE = '23514';
+    END IF;
+    IF p_retain_until IS NOT NULL AND r.retain_until IS NOT NULL AND p_retain_until < r.retain_until THEN
+     RAISE EXCEPTION 'Retention can be extended but not shortened' USING ERRCODE = '23514';
+    END IF;
+    IF p_state IS NOT NULL AND p_state <> r.state THEN
+     IF NOT ((r.state = 'staged' AND p_state = 'active') OR (r.state = 'active' AND p_state = 'deletion_requested') OR (r.state = 'deletion_requested' AND p_state = 'deletion_confirming') OR (r.state = 'deletion_confirming' AND p_state = 'deleted')) THEN
+      RAISE EXCEPTION 'Illegal object state transition % to %', r.state, p_state USING ERRCODE = '23514';
+     END IF;
+     IF p_state IN ('deletion_requested','deletion_confirming','deleted') AND (r.legal_hold OR p_legal_hold IS TRUE OR r.retain_until > current_date OR p_retain_until > current_date) THEN
+      RAISE EXCEPTION 'A revision under legal hold or inside its retention window cannot be deleted' USING ERRCODE = '23514';
+     END IF;
+    END IF;
+    IF r.state = 'deletion_confirming' AND p_state = r.state THEN RETURN NEXT r; RETURN; END IF;
+    IF p_deleted_at IS NOT NULL AND p_state IS DISTINCT FROM 'deleted' THEN
+     RAISE EXCEPTION 'Only a confirmed deletion can record a deletion timestamp' USING ERRCODE = '23514';
+    END IF;
+    RETURN QUERY UPDATE public.object_metadata o SET
+      state = COALESCE(p_state, o.state),
+      state_changed_at = CASE WHEN p_state IS NOT NULL AND p_state <> o.state THEN now() ELSE o.state_changed_at END,
+      provider_version = COALESCE(p_provider_version, o.provider_version),
+      legal_hold = COALESCE(p_legal_hold, o.legal_hold),
+      retain_until = COALESCE(p_retain_until, o.retain_until),
+      deleted_at = CASE WHEN p_state = 'deleted' THEN now() ELSE o.deleted_at END
+     WHERE o.tenant_id = requested_tenant AND o.object_id = p_object_id AND o.revision = p_revision RETURNING o.*;
+   END
+   $fn$`,
+  `REVOKE ALL ON FUNCTION wimblo_platform.object_lifecycle_update(uuid,text,integer,text,text,boolean,date,timestamptz) FROM PUBLIC`,
+  // Tenant bookkeeping fields were previously writable directly. Freeze the exact provider reference and tombstone
+  // even on a direct UPDATE while a deletion is confirming, so retries cannot target different bytes.
+  `CREATE FUNCTION public.wimblo_object_deletion_fence() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $fn$
+   BEGIN
+    IF OLD.state = 'deleted' AND NEW IS DISTINCT FROM OLD THEN
+     RAISE EXCEPTION 'A deleted revision cannot change' USING ERRCODE = '23514';
+    END IF;
+    IF OLD.state = 'deletion_confirming' AND NEW IS DISTINCT FROM OLD AND NOT (NEW.state = 'deleted' AND
+      (to_jsonb(NEW) - ARRAY['state','state_changed_at','deleted_at']) = (to_jsonb(OLD) - ARRAY['state','state_changed_at','deleted_at'])) THEN
+     RAISE EXCEPTION 'Deletion confirmation is in progress; object metadata and protection cannot change' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+   END
+   $fn$`,
+  `REVOKE ALL ON FUNCTION public.wimblo_object_deletion_fence() FROM PUBLIC`,
+  `CREATE TRIGGER object_deletion_confirmation_fence BEFORE UPDATE ON object_metadata FOR EACH ROW EXECUTE FUNCTION public.wimblo_object_deletion_fence()`
  ])
 ]);
 
