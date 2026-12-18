@@ -212,12 +212,13 @@ test('exports include admin-only rows for owner and admin and are refused for ev
   };
   for(const role of ['owner','admin']){
     const exported=await exportAs(role);
-    assert.match(exported.result.csv,/M5 admin only/);assert.doesNotMatch(exported.result.csv,/B-ONLY/);
+    assert.match(exported.csv,/M5 admin only/);assert.doesNotMatch(exported.csv,/B-ONLY/);
     const {rows}=await fixture.tenantPool.withTenantSession(tenantA,session=>session.query(
-      `SELECT actor_identity_id,action,target_type,target_id,transaction_key,details
-       FROM wimblo_platform.sensitive_audit WHERE tenant_id=$1 AND audit_id=$2`,[tenantA,exported.audit.audit_id]));
-    assert.deepEqual(rows,[{actor_identity_id:exportActors[role],action:'export.report.generated',target_type:'report_dataset',target_id:'grant_milestones',transaction_key:exported.audit.transaction_key,details:{dataset:definition.dataset,columns:definition.columns}}]);
-    const hidden=await fixture.tenantPool.withTenantSession(tenantB,session=>session.query('SELECT audit_id FROM wimblo_platform.sensitive_audit WHERE audit_id=$1',[exported.audit.audit_id]));
+      `SELECT audit_id,actor_identity_id,action,target_type,target_id,transaction_key,details
+       FROM wimblo_platform.sensitive_audit WHERE tenant_id=$1 AND actor_identity_id=$2 AND action='export.report.generated' AND target_id='grant_milestones'`,[tenantA,exportActors[role]]));
+    assert.equal(rows.length,1);assert.match(rows[0].transaction_key,/^[a-f0-9-]{36}$/);
+    assert.deepEqual(rows,[{audit_id:rows[0].audit_id,actor_identity_id:exportActors[role],action:'export.report.generated',target_type:'report_dataset',target_id:'grant_milestones',transaction_key:rows[0].transaction_key,details:{dataset:definition.dataset,columns:definition.columns}}]);
+    const hidden=await fixture.tenantPool.withTenantSession(tenantB,session=>session.query('SELECT audit_id FROM wimblo_platform.sensitive_audit WHERE audit_id=$1',[rows[0].audit_id]));
     assert.equal(hidden.rowCount,0,'export audit is isolated from the other tenant');
   }
   for(const role of ['staff','viewer'])await assert.rejects(()=>exportAs(role),/export role/i);

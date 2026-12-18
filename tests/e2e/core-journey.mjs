@@ -7,8 +7,10 @@ import {createProductionHarness} from './production-harness.mjs';
 const viewports=[{name:'desktop',width:1440,height:900},{name:'mobile',width:390,height:844}];
 const excluded=['sales','fundraising','grants','marketing','volunteer','other capability packs'];
 const responseFor=(page,path,method)=>page.waitForResponse(response=>new URL(response.url()).pathname===path&&response.request().method()===method);
+export {responseFor,noOverflow,login,openPeople,logout};
 async function noOverflow(page){
- assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),`Horizontal overflow at ${page.viewportSize().width}px`);
+ const overflow=await page.evaluate(()=>({width:document.documentElement.scrollWidth,viewport:innerWidth,items:[...document.querySelectorAll('main *')].map(element=>({tag:element.tagName,class:element.className,right:Math.round(element.getBoundingClientRect().right),width:Math.round(element.getBoundingClientRect().width)})).filter(item=>item.right>innerWidth+1).slice(0,8)}));
+ assert.ok(overflow.width<=page.viewportSize().width&&overflow.viewport<=page.viewportSize().width,`Horizontal overflow at ${page.viewportSize().width}px: ${JSON.stringify(overflow)}`);
 }
 async function relationshipLayout(page){
  const original=page.viewportSize(),measurements=[];

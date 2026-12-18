@@ -46,6 +46,27 @@ The main-release candidate includes the reviewed schema report, compact project 
 
 This checkpoint does not complete the plan. Marketing and Volunteer remain unfinished in the shared checkout; Events, Membership/Service and Payments/Intelligence remain in their existing worktrees. They are excluded from this candidate and remain unavailable. Full browser acceptance for Sales, Fundraising and Grants, complete sensitive-action audit coverage, provider acceptance and live production verification are still outstanding. Keep those tasks open; passing core journeys and local recovery checks do not close them.
 
+### Sequential completion and senior review
+
+Continue in dependency order: Core, Sales, Fundraising, Grants, Events, Volunteer, Marketing, Membership, Service, Payments, Intelligence. Use parallel workers within the active module with disjoint ownership, one integrating owner and an independent senior supervisor. Follow the compact [delivery protocol](../../../.agents/skills/wimblo-efficient-delivery/SKILL.md). Preserve existing implementation and unfinished worktrees; reconcile migrations and shared wiring before promotion.
+
+The initial Core follow-up adds saved-report reopening, exact saved sort preservation, import validation/confirmed-result feedback, and repairs misleading history/save states. Expanded browser evidence must cover relationship work, reports/imports/exports and tenant/session boundaries independently of the baseline creation journey. Test-generated records stay in disposable local PostgreSQL.
+
+The supervisor's section 4.1 review identified these remaining scope items; they are not completed by the initial follow-up:
+
+- [ ] Typed party-to-party relationship UI; transactional duplicate review/merge with retained lineage.
+- [ ] Private document upload, revisions, authorized downloads, access scope and retention UI.
+- [ ] Complete task editing/reassignment/due dates/reminders and scheduled report preparation.
+- [ ] Configurable CSV column mapping; current source-key mapping uses a fixed people template.
+- [ ] Custom fields, tags, lists, saved record views and reviewed bulk actions.
+- [ ] User/access administration, teams, configurable permissions, enrollment/recovery and lifecycle browser coverage.
+- [ ] General audit viewer, workspace settings, branding and locale/currency/time-zone editing and use.
+- [ ] Tenant API credentials and webhook lifecycle, signing, replay and delivery controls.
+- [ ] Reconcile Sales-owned pipeline configuration/forecast, catalog/proposal/commitment and enabled transaction requirements with universal Core scope.
+- [ ] Verify each complete module at its deployed revision and record provider/customer acceptance separately.
+
+Catalog availability, local checks, CI, main publication, deployment and customer acceptance are separate states. Do not turn this checklist into an inferred completion percentage or close missing workflows from a narrow passing test.
+
 ### Task 1: Fiscal attribution and reassignment history
 
 **Files:**

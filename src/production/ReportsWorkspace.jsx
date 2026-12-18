@@ -139,7 +139,8 @@ export default function ReportsWorkspace({client,modules=[],role='viewer',initia
   const [dashboard,setDashboard]=useState(initialDashboard),[dashboardFor,setDashboardFor]=useState(initialDashboard?dataset:null),[dashboardFailed,setDashboardFailed]=useState(''),
     [error,setError]=useState(''),[preview,setPreview]=useState(null),[buildErrors,setBuildErrors]=useState(null),[reconciliation,setReconciliation]=useState(null),
     [reconciliationReason,setReconciliationReason]=useState(''),[importPreview,setImportPreview]=useState(null),[fileName,setFileName]=useState(''),[reportName,setReportName]=useState(''),
-    [saved,setSaved]=useState(''),review=useRef(null),previewRun=useRef(0);
+    [saved,setSaved]=useState(''),[savedReports,setSavedReports]=useState({status:'loading',reports:[]}),
+    [importSaved,setImportSaved]=useState(''),[importBusy,setImportBusy]=useState(false),review=useRef(null),fileInput=useRef(null),previewRun=useRef(0);
   async function load(signal){
     setError('');
     try{
@@ -147,9 +148,21 @@ export default function ReportsWorkspace({client,modules=[],role='viewer',initia
       setDashboard(result.dashboard);setDashboardFor(dataset);setDashboardFailed('');
     }catch(e){if(e.name!=='AbortError'){setError(e.message);setDashboardFailed(dataset);}}
   }
+  async function loadSavedReports(signal){
+    setSavedReports(current=>({...current,status:'loading'}));
+    try{const result=await client.request('/crm/reports?limit=100',{signal});if(!signal?.aborted)setSavedReports({status:'ready',reports:result.reports||[],hasMore:Boolean(result.hasMore)});}
+    catch(e){if(e.name!=='AbortError')setSavedReports({status:'error',reports:[],message:e.message});}
+  }
+  useEffect(()=>{const controller=new AbortController();loadSavedReports(controller.signal);return()=>controller.abort();},[client]);
+  function openSavedReport(report){
+    const definition=report.definition;
+    if(!options.some(item=>item.dataset===definition?.dataset)||definition.dateRange){setError('This saved definition cannot be opened in this report builder.');return;}
+    previewRun.current++;setPicked(definition.dataset);setBuilder({dataset:definition.dataset,columns:[...definition.columns],...(definition.sort?{sort:{...definition.sort}}:{}),filters:(definition.filters||[]).map(filter=>({...filter,value:String(filter.value)}))});
+    setReportName(report.name);setPreview(null);setBuildErrors(null);setError('');setSaved('');
+  }
   // The dashboard belongs to one dataset; a seeded dashboard is only trusted for the dataset it was seeded for.
   useEffect(()=>{if(dashboardFor===dataset)return undefined;const controller=new AbortController();load(controller.signal);return()=>controller.abort();},[client,dataset]);
-  const pulse=dashboardFor===dataset?'ready':dashboardFailed===dataset?'error':'loading',key=JSON.stringify([dataset,columns,filters]);
+  const pulse=dashboardFor===dataset?'ready':dashboardFailed===dataset?'error':'loading',key=JSON.stringify([dataset,columns,filters,builder.sort]);
   const update=next=>setBuilder({...builder,...next});
   function chooseDataset(event){
     const next=event.target.value;
@@ -167,7 +180,7 @@ export default function ReportsWorkspace({client,modules=[],role='viewer',initia
     if(at!==index)return filter;
     return change.field&&change.field!==filter.field?{field:change.field,operator:'eq',value:''}:{...filter,...change};
   })});
-  function definition(){const built=buildReportDefinition({dataset,columns,filters});setBuildErrors(built.ok?null:built.errors);return built.ok?built.definition:null;}
+  function definition(){const built=buildReportDefinition({dataset,columns,filters});setBuildErrors(built.ok?null:built.errors);return built.ok?{...built.definition,...(builder.sort?{sort:{...builder.sort}}:{})}:null;}
   async function runPreview(event){
     event?.preventDefault?.();
     const body=definition();
@@ -179,16 +192,26 @@ export default function ReportsWorkspace({client,modules=[],role='viewer',initia
       if(run===previewRun.current)setPreview({key,status:'ready',columns:body.columns,rows:result.rows||[],truncated:Boolean(result.truncated)});
     }catch(e){if(run===previewRun.current&&e?.name!=='AbortError')setPreview({key,status:'error',message:e.message});}
   }
-  async function selectFile(event){const file=event.target.files?.[0];if(!file)return;review.current=createImportReview(file.name,await file.text());setFileName(file.name);setImportPreview(null);setReconciliation(null);setReconciliationReason('');setError('');}
+  async function selectFile(event){const file=event.target.files?.[0];if(!file)return;review.current=createImportReview(file.name,await file.text());setFileName(file.name);setImportSaved('');setImportPreview(null);setReconciliation(null);setReconciliationReason('');setError('');}
   async function reviewImportConflict(){if(!review.current)return null;const result=await client.request('/crm/imports/mappings/review',{method:'POST',body:review.current.source,headers:{'Content-Type':'text/csv','X-Source-System':'wimblo-ui'}}),conflict=result.conflicts?.[0]||null;setReconciliation(conflict);return conflict;}
   async function previewImport(){if(!review.current)return;setError('');setReconciliation(null);try{const result=await client.request('/crm/imports/preview',{method:'POST',body:review.current.source,headers:{'Content-Type':'text/csv','Idempotency-Key':review.current.idempotencyKey,'X-Source-System':'wimblo-ui'}});setImportPreview(result.batch);}catch(e){if(e.status===409){try{const conflict=await reviewImportConflict();setError(conflict?'The import target changed after its last mapping. Review the exact saved target before continuing.':'The import preview is stale, but no reviewable mapping conflict was found.');}catch(reviewError){setError(reviewError.message);}}else setError(e.message);}}
   async function reconcileImport(){if(!reconciliation||reconciliationReason.trim().length<10)return;setError('');try{await client.request('/crm/imports/mappings/reconcile',{method:'POST',body:{reviewedToken:reconciliation.reviewedToken,reason:reconciliationReason.trim()}});setReconciliation(null);setReconciliationReason('');await previewImport();}catch(e){setError(e.status===409?'This reconciliation review is stale. Review the import conflict again.':e.message);}}
-  async function commitImport(){if(!importPreview||!review.current)return;try{await client.request(`/crm/imports/${importPreview.batchId}/commit`,{method:'POST',body:review.current.source,headers:{'Content-Type':'text/csv','Idempotency-Key':review.current.idempotencyKey,'X-Source-System':'wimblo-ui','If-Match':String(importPreview.version),'X-Source-SHA256':importPreview.sourceSha256}});review.current=null;setFileName('');setImportPreview(null);}catch(e){setError(e.status===409?'The import preview is stale. Preview the exact file again.':e.message);}}
+  async function commitImport(){
+    if(!canImport||!importPreview||importPreview.invalidCount||!review.current||importBusy)return;
+    setError('');setImportSaved('');setImportBusy(true);
+    try{
+      const {batch}=await client.request(`/crm/imports/${importPreview.batchId}/commit`,{method:'POST',body:review.current.source,headers:{'Content-Type':'text/csv','Idempotency-Key':review.current.idempotencyKey,'X-Source-System':'wimblo-ui','If-Match':String(importPreview.version),'X-Source-SHA256':importPreview.sourceSha256}});
+      if(batch?.status!=='committed')throw new Error('The server did not confirm the import. Preview the file again.');
+      review.current=null;setFileName('');setImportPreview(null);if(fileInput.current)fileInput.current.value='';
+      setImportSaved(`Import committed: ${batch.insertedCount} new, ${batch.updatedCount} updated, ${batch.unchangedCount} unchanged.`);await load();
+    }catch(e){setError(e.status===409?'The import preview is stale. Preview the exact file again.':e.message);}
+    finally{setImportBusy(false);}
+  }
   async function saveReport(event){
     event.preventDefault();setError('');setSaved('');
     const body=definition();
     if(!body)return;
-    try{await client.request('/crm/reports',{method:'POST',body:{name:reportName,definition:body}});setSaved('Report definition saved.');}catch(e){setError(e.message);}
+    try{await client.request('/crm/reports',{method:'POST',body:{name:reportName,definition:body}});setSaved('Report definition saved.');await loadSavedReports();}catch(e){setError(e.message);}
   }
   async function exportCsv(){
     const body=definition();
@@ -211,6 +234,7 @@ export default function ReportsWorkspace({client,modules=[],role='viewer',initia
         {options.length>1?<div className="report-field"><label htmlFor="report-dataset">Dataset</label>
           <select id="report-dataset" name="dataset" value={dataset} onChange={chooseDataset}>
             {options.map(item=><option key={item.dataset} value={item.dataset}>{item.label}</option>)}</select></div>:null}
+        {builder.sort?<p className="report-hint">Saved sort: {spec.fields[builder.sort.field]?.label??builder.sort.field}, {builder.sort.direction==='desc'?'descending':'ascending'}.</p>:null}
         <fieldset className="report-columns" aria-describedby={buildErrors?.columns?'report-columns-error':undefined}><legend>Columns</legend>
           {Object.entries(spec.fields).map(([name,field])=><label key={name} className="report-check">
             <input type="checkbox" name={`column-${name}`} checked={columns.includes(name)} onChange={()=>toggleColumn(name)}/> {isMoney(spec,name)?filterFieldLabel(spec,name):field.label}</label>)}
@@ -230,10 +254,18 @@ export default function ReportsWorkspace({client,modules=[],role='viewer',initia
       <form aria-label="Save report definition" onSubmit={saveReport}><h2>Save this report</h2>
         <label>Report name<input required name="reportName" maxLength="200" disabled={!canSave} value={reportName} onChange={event=>setReportName(event.target.value)}/></label>
         <button disabled={!canSave}>Save report</button></form>
+      <article aria-label="Saved reports"><h2>Saved reports</h2>
+        {savedReports.status==='loading'?<p role="status">Loading saved reports…</p>:savedReports.status==='error'?<><p role="alert">{savedReports.message}</p><button onClick={()=>loadSavedReports()}>Retry saved reports</button></>
+          :savedReports.reports.length?<ul>{savedReports.reports.map(report=><li key={report.reportId}><button onClick={()=>openSavedReport(report)}>{report.name}</button></li>)}</ul>:<p>No saved reports yet.</p>}
+        {savedReports.status==='ready'&&savedReports.hasMore?<p role="status">Only the 100 most recently updated reports are shown.</p>:null}
+      </article>
       <article className="import-card"><h2>Preview people import</h2><p>The exact file stays in this browser only until you commit or leave.</p>
-        <label>CSV file<input type="file" accept="text/csv,.csv" disabled={!canImport} onChange={selectFile}/></label>{fileName?<p>{fileName}</p>:null}
-        <div className="prod-actions"><button disabled={!canImport||!review.current} onClick={previewImport}>Preview file</button>
-          <button disabled={!canImport||!importPreview} onClick={commitImport}>Commit import</button></div>
+        <label>CSV file<input ref={fileInput} type="file" accept="text/csv,.csv" disabled={!canImport||importBusy} onChange={selectFile}/></label>{fileName?<p>{fileName}</p>:null}
+        <div className="prod-actions"><button disabled={!canImport||!review.current||importBusy} onClick={previewImport}>Preview file</button>
+          <button disabled={!canImport||!importPreview||Boolean(importPreview.invalidCount)||importBusy} onClick={commitImport}>Commit import</button></div>
+        {importSaved?<p role="status">{importSaved}</p>:null}
+        {importPreview?.invalidCount?<div role="alert"><p>Fix {importPreview.invalidCount} invalid row(s) and select the corrected file before committing.</p>
+          <ul>{importPreview.errors?.map((issue,index)=><li key={index}>Row {issue.rowNumber}: {issue.field} — {issue.code}</li>)}</ul></div>:null}
         {importPreview?<dl><div><dt>New</dt><dd>{importPreview.insertedCount??0}</dd></div><div><dt>Updates</dt><dd>{importPreview.updatedCount??0}</dd></div>
           <div><dt>Unchanged</dt><dd>{importPreview.unchangedCount??0}</dd></div></dl>:null}
         {reconciliation?<section aria-label="Review import mapping conflict"><h3>Review current mapped relationship</h3>

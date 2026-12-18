@@ -126,6 +126,21 @@ export function createCrmReportingService({tenantPool,moduleService,auditService
   return {reports:rows.slice(0,limit).map(mapReport),hasMore:rows.length>limit};
  }
  async function dashboard(input){const dataset=input.dataset??'opportunities',spec=DATASETS[dataset];if(!spec)fail('Dashboard dataset is invalid.');validateReportDefinition({dataset,columns:[Object.keys(spec.fields)[0]],dateRange:{from:input.from,to:input.to}});await authorize(moduleService,{...input,dataset,action:'read'});const {rows:[row]}=await tenantPool.withTenantSession(input.tenantId,session=>session.query(`SELECT COUNT(*)::int AS total FROM ${spec.table} WHERE tenant_id=$1 AND ${rangeExpression(spec,2,3)}${hidesAdminOnly(spec,input.actorRole)?` AND NOT ${spec.adminOnlyColumn}`:''}`,[input.tenantId,input.from,input.to]));return {dataset,total:Number(row?.total??0)};}
- async function exportReport(input){if(!EXPORT_ROLES.has(input.actorRole))persistenceFail(PERSISTENCE_CODES.ISOLATION,'An authorized export role is required.');const definition=validateReportDefinition(input.definition);await authorize(moduleService,{...input,dataset:definition.dataset,action:'export'});if(audit)return audit.run({tenantId:input.tenantId,actorIdentityId:input.actorIdentityId,action:'export.report.generated',targetType:'report_dataset',targetId:definition.dataset,details:{dataset:definition.dataset,columns:definition.columns},auditSession:input.auditSession,write:async session=>{const compiled=compile(definition,{limit:10001,actorRole:input.actorRole});compiled.values[0]=input.tenantId;const {rows}=await session.query(compiled.sql,compiled.values);if(rows.length>10000)fail('CSV export row limit was exceeded.');return {...csvFromRows(rows.map(row=>mapRow(definition.dataset,row)),definition.columns),filename:`wimblo-${definition.dataset}.csv`};}}); const compiled=compile(definition,{limit:10001,actorRole:input.actorRole});compiled.values[0]=input.tenantId;const {rows}=await tenantPool.withTenantSession(input.tenantId,session=>session.query(compiled.sql,compiled.values));if(rows.length>10000)fail('CSV export row limit was exceeded.');return {...csvFromRows(rows.map(row=>mapRow(definition.dataset,row)),definition.columns),filename:`wimblo-${definition.dataset}.csv`};}
+ async function exportReport(input){
+  if(!EXPORT_ROLES.has(input.actorRole))persistenceFail(PERSISTENCE_CODES.ISOLATION,'An authorized export role is required.');
+  const definition=validateReportDefinition(input.definition);
+  await authorize(moduleService,{...input,dataset:definition.dataset,action:'export'});
+  const generate=async session=>{
+   const compiled=compile(definition,{limit:10001,actorRole:input.actorRole});compiled.values[0]=input.tenantId;
+   const {rows}=await session.query(compiled.sql,compiled.values);
+   if(rows.length>10000)fail('CSV export row limit was exceeded.');
+   return {...csvFromRows(rows.map(row=>mapRow(definition.dataset,row)),definition.columns),filename:`wimblo-${definition.dataset}.csv`};
+  };
+  if(audit){
+   const {result}=await audit.run({tenantId:input.tenantId,actorIdentityId:input.actorIdentityId,action:'export.report.generated',targetType:'report_dataset',targetId:definition.dataset,details:{dataset:definition.dataset,columns:definition.columns},auditSession:input.auditSession,write:generate});
+   return result;
+  }
+  return tenantPool.withTenantSession(input.tenantId,generate);
+ }
  return Object.freeze({executeReport,saveReport,updateReport,listReports,dashboard,exportReport});
 }

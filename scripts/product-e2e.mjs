@@ -17,10 +17,16 @@ if(process.argv.includes('--check')||process.env.PRODUCT_E2E_CHECK_ONLY==='1'||p
  process.exit(0);
 }
 try{
+ if(process.argv.includes('--core-acceptance')||process.argv.includes('--core-security')){
+  const {runCoreAcceptance}=await import('../tests/e2e/core-acceptance.mjs');
+  const result=await runCoreAcceptance({root,chrome,securityOnly:process.argv.includes('--core-security')});
+  console.log(`CORE_ACCEPTANCE_RESULT ${JSON.stringify(result)}`);
+ }else{
  const {runCoreJourney}=await import('../tests/e2e/core-journey.mjs');
  const result=await runCoreJourney({root,chrome});
  console.log(`PRODUCT_E2E_RESULT ${JSON.stringify(result)}`);
  console.log('Product E2E passed: admitted core only (desktop/mobile login, party creation, reload persistence, viewer denial). No other capability pack is certified.');
+ }
 }catch(error){
  console.error(`Product E2E failed: ${error.stack||error.message}`);
  process.exitCode=1;

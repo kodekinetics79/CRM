@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
+import {validateCoreEvidence} from './core-evidence.mjs';
 
 const run=promisify(execFile);
 const options={cwd:new URL('../../',import.meta.url),timeout:240_000,maxBuffer:2*1024*1024};
@@ -47,4 +48,12 @@ test('admitted core: real PostgreSQL, production browser login, writes, reload a
  const result=evidence(stdout);
  console.log(JSON.stringify(result));
  assert.doesNotMatch(stderr,/Product E2E failed/);
+});
+
+test('expanded core workflows: persisted work, reports, imports and tenant security at desktop/mobile',async()=>{
+ const {stdout,stderr}=await run(process.execPath,['scripts/product-e2e.mjs','--core-acceptance'],{...options,timeout:360_000,env:{...process.env,PRODUCT_E2E_CHECK_ONLY:'0'}});
+ const line=stdout.split('\n').find(line=>line.startsWith('CORE_ACCEPTANCE_RESULT '));
+ assert.ok(line,'Expanded workflows require their own executed evidence');
+ const result=validateCoreEvidence(JSON.parse(line.slice('CORE_ACCEPTANCE_RESULT '.length)));
+ console.log(JSON.stringify(result));assert.doesNotMatch(stderr,/Product E2E failed/);
 });

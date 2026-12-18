@@ -225,7 +225,7 @@ test('the dataset chooser lists exactly the allowed datasets, defaulting to the 
 
 test('choosing gifts loads that dataset dashboard, resets columns and offers only gift columns and filters',async()=>{
   const client=clientFor({'GET /crm/dashboard':path=>({dashboard:{dataset:query(path).dataset,total:query(path).dataset==='gifts'?42:7}})}),h=hookHarness('src/production/ReportsWorkspace.jsx'),p=props(client,{initialDashboard:{total:7}});
-  let tree=h.render(p);await runEffects(h);assert.equal(client.calls.length,0,'a seeded dashboard is not requested again');
+  let tree=h.render(p);await runEffects(h);assert.equal(client.calls.filter(call=>call.path.startsWith('/crm/dashboard')).length,0,'a seeded dashboard is not requested again');
   choose(tree,'gifts');tree=h.render(p);await runEffects(h);tree=h.render(p);
   assert.equal(query(client.calls.at(-1).path).dataset,'gifts');assert.match(textOf(tree),/Giving pulse/);assert.match(textOf(tree),/42/);
   const columns=findAll(tree,node=>node.props?.name?.startsWith?.('column-')).map(node=>node.props.name.slice(7));
@@ -362,4 +362,61 @@ test('synthetic dashboards and previews answer gifts and pledges from the synthe
   assert.deepEqual([...new Set(byDonor.rows.map(row=>row.partyId))],[donor]);
   const people=await client.request('/crm/reports/execute',{method:'POST',body:{definition:{dataset:'parties',columns:['displayName'],filters:[{field:'displayName',operator:'contains',value:'atlas'}]}}});
   assert.deepEqual(people.rows.map(row=>row.displayName),['Atlas Workshop (Synthetic)']);
+});
+
+test('saved reports load from the API, reopen their exact definition and distinguish failed reads',async()=>{
+  const definition={dataset:'parties',columns:['displayName'],filters:[{field:'status',operator:'eq',value:'active'}]};
+  let unavailable=true;
+  const client=clientFor({'GET /crm/reports':()=>unavailable?new Error('Saved reports unavailable'):({reports:[{reportId:ID(99),name:'Saved relationships',definition}],hasMore:false})});
+  const h=hookHarness('src/production/ReportsWorkspace.jsx'),p=props(client,{modules:[core()],initialDashboard:{total:1}});
+  h.render(p);await runEffects(h);let tree=h.render(p);
+  assert.match(textOf(tree),/Saved reports unavailable/);
+  assert.doesNotMatch(textOf(tree),/No saved reports yet/);
+  unavailable=false;await buttonLabelled(tree,'Retry saved reports').props.onClick();tree=h.render(p);
+  const open=buttonLabelled(tree,'Saved relationships');assert.ok(open,'Saved report must be reopenable');open.props.onClick();tree=h.render(p);
+  assert.equal(named(tree,'column-status').props.checked,false);
+  assert.equal(named(tree,'filterField-0').props.value,'status');assert.equal(named(tree,'filterValue-0').props.value,'active');
+  assert.equal(named(tree,'reportName').props.value,'Saved relationships');
+});
+
+test('invalid import preview exposes row errors, retains the source and cannot commit',async()=>{
+  const csv='external_key,display_name,first_name,last_name\r\nkey,,Ada,Example\r\n';
+  const client=clientFor({'POST /crm/imports/preview':{batch:{batchId:ID(90),version:1,invalidCount:1,validCount:0,errors:[{rowNumber:2,field:'display_name',code:'REQUIRED'}]}}});
+  const h=hookHarness('src/production/ReportsWorkspace.jsx'),p=props(client,{modules:[core()],initialDashboard:{total:1}});
+  let tree=h.render(p);await find(tree,node=>node.type==='input'&&node.props.type==='file').props.onChange({target:{files:[{name:'invalid.csv',text:async()=>csv}]}});tree=h.render(p);
+  await buttonLabelled(tree,'Preview file').props.onClick();tree=h.render(p);
+  assert.equal(buttonLabelled(tree,'Commit import').props.disabled,true);
+  assert.match(textOf(tree),/Row 2: display_name — REQUIRED/);assert.match(textOf(tree),/invalid.csv/);
+  await buttonLabelled(tree,'Commit import').props.onClick();
+  assert.equal(client.calls.some(call=>call.path.endsWith('/commit')),false);
+  await buttonLabelled(tree,'Preview file').props.onClick();assert.equal(client.calls.at(-1).body,csv);
+});
+
+test('import commit announces confirmed counts, clears the source and refreshes dashboard only after success',async()=>{
+  const csv='external_key,display_name,first_name,last_name\r\nkey,Ada Example,Ada,Example\r\n';
+  let refused=true;
+  const client=clientFor({'POST /crm/imports/preview':{batch:{batchId:ID(90),version:1,invalidCount:0,insertedCount:1}},
+    [`POST /crm/imports/${ID(90)}/commit`]:()=>refused?new Error('Commit unavailable'):({batch:{status:'committed',insertedCount:1,updatedCount:0,unchangedCount:0}}),
+    'GET /crm/dashboard':{dashboard:{dataset:'parties',total:2}}});
+  const h=hookHarness('src/production/ReportsWorkspace.jsx'),p=props(client,{modules:[core()],initialDashboard:{total:1}});
+  let tree=h.render(p);await find(tree,node=>node.type==='input'&&node.props.type==='file').props.onChange({target:{files:[{name:'people.csv',text:async()=>csv}]}});tree=h.render(p);
+  await buttonLabelled(tree,'Preview file').props.onClick();tree=h.render(p);await buttonLabelled(tree,'Commit import').props.onClick();tree=h.render(p);
+  assert.match(textOf(tree),/Commit unavailable/);assert.match(textOf(tree),/people.csv/);assert.doesNotMatch(textOf(tree),/Import committed/);
+  refused=false;await buttonLabelled(tree,'Commit import').props.onClick();await flush();tree=h.render(p);
+  assert.match(textOf(tree),/Import committed: 1 new, 0 updated, 0 unchanged/);assert.doesNotMatch(textOf(tree),/Commit unavailable|people.csv/);
+  assert.equal(buttonLabelled(tree,'Commit import').props.disabled,true);assert.equal(buttonLabelled(tree,'Preview file').props.disabled,true);
+  assert.ok(client.calls.some(call=>call.path.startsWith('/crm/dashboard')));
+});
+
+test('reopening a persisted custom-sort report preserves sort on execution, export and save',async()=>{
+  const definition={dataset:'parties',columns:['displayName','status'],filters:[],sort:{field:'displayName',direction:'desc'}};
+  const client=clientFor({'GET /crm/reports':{reports:[{reportId:ID(98),name:'Descending relationships',definition}]},'POST /crm/reports/execute':{rows:[]},'POST /crm/exports':'displayName,status\r\n','POST /crm/reports':{report:{reportId:ID(97)}}});
+  const h=hookHarness('src/production/ReportsWorkspace.jsx'),p=props(client,{modules:[core()],initialDashboard:{total:1}});
+  h.render(p);await runEffects(h);let tree=h.render(p);buttonLabelled(tree,'Descending relationships').props.onClick();tree=h.render(p);
+  await find(tree,node=>node.type==='form'&&node.props['aria-label']==='Report definition').props.onSubmit({preventDefault(){}});
+  assert.deepEqual(client.calls.find(call=>call.path==='/crm/reports/execute').body.definition.sort,definition.sort);
+  await buttonLabelled(tree,'Export complete CSV').props.onClick();
+  assert.deepEqual(client.calls.find(call=>call.path==='/crm/exports').body.definition.sort,definition.sort);
+  await find(tree,node=>node.type==='form'&&node.props['aria-label']==='Save report definition').props.onSubmit({preventDefault(){}});
+  assert.deepEqual(client.calls.find(call=>call.path==='/crm/reports'&&call.method==='POST').body.definition.sort,definition.sort);
 });

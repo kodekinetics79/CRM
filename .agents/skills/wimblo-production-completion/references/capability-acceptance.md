@@ -7,7 +7,7 @@
 - `fundraising`: campaigns, designations, gifts, allocations, pledges, corrections, receipts and donor summaries.
 - `grants`: applications, milestones, documents, reconciliation and linked grant gifts.
 
-Admission describes the current runtime catalog, not complete production acceptance. As of the 2026-12-18 release work, the real PostgreSQL browser journey covers core sign-in/MFA, people and organization creation, reload persistence, audit, restricted-role behavior and responsive navigation. Sales, fundraising and grants still require their own complete browser journeys. Provider execution, deployed revision verification and customer acceptance remain separate gates.
+Admission describes the current runtime catalog, not complete production acceptance. The Core baseline covers sign-in/MFA, people and organization creation, reload persistence, audit, restricted-role behavior and responsive navigation. The expanded desktop/mobile journey adds edit/conflict recovery, contacts, activities, assigned task completion, note revisions, ownership/history, saved reports/sort/CSV, fixed-template people import and replay, tenant switching and session revocation. These are bounded workflows, not all of specification section 4.1. The [completion plan](../../../../docs/superpowers/plans/2026-12-18-wimblo-complete-production-product.md#sequential-completion-and-senior-review) retains missing Core families. Sales, fundraising and grants still require their own complete browser journeys. Provider execution, deployed revision verification and customer acceptance remain separate gates.
 
 ## Required before admitting another capability
 

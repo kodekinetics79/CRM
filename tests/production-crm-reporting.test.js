@@ -78,6 +78,25 @@ test('saved report updates require the current optimistic version',async()=>{
  await assert.rejects(()=>service.updateReport({tenantId,reportId,expectedVersion:2,actorRole:'staff',actorIdentityId:randomUUID(),name:'Updated',definition:{dataset:'parties',columns:['displayName']}}),/version|conflict/i);
 });
 
+test('audited export returns the CSV contract only after audit persistence succeeds',async()=>{
+ const tenantId=randomUUID(),actorIdentityId=randomUUID(),calls=[];
+ let failAudit=false;
+ const session={query:async(sql,values)=>{
+  calls.push({sql,values});
+  if(sql.includes('append_sensitive_audit')){if(failAudit)throw new Error('Audit unavailable');return {rows:[{audit_id:1}]};}
+  if(sql.includes('FROM parties'))return {rows:[{display_name:'Saved person',status:'active'}]};
+  return {rows:[]};
+ }};
+ const tenantPool={withTenantSession:async()=>{throw new Error('Export must use the audit transaction');},withTransaction:async(tenant,fn)=>{assert.equal(tenant,tenantId);return fn(session);}};
+ const service=createCrmReportingService({tenantPool,moduleService:{authorize:async()=>({allowed:true})}});
+ const input={tenantId,actorIdentityId,actorRole:'owner',definition:{dataset:'parties',columns:['displayName','status']},auditSession:{tenantId,identityId:actorIdentityId,tenant:{status:'active'},membership:{status:'active'}}};
+ assert.deepEqual(await service.exportReport(input),{csv:'displayName,status\r\nSaved person,active\r\n',rowCount:1,filename:'wimblo-parties.csv'});
+ assert.equal(calls.filter(call=>call.sql.includes('append_sensitive_audit')).length,1);
+ assert.ok(calls.some(call=>call.sql.includes('wimblo.actor_identity_id')&&call.values[0]===actorIdentityId));
+ failAudit=true;
+ await assert.rejects(()=>service.exportReport(input),/Audit unavailable/);
+});
+
 test('reporting tables are mutable without delete and invisible to control plane',()=>{
  const app=applicationRoleGrants('wimblo_app'),control=controlPlaneRoleGrants('wimblo_control');
  for(const table of ['crm_saved_reports','crm_import_batches','crm_import_source_mappings']){

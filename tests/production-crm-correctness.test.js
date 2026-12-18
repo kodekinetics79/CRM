@@ -145,6 +145,19 @@ test('relationship conflict reload refreshes selected task and note versions wit
 });
 
 test('dashboard failure renders unavailable instead of a zero total',async()=>{
- const h=harness('src/production/ReportsWorkspace.jsx'),props={client:{request:async()=>{throw new Error('dashboard offline');}},modules:[{code:'core',capabilities:{read:true,write:true,export:true}}],role:'staff'};h.render(props);h.effects()[0]();await flush();const markup=renderToStaticMarkup(h.render(props));
- assert.match(markup,/Dashboard unavailable/i);assert.doesNotMatch(markup,/>0<small>/);
+ const calls=[],client={request:async path=>{
+  calls.push(path);
+  if(path.startsWith('/crm/dashboard?'))throw new Error('dashboard offline');
+  if(path.startsWith('/crm/reports?'))return {reports:[],hasMore:false};
+  throw new Error(`Unexpected request: ${path}`);
+ }};
+ const h=harness('src/production/ReportsWorkspace.jsx'),props={client,modules:[{code:'core',capabilities:{read:true,write:true,export:true}}],role:'staff'};
+ h.render(props);
+ // Mount every effect: dashboard coverage must not depend on the saved-report effect's position.
+ for(const effect of h.effects())effect();
+ await flush();const markup=renderToStaticMarkup(h.render(props));
+ assert.equal(calls.filter(path=>path.startsWith('/crm/dashboard?')).length,1);
+ assert.match(markup,/role="alert">dashboard offline/);
+ assert.match(markup,/Dashboard unavailable/i);assert.doesNotMatch(markup,/>0<small>|Calculating the dashboard/);
+ assert.match(markup,/No saved reports yet/);
 });

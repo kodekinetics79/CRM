@@ -116,7 +116,9 @@ export async function createProductionHarness(root,onCleanupReady=()=>{}){
    limits:{dbPoolMax:4,jobConcurrency:2,jobLeaseMs:30_000},http:{host:'127.0.0.1',port:server.address().port}};
   const securityEvents=[];
   server.on('request',createProductionApp({config,controlPool,tenantPool,log:event=>securityEvents.push(event)}));
-  return {origin,accounts,tenantPool,securityEvents,database,schemaVersion:SCHEMA_VERSION,cleanup};
+  return {origin,accounts,tenantPool,securityEvents,database,schemaVersion:SCHEMA_VERSION,cleanup,
+   grantMembership:input=>repository.createMembership({...input,membershipId:randomUUID()}),
+   revokeSessions:input=>repository.revokeSessions(input)};
  }catch(error){
   try{await cleanup();}catch(cleanupError){throw new AggregateError([error,cleanupError],`${error.message}; ${cleanupError.message}`);}
   throw error;

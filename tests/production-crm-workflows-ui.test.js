@@ -75,3 +75,17 @@ test('core-only reports render relationship data and suspended write keeps expor
 test('sales report definition uses only server-catalogued opportunity fields',()=>{
  const source=readFileSync(new URL('src/production/ReportsWorkspace.jsx',root),'utf8');assert.match(source,/\['name','status','amountCents','currency'\]/);assert.doesNotMatch(source,/stageName/);
 });
+
+test('failed timeline read is unavailable, never successful empty history',async()=>{
+ const h=harness('src/production/RecordTimeline.jsx'),props={subjectId:party.partyId,client:{request:async()=>{throw Error('History unavailable');}}};
+ h.render(props);h.effects()[0]();await flush();const markup=html(h.render(props));
+ assert.match(markup,/History unavailable/);assert.doesNotMatch(markup,/No history yet/);
+});
+
+test('party save retry clears the prior failure on confirmed success',async()=>{
+ let attempts=0;const h=harness('src/production/RelationshipWorkspace.jsx'),props=ready({writable:true,client:{request:async()=>{if(++attempts===1)throw Error('Temporary write failure');return {party:{...party,version:4}};}}});
+ let tree=h.render(props);await find(tree,node=>node.type==='form'&&node.props['aria-label']==='Edit relationship').props.onSubmit({preventDefault(){}});
+ assert.match(html(h.render(props)),/Temporary write failure/);
+ tree=h.render(props);await find(tree,node=>node.type==='form'&&node.props['aria-label']==='Edit relationship').props.onSubmit({preventDefault(){}});
+ const markup=html(h.render(props));assert.match(markup,/Relationship updated/);assert.doesNotMatch(markup,/Temporary write failure/);
+});
